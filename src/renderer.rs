@@ -1,0 +1,2256 @@
+use bytemuck::{Pod, Zeroable};
+
+use crate::clipmap::{CLIPMAP_LEVELS, ClipmapManager, toroidal_mod};
+#[cfg(any(target_arch = "wasm32", feature = "native_bench"))]
+use crate::clipmap::{ClipmapUpdateOutput, MAX_BRICKS_PER_FRAME, MAX_POINTER_UPDATES_PER_FRAME};
+use crate::solar_system::{SolarSystem, Vec3, quat_basis, v3_len, v3_norm, v3_sub};
+use crate::state::EngineState;
+
+#[cfg(all(
+    any(target_arch = "wasm32", feature = "native_bench"),
+    feature = "debug_vis"
+))]
+use crate::debug::{DebugConfigGpu, DebugProbeOutGpu, DebugState};
+#[cfg(all(
+    any(target_arch = "wasm32", feature = "native_bench"),
+    feature = "debug_vis"
+))]
+use crate::profiler::{GpuPassTimings, now_ms};
+
+pub const MAX_STARS_GPU: usize = 4;
+pub const MAX_PLANETS_GPU: usize = 8;
+pub const MAX_MOONS_GPU: usize = 8;
+
+pub const SDF_WGSL: &str = include_str!("shaders/sdf.wgsl");
+pub const BAKE_BRICK_WGSL: &str = include_str!("shaders/bake_brick.wgsl");
+pub const RAYMARCH_WGSL: &str = include_str!("shaders/raymarch.wgsl");
+pub const SUBPIXEL_WGSL: &str = include_str!("shaders/subpixel.wgsl");
+
+#[cfg(feature = "debug_vis")]
+pub const RAYMARCH_DEBUG_WGSL: &str = include_str!("shaders/raymarch_debug.wgsl");
+#[cfg(feature = "debug_vis")]
+pub const SUBPIXEL_DEBUG_WGSL: &str = include_str!("shaders/subpixel_debug.wgsl");
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct FrameUniformsGpu {
+    pub cam_right_tan_half_fov: [f32; 4],
+    pub cam_up_aspect: [f32; 4],
+    pub cam_fwd_player_scale: [f32; 4],
+    pub pixel_angle_res_time: [f32; 4],
+    pub counts: [u32; 4],
+    pub occupancy: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct StarGpu {
+    pub rel_pos_radius: [f32; 4],
+    pub color_lum: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct BodyGpu {
+    pub rel_pos_radius: [f32; 4],
+    pub radial_up_shell: [f32; 4],
+    pub cam_cell_1m: [i32; 4],
+    pub cam_frac_1m: [f32; 4],
+    pub meta_u32: [u32; 4],
+    pub basin_rough: [f32; 4],
+    pub plain_albedo: [f32; 4],
+    pub ridge_dist: [f32; 4],
+    pub peak_pad: [f32; 4],
+    pub far_tint: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct LevelMetaGpu {
+    pub rel_origin_voxel: [f32; 4],
+    pub origin_mod: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct BrickJobGpu {
+    pub rel_min_voxel: [f32; 4],
+    pub meta: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct PointerUpdateGpu {
+    pub global_slot: u32,
+    pub value: u32,
+}
+
+pub struct PackedScene {
+    pub frame: FrameUniformsGpu,
+    pub stars: [StarGpu; MAX_STARS_GPU],
+    pub planets: [BodyGpu; MAX_PLANETS_GPU],
+    pub moons: [BodyGpu; MAX_MOONS_GPU],
+    pub level_metas: [LevelMetaGpu; CLIPMAP_LEVELS],
+}
+
+fn split_1m_i32_frac(cam_local: Vec3) -> ([i32; 4], [f32; 3]) {
+    let mut cell = [0i32; 4];
+    let mut frac = [0.0f32; 3];
+    for i in 0..3 {
+        let fl = cam_local[i].floor();
+        if fl.abs() < 1.9e9 {
+            cell[i] = fl as i32;
+            frac[i] = (cam_local[i] - fl) as f32;
+        } else {
+            cell[i] = fl.clamp(-1.9e9, 1.9e9) as i32;
+            frac[i] = 0.0;
+        }
+    }
+    (cell, frac)
+}
+
+pub fn pack_scene(
+    state: &EngineState,
+    system: &SolarSystem,
+    clipmap: &ClipmapManager,
+    width: u32,
+    height: u32,
+    time_sec: f32,
+    dirty_ptr_count: u32,
+) -> PackedScene {
+    let basis = quat_basis(state.orientation);
+    let aspect = (width.max(1) as f32) / (height.max(1) as f32);
+    // Derive vertical FOV from horizontal FOV and aspect
+    let tan_half_h = (state.horizontal_fov * 0.5).tan();
+    let tan_half_v = tan_half_h / aspect.max(0.1);
+
+    let occ = clipmap.occupancy_u32_pair();
+    let star_count = system.stars.len().min(MAX_STARS_GPU);
+    let planet_count = system.planets.len().min(MAX_PLANETS_GPU);
+    let moon_count = system.moons.len().min(MAX_MOONS_GPU);
+
+    let frame = FrameUniformsGpu {
+        cam_right_tan_half_fov: [
+            basis.right[0] as f32,
+            basis.right[1] as f32,
+            basis.right[2] as f32,
+            tan_half_v,
+        ],
+        cam_up_aspect: [
+            basis.up[0] as f32,
+            basis.up[1] as f32,
+            basis.up[2] as f32,
+            aspect,
+        ],
+        cam_fwd_player_scale: [
+            basis.forward[0] as f32,
+            basis.forward[1] as f32,
+            basis.forward[2] as f32,
+            state.player_scale as f32,
+        ],
+        pixel_angle_res_time: [
+            clipmap.pixel_angle as f32,
+            state.resolution_scale,
+            time_sec,
+            state.horizontal_fov,
+        ],
+        counts: [
+            star_count as u32,
+            planet_count as u32,
+            moon_count as u32,
+            dirty_ptr_count,
+        ],
+        occupancy: [occ[0], occ[1], width, height],
+    };
+
+    let mut stars = [StarGpu::zeroed(); MAX_STARS_GPU];
+    for (i, s) in system.stars.iter().take(MAX_STARS_GPU).enumerate() {
+        let rel = v3_sub(s.position, state.position);
+        stars[i] = StarGpu {
+            rel_pos_radius: [rel[0] as f32, rel[1] as f32, rel[2] as f32, s.radius as f32],
+            color_lum: [s.color[0], s.color[1], s.color[2], s.luminosity],
+        };
+    }
+
+    let mut planets = [BodyGpu::zeroed(); MAX_PLANETS_GPU];
+    for (i, p) in system.planets.iter().take(MAX_PLANETS_GPU).enumerate() {
+        let rel_center = v3_sub(p.position, state.position);
+        let cam_local = v3_sub(state.position, p.position);
+        let cam_dist = v3_len(cam_local);
+        let cam_shell = cam_dist - p.radius;
+        let radial_up = v3_norm(cam_local);
+        let (cell, frac) = split_1m_i32_frac(cam_local);
+
+        planets[i] = BodyGpu {
+            rel_pos_radius: [
+                rel_center[0] as f32,
+                rel_center[1] as f32,
+                rel_center[2] as f32,
+                p.radius as f32,
+            ],
+            radial_up_shell: [
+                radial_up[0] as f32,
+                radial_up[1] as f32,
+                radial_up[2] as f32,
+                cam_shell as f32,
+            ],
+            cam_cell_1m: cell,
+            cam_frac_1m: [frac[0], frac[1], frac[2], p.max_terrain_height as f32],
+            meta_u32: [p.seed, p.parent_star_id, 1, 0],
+            basin_rough: [
+                p.palette.basin[0],
+                p.palette.basin[1],
+                p.palette.basin[2],
+                p.terrain_roughness,
+            ],
+            plain_albedo: [
+                p.palette.plain[0],
+                p.palette.plain[1],
+                p.palette.plain[2],
+                p.albedo,
+            ],
+            ridge_dist: [
+                p.palette.ridge[0],
+                p.palette.ridge[1],
+                p.palette.ridge[2],
+                cam_dist as f32,
+            ],
+            peak_pad: [p.palette.peak[0], p.palette.peak[1], p.palette.peak[2], 0.0],
+            far_tint: [
+                p.palette.far_tint[0],
+                p.palette.far_tint[1],
+                p.palette.far_tint[2],
+                0.0,
+            ],
+        };
+    }
+
+    let mut moons = [BodyGpu::zeroed(); MAX_MOONS_GPU];
+    for (i, m) in system.moons.iter().take(MAX_MOONS_GPU).enumerate() {
+        let rel_center = v3_sub(m.position, state.position);
+        let cam_local = v3_sub(state.position, m.position);
+        let cam_dist = v3_len(cam_local);
+        let cam_shell = cam_dist - m.radius;
+        let radial_up = v3_norm(cam_local);
+        let (cell, frac) = split_1m_i32_frac(cam_local);
+
+        moons[i] = BodyGpu {
+            rel_pos_radius: [
+                rel_center[0] as f32,
+                rel_center[1] as f32,
+                rel_center[2] as f32,
+                m.radius as f32,
+            ],
+            radial_up_shell: [
+                radial_up[0] as f32,
+                radial_up[1] as f32,
+                radial_up[2] as f32,
+                cam_shell as f32,
+            ],
+            cam_cell_1m: cell,
+            cam_frac_1m: [frac[0], frac[1], frac[2], m.max_terrain_height as f32],
+            meta_u32: [m.seed, m.parent_planet_id, 2, 0],
+            basin_rough: [
+                m.palette.basin[0],
+                m.palette.basin[1],
+                m.palette.basin[2],
+                m.terrain_roughness,
+            ],
+            plain_albedo: [
+                m.palette.plain[0],
+                m.palette.plain[1],
+                m.palette.plain[2],
+                m.albedo,
+            ],
+            ridge_dist: [
+                m.palette.ridge[0],
+                m.palette.ridge[1],
+                m.palette.ridge[2],
+                cam_dist as f32,
+            ],
+            peak_pad: [m.palette.peak[0], m.palette.peak[1], m.palette.peak[2], 0.0],
+            far_tint: [
+                m.palette.far_tint[0],
+                m.palette.far_tint[1],
+                m.palette.far_tint[2],
+                0.0,
+            ],
+        };
+    }
+
+    let mut level_metas = [LevelMetaGpu::zeroed(); CLIPMAP_LEVELS];
+    for (l, lvl) in clipmap.levels.iter().enumerate() {
+        let b_l = lvl.brick_size;
+        let rx = (lvl.origin_brick[0] as f64) * b_l - state.position[0];
+        let ry = (lvl.origin_brick[1] as f64) * b_l - state.position[1];
+        let rz = (lvl.origin_brick[2] as f64) * b_l - state.position[2];
+        level_metas[l] = LevelMetaGpu {
+            rel_origin_voxel: [rx as f32, ry as f32, rz as f32, lvl.voxel_spacing as f32],
+            origin_mod: [
+                toroidal_mod(lvl.origin_brick[0]) as u32,
+                toroidal_mod(lvl.origin_brick[1]) as u32,
+                toroidal_mod(lvl.origin_brick[2]) as u32,
+                u32::from(lvl.active_this_frame),
+            ],
+        };
+    }
+
+    PackedScene {
+        frame,
+        stars,
+        planets,
+        moons,
+        level_metas,
+    }
+}
+
+#[cfg(any(target_arch = "wasm32", feature = "native_bench"))]
+mod gpu {
+    #[cfg(feature = "debug_vis")]
+    use std::sync::atomic::{AtomicBool, Ordering};
+    #[cfg(feature = "debug_vis")]
+    use std::sync::{Arc, Mutex};
+
+    #[cfg(feature = "debug_vis")]
+    use crate::clipmap::ATLAS_MAX_BRICKS;
+    use super::*;
+    use crate::clipmap::{
+        ATLAS_TEXEL_DIM, BRICK_RES, GRID_SLOTS_PER_LEVEL, brick_index_to_atlas_origin,
+    };
+
+    const STAGING_BYTES_PER_BRICK: usize = 256 * (BRICK_RES as usize) * (BRICK_RES as usize); // 16,384
+    #[cfg(feature = "debug_vis")]
+    const ATLAS_SLICE_BYTES: usize = (ATLAS_TEXEL_DIM as usize) * (ATLAS_TEXEL_DIM as usize); // 65,536
+    #[cfg(feature = "debug_vis")]
+    const TS_QUERY_COUNT: u32 = 14; // 7 passes x (begin, end)
+    #[cfg(feature = "debug_vis")]
+    const TS_BUF_BYTES: u64 = 16 * 8; // 128 bytes aligned
+
+    #[cfg(feature = "debug_vis")]
+    struct GpuTimestampResources {
+        query_set: wgpu::QuerySet,
+        resolve_buf: wgpu::Buffer,
+        readback_buf: Arc<wgpu::Buffer>,
+        period_ns: f32,
+        in_flight: Arc<AtomicBool>,
+        result: Arc<Mutex<Option<GpuPassTimings>>>,
+    }
+
+    #[cfg(feature = "debug_vis")]
+    struct DebugGpuResources {
+        debug_cfg_buf: wgpu::Buffer,
+        probe_out_buf: wgpu::Buffer,
+        probe_readback_buf: Arc<wgpu::Buffer>,
+        brick_bake_frame_buf: wgpu::Buffer,
+        atlas_slice_readback_buf: Arc<wgpu::Buffer>,
+
+        raymarch_debug_pipeline: wgpu::RenderPipeline,
+        subpixel_debug_pipeline: wgpu::RenderPipeline,
+        composite_debug_pipeline: wgpu::RenderPipeline,
+
+        raymarch_debug_bg: wgpu::BindGroup,
+        subpixel_debug_bg: wgpu::BindGroup,
+        composite_debug_bg: wgpu::BindGroup,
+
+        probe_in_flight: Arc<AtomicBool>,
+        probe_result: Arc<Mutex<Option<DebugProbeOutGpu>>>,
+        slice_in_flight: Arc<AtomicBool>,
+        slice_result: Arc<Mutex<Option<Vec<i8>>>>,
+        timestamps: Option<GpuTimestampResources>,
+        last_cpu_timings: (f32, f32),
+    }
+
+    pub struct WebGpuRenderer {
+        #[cfg(target_arch = "wasm32")]
+        surface: wgpu::Surface<'static>,
+        #[cfg(target_arch = "wasm32")]
+        config: wgpu::SurfaceConfiguration,
+        #[cfg(not(target_arch = "wasm32"))]
+        _headless_tex: wgpu::Texture,
+        #[cfg(not(target_arch = "wasm32"))]
+        headless_view: wgpu::TextureView,
+        #[cfg(not(target_arch = "wasm32"))]
+        adapter_name: String,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        width: u32,
+        height: u32,
+
+        // Buffers
+        frame_buf: wgpu::Buffer,
+        star_buf: wgpu::Buffer,
+        planet_buf: wgpu::Buffer,
+        moon_buf: wgpu::Buffer,
+        level_meta_buf: wgpu::Buffer,
+        pointer_grid_buf: wgpu::Buffer,
+        pointer_update_buf: wgpu::Buffer,
+        brick_job_buf: wgpu::Buffer,
+        staging_brick_buf: wgpu::Buffer,
+
+        // Textures & Samplers
+        brick_atlas_tex: wgpu::Texture,
+        #[allow(dead_code)]
+        hdr_tex: wgpu::Texture,
+        hdr_view: wgpu::TextureView,
+        #[allow(dead_code)]
+        bloom_a_tex: wgpu::Texture,
+        bloom_a_view: wgpu::TextureView,
+        #[allow(dead_code)]
+        bloom_b_tex: wgpu::Texture,
+        bloom_b_view: wgpu::TextureView,
+        #[allow(dead_code)]
+        linear_sampler: wgpu::Sampler,
+
+        // Pipelines
+        update_ptr_pipeline: wgpu::ComputePipeline,
+        bake_brick_pipeline: wgpu::ComputePipeline,
+        raymarch_pipeline: wgpu::RenderPipeline,
+        subpixel_pipeline: wgpu::RenderPipeline,
+        bloom_h_pipeline: wgpu::RenderPipeline,
+        bloom_v_pipeline: wgpu::RenderPipeline,
+        composite_pipeline: wgpu::RenderPipeline,
+
+        // Bind Groups
+        update_ptr_bg: wgpu::BindGroup,
+        bake_brick_bg: wgpu::BindGroup,
+        raymarch_bg: wgpu::BindGroup,
+        subpixel_bg: wgpu::BindGroup,
+        bloom_h_bg: wgpu::BindGroup,
+        bloom_v_bg: wgpu::BindGroup,
+        composite_bg: wgpu::BindGroup,
+
+        #[cfg(feature = "debug_vis")]
+        debug: DebugGpuResources,
+    }
+
+    impl WebGpuRenderer {
+        #[cfg(target_arch = "wasm32")]
+        pub async fn new(
+            canvas: web_sys::HtmlCanvasElement,
+            width: u32,
+            height: u32,
+        ) -> Result<Self, String> {
+            let width = width.max(64);
+            let height = height.max(64);
+            canvas.set_width(width);
+            canvas.set_height(height);
+
+            let instance =
+                wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+            let surface = instance
+                .create_surface(wgpu::SurfaceTarget::Canvas(canvas))
+                .map_err(|e| format!("Failed to create WebGPU surface: {e:?}"))?;
+
+            let adapter = instance
+                .request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::HighPerformance,
+                    compatible_surface: Some(&surface),
+                    force_fallback_adapter: false,
+                    ..Default::default()
+                })
+                .await
+                .map_err(|e| format!("WebGPU adapter unavailable in this browser: {e:?}"))?;
+
+            #[cfg(feature = "debug_vis")]
+            let req_features = if adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+                wgpu::Features::TIMESTAMP_QUERY
+            } else {
+                wgpu::Features::empty()
+            };
+            #[cfg(not(feature = "debug_vis"))]
+            let req_features = wgpu::Features::empty();
+
+            let (device, queue) = adapter
+                .request_device(&wgpu::DeviceDescriptor {
+                    label: Some("SolarSDF WebGPU Device"),
+                    required_features: req_features,
+                    required_limits: wgpu::Limits::downlevel_defaults()
+                        .using_resolution(adapter.limits()),
+                    ..Default::default()
+                })
+                .await
+                .map_err(|e| format!("Failed to request WebGPU device: {e:?}"))?;
+
+            let caps = surface.get_capabilities(&adapter);
+            // Prefer non-sRGB swapchain format since fs_composite applies ACES + gamma explicitly
+            let format = caps
+                .formats
+                .iter()
+                .copied()
+                .find(|f| {
+                    !matches!(
+                        f,
+                        wgpu::TextureFormat::Bgra8UnormSrgb | wgpu::TextureFormat::Rgba8UnormSrgb
+                    )
+                })
+                .unwrap_or(caps.formats[0]);
+
+            let config = wgpu::SurfaceConfiguration {
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                format,
+                color_space: wgpu::SurfaceColorSpace::Auto,
+                width,
+                height,
+                present_mode: wgpu::PresentMode::Fifo,
+                alpha_mode: caps.alpha_modes[0],
+                view_formats: vec![],
+                desired_maximum_frame_latency: 2,
+            };
+            surface.configure(&device, &config);
+
+            Self::init_common(device, queue, format, req_features, width, height, surface, config)
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        pub async fn new_headless(width: u32, height: u32) -> Result<Self, String> {
+            let width = width.max(64);
+            let height = height.max(64);
+            let instance =
+                wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+            let adapter = instance
+                .request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::HighPerformance,
+                    compatible_surface: None,
+                    force_fallback_adapter: false,
+                    ..Default::default()
+                })
+                .await
+                .map_err(|e| format!("Native GPU adapter unavailable: {e:?}"))?;
+
+            let info = adapter.get_info();
+            let adapter_name = format!("{} ({:?})", info.name, info.backend);
+
+            #[cfg(feature = "debug_vis")]
+            let req_features = if adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+                wgpu::Features::TIMESTAMP_QUERY
+            } else {
+                wgpu::Features::empty()
+            };
+            #[cfg(not(feature = "debug_vis"))]
+            let req_features = wgpu::Features::empty();
+
+            let (device, queue) = adapter
+                .request_device(&wgpu::DeviceDescriptor {
+                    label: Some("SolarSDF Headless Bench Device"),
+                    required_features: req_features,
+                    required_limits: wgpu::Limits::defaults()
+                        .using_resolution(adapter.limits()),
+                    ..Default::default()
+                })
+                .await
+                .map_err(|e| format!("Failed to request native GPU device: {e:?}"))?;
+
+            let format = wgpu::TextureFormat::Bgra8Unorm;
+            let headless_tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("HeadlessSwapTarget"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            let headless_view = headless_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+            Self::init_common(
+                device,
+                queue,
+                format,
+                req_features,
+                width,
+                height,
+                headless_tex,
+                headless_view,
+                adapter_name,
+            )
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn init_common(
+            device: wgpu::Device,
+            queue: wgpu::Queue,
+            format: wgpu::TextureFormat,
+            #[allow(unused_variables)] req_features: wgpu::Features,
+            width: u32,
+            height: u32,
+            #[cfg(target_arch = "wasm32")] surface: wgpu::Surface<'static>,
+            #[cfg(target_arch = "wasm32")] config: wgpu::SurfaceConfiguration,
+            #[cfg(not(target_arch = "wasm32"))] _headless_tex: wgpu::Texture,
+            #[cfg(not(target_arch = "wasm32"))] headless_view: wgpu::TextureView,
+            #[cfg(not(target_arch = "wasm32"))] adapter_name: String,
+        ) -> Result<Self, String> {
+
+            // --- Allocate GPU Buffers (Spec §4) ---
+            let frame_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("FrameUniforms"),
+                size: std::mem::size_of::<FrameUniformsGpu>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let star_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("StarsBuffer"),
+                size: (MAX_STARS_GPU * std::mem::size_of::<StarGpu>()) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let planet_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("PlanetsBuffer"),
+                size: (MAX_PLANETS_GPU * std::mem::size_of::<BodyGpu>()) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let moon_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("MoonsBuffer"),
+                size: (MAX_MOONS_GPU * std::mem::size_of::<BodyGpu>()) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let level_meta_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("LevelMetaBuffer"),
+                size: (CLIPMAP_LEVELS * std::mem::size_of::<LevelMetaGpu>()) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            // All 54 toroidal 32^3 pointer grids (~6.75 MB, zeroed = GPU_CELL_EMPTY)
+            let pointer_grid_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ClipmapPointerGrids54"),
+                size: (CLIPMAP_LEVELS * GRID_SLOTS_PER_LEVEL * std::mem::size_of::<u32>()) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let pointer_update_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("DirtyPointerUpdates"),
+                size: (MAX_POINTER_UPDATES_PER_FRAME * std::mem::size_of::<PointerUpdateGpu>())
+                    as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let brick_job_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("DirtyBrickJobs"),
+                size: (MAX_BRICKS_PER_FRAME * std::mem::size_of::<BrickJobGpu>()) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let staging_brick_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("BrickStagingR8Snorm"),
+                size: (MAX_BRICKS_PER_FRAME * STAGING_BYTES_PER_BRICK) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+
+            // 256 x 256 x 256 r8snorm 3D Brick Atlas (32,768 bricks = 16 MB VRAM)
+            #[cfg(feature = "debug_vis")]
+            let atlas_usage = wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC;
+            #[cfg(not(feature = "debug_vis"))]
+            let atlas_usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
+
+            let brick_atlas_tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("BrickAtlas3D"),
+                size: wgpu::Extent3d {
+                    width: ATLAS_TEXEL_DIM,
+                    height: ATLAS_TEXEL_DIM,
+                    depth_or_array_layers: ATLAS_TEXEL_DIM,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D3,
+                format: wgpu::TextureFormat::R8Snorm,
+                usage: atlas_usage,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            let brick_atlas_view =
+                brick_atlas_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+            let brick_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("BrickTrilinearSampler"),
+                address_mode_u: wgpu::AddressMode::ClampToEdge,
+                address_mode_v: wgpu::AddressMode::ClampToEdge,
+                address_mode_w: wgpu::AddressMode::ClampToEdge,
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                ..Default::default()
+            });
+
+            let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("Linear2DSampler"),
+                address_mode_u: wgpu::AddressMode::ClampToEdge,
+                address_mode_v: wgpu::AddressMode::ClampToEdge,
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                ..Default::default()
+            });
+
+            let (hdr_tex, hdr_view, bloom_a_tex, bloom_a_view, bloom_b_tex, bloom_b_view) =
+                Self::create_hdr_targets(&device, width, height);
+
+            // --- Compile WGSL Modules ---
+            let bake_src = format!("{SDF_WGSL}\n{BAKE_BRICK_WGSL}");
+            let raymarch_src = format!("{SDF_WGSL}\n{RAYMARCH_WGSL}");
+            let subpixel_src = format!("{SDF_WGSL}\n{SUBPIXEL_WGSL}");
+
+            let bake_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("BakeBrickShader"),
+                source: wgpu::ShaderSource::Wgsl(bake_src.into()),
+            });
+            let raymarch_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("RaymarchShader"),
+                source: wgpu::ShaderSource::Wgsl(raymarch_src.into()),
+            });
+            let subpixel_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("SubpixelBloomShader"),
+                source: wgpu::ShaderSource::Wgsl(subpixel_src.into()),
+            });
+
+            // --- Pipelines (NO depth buffer anywhere, Spec §1 & §5) ---
+            let update_ptr_pipeline =
+                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("UpdatePointersPipeline"),
+                    layout: None,
+                    module: &bake_module,
+                    entry_point: Some("update_pointers"),
+                    compilation_options: Default::default(),
+                    cache: None,
+                });
+
+            let bake_brick_pipeline =
+                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("BakeBricksPipeline"),
+                    layout: None,
+                    module: &bake_module,
+                    entry_point: Some("bake_bricks"),
+                    compilation_options: Default::default(),
+                    cache: None,
+                });
+
+            let raymarch_pipeline =
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("RaymarchPipeline"),
+                    layout: None,
+                    vertex: wgpu::VertexState {
+                        module: &raymarch_module,
+                        entry_point: Some("vs_main"),
+                        buffers: &[],
+                        compilation_options: Default::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &raymarch_module,
+                        entry_point: Some("fs_main"),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: wgpu::TextureFormat::Rgba16Float,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                        compilation_options: Default::default(),
+                    }),
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: None,
+                    cache: None,
+                });
+
+            let subpixel_pipeline =
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("SubpixelDotPipeline"),
+                    layout: None,
+                    vertex: wgpu::VertexState {
+                        module: &subpixel_module,
+                        entry_point: Some("vs_main"),
+                        buffers: &[],
+                        compilation_options: Default::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &subpixel_module,
+                        entry_point: Some("fs_subpixel_dots"),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: wgpu::TextureFormat::Rgba16Float,
+                            blend: Some(wgpu::BlendState {
+                                color: wgpu::BlendComponent {
+                                    src_factor: wgpu::BlendFactor::One,
+                                    dst_factor: wgpu::BlendFactor::One,
+                                    operation: wgpu::BlendOperation::Add,
+                                },
+                                alpha: wgpu::BlendComponent::OVER,
+                            }),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                        compilation_options: Default::default(),
+                    }),
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: None,
+                    cache: None,
+                });
+
+            let bloom_h_pipeline =
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("BloomHPipeline"),
+                    layout: None,
+                    vertex: wgpu::VertexState {
+                        module: &subpixel_module,
+                        entry_point: Some("vs_main"),
+                        buffers: &[],
+                        compilation_options: Default::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &subpixel_module,
+                        entry_point: Some("fs_bloom_h"),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: wgpu::TextureFormat::Rgba16Float,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                        compilation_options: Default::default(),
+                    }),
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: None,
+                    cache: None,
+                });
+
+            let bloom_v_pipeline =
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("BloomVPipeline"),
+                    layout: None,
+                    vertex: wgpu::VertexState {
+                        module: &subpixel_module,
+                        entry_point: Some("vs_main"),
+                        buffers: &[],
+                        compilation_options: Default::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &subpixel_module,
+                        entry_point: Some("fs_bloom_v"),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: wgpu::TextureFormat::Rgba16Float,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                        compilation_options: Default::default(),
+                    }),
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: None,
+                    cache: None,
+                });
+
+            let composite_pipeline =
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("CompositePipeline"),
+                    layout: None,
+                    vertex: wgpu::VertexState {
+                        module: &subpixel_module,
+                        entry_point: Some("vs_main"),
+                        buffers: &[],
+                        compilation_options: Default::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &subpixel_module,
+                        entry_point: Some("fs_composite"),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                        compilation_options: Default::default(),
+                    }),
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: None,
+                    cache: None,
+                });
+
+            // --- Bind Groups ---
+            let update_ptr_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("UpdatePointersBG"),
+                layout: &update_ptr_pipeline.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: frame_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: pointer_update_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: pointer_grid_buf.as_entire_binding(),
+                    },
+                ],
+            });
+
+            let bake_brick_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("BakeBrickBG"),
+                layout: &bake_brick_pipeline.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: frame_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: planet_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: moon_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: brick_job_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: staging_brick_buf.as_entire_binding(),
+                    },
+                ],
+            });
+
+            let raymarch_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("RaymarchBG"),
+                layout: &raymarch_pipeline.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: frame_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: star_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: planet_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: moon_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: level_meta_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: pointer_grid_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: wgpu::BindingResource::TextureView(&brick_atlas_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: wgpu::BindingResource::Sampler(&brick_sampler),
+                    },
+                ],
+            });
+
+            let subpixel_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("SubpixelBG"),
+                layout: &subpixel_pipeline.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: frame_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: star_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: planet_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: moon_buf.as_entire_binding(),
+                    },
+                ],
+            });
+
+            let (bloom_h_bg, bloom_v_bg, composite_bg) = Self::create_post_bind_groups(
+                &device,
+                &frame_buf,
+                &hdr_view,
+                &bloom_a_view,
+                &bloom_b_view,
+                &linear_sampler,
+                &bloom_h_pipeline,
+                &bloom_v_pipeline,
+                &composite_pipeline,
+            );
+
+            #[cfg(feature = "debug_vis")]
+            let debug = {
+                let debug_cfg_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("DebugConfigUniform"),
+                    size: std::mem::size_of::<DebugConfigGpu>() as u64,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let probe_out_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("DebugProbeOutStorage"),
+                    size: std::mem::size_of::<DebugProbeOutGpu>() as u64,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                    mapped_at_creation: false,
+                });
+                let probe_readback_buf = Arc::new(device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("DebugProbeReadback"),
+                    size: std::mem::size_of::<DebugProbeOutGpu>() as u64,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                }));
+                let brick_bake_frame_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("BrickBakeFrameTracker"),
+                    size: (ATLAS_MAX_BRICKS as usize * std::mem::size_of::<u32>()) as u64,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let atlas_slice_readback_buf =
+                    Arc::new(device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("AtlasSliceReadback"),
+                        size: ATLAS_SLICE_BYTES as u64,
+                        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                        mapped_at_creation: false,
+                    }));
+
+                let rm_dbg_src = format!("{SDF_WGSL}\n{RAYMARCH_DEBUG_WGSL}");
+                let sp_dbg_src = format!("{SDF_WGSL}\n{SUBPIXEL_DEBUG_WGSL}");
+                let rm_dbg_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("RaymarchDebugShader"),
+                    source: wgpu::ShaderSource::Wgsl(rm_dbg_src.into()),
+                });
+                let sp_dbg_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("SubpixelDebugShader"),
+                    source: wgpu::ShaderSource::Wgsl(sp_dbg_src.into()),
+                });
+
+                let raymarch_debug_pipeline =
+                    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                        label: Some("RaymarchDebugPipeline"),
+                        layout: None,
+                        vertex: wgpu::VertexState {
+                            module: &rm_dbg_mod,
+                            entry_point: Some("vs_main"),
+                            buffers: &[],
+                            compilation_options: Default::default(),
+                        },
+                        fragment: Some(wgpu::FragmentState {
+                            module: &rm_dbg_mod,
+                            entry_point: Some("fs_main"),
+                            targets: &[Some(wgpu::ColorTargetState {
+                                format: wgpu::TextureFormat::Rgba16Float,
+                                blend: None,
+                                write_mask: wgpu::ColorWrites::ALL,
+                            })],
+                            compilation_options: Default::default(),
+                        }),
+                        primitive: wgpu::PrimitiveState::default(),
+                        depth_stencil: None,
+                        multisample: wgpu::MultisampleState::default(),
+                        multiview_mask: None,
+                        cache: None,
+                    });
+
+                let subpixel_debug_pipeline =
+                    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                        label: Some("SubpixelDebugPipeline"),
+                        layout: None,
+                        vertex: wgpu::VertexState {
+                            module: &sp_dbg_mod,
+                            entry_point: Some("vs_main"),
+                            buffers: &[],
+                            compilation_options: Default::default(),
+                        },
+                        fragment: Some(wgpu::FragmentState {
+                            module: &sp_dbg_mod,
+                            entry_point: Some("fs_subpixel_dots_debug"),
+                            targets: &[Some(wgpu::ColorTargetState {
+                                format: wgpu::TextureFormat::Rgba16Float,
+                                blend: Some(wgpu::BlendState {
+                                    color: wgpu::BlendComponent {
+                                        src_factor: wgpu::BlendFactor::One,
+                                        dst_factor: wgpu::BlendFactor::One,
+                                        operation: wgpu::BlendOperation::Add,
+                                    },
+                                    alpha: wgpu::BlendComponent::OVER,
+                                }),
+                                write_mask: wgpu::ColorWrites::ALL,
+                            })],
+                            compilation_options: Default::default(),
+                        }),
+                        primitive: wgpu::PrimitiveState::default(),
+                        depth_stencil: None,
+                        multisample: wgpu::MultisampleState::default(),
+                        multiview_mask: None,
+                        cache: None,
+                    });
+
+                let composite_debug_pipeline =
+                    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                        label: Some("CompositeDebugPipeline"),
+                        layout: None,
+                        vertex: wgpu::VertexState {
+                            module: &sp_dbg_mod,
+                            entry_point: Some("vs_main"),
+                            buffers: &[],
+                            compilation_options: Default::default(),
+                        },
+                        fragment: Some(wgpu::FragmentState {
+                            module: &sp_dbg_mod,
+                            entry_point: Some("fs_composite_debug"),
+                            targets: &[Some(wgpu::ColorTargetState {
+                                format,
+                                blend: None,
+                                write_mask: wgpu::ColorWrites::ALL,
+                            })],
+                            compilation_options: Default::default(),
+                        }),
+                        primitive: wgpu::PrimitiveState::default(),
+                        depth_stencil: None,
+                        multisample: wgpu::MultisampleState::default(),
+                        multiview_mask: None,
+                        cache: None,
+                    });
+
+                let raymarch_debug_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("RaymarchDebugBG"),
+                    layout: &raymarch_debug_pipeline.get_bind_group_layout(0),
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: frame_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: star_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: planet_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: moon_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: level_meta_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: pointer_grid_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 6,
+                            resource: wgpu::BindingResource::TextureView(&brick_atlas_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 7,
+                            resource: wgpu::BindingResource::Sampler(&brick_sampler),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 8,
+                            resource: debug_cfg_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 9,
+                            resource: probe_out_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 10,
+                            resource: brick_bake_frame_buf.as_entire_binding(),
+                        },
+                    ],
+                });
+
+                let subpixel_debug_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("SubpixelDebugBG"),
+                    layout: &subpixel_debug_pipeline.get_bind_group_layout(0),
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: frame_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: star_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: planet_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: moon_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 7,
+                            resource: debug_cfg_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 8,
+                            resource: probe_out_buf.as_entire_binding(),
+                        },
+                    ],
+                });
+
+                let composite_debug_bg = Self::create_composite_debug_bg(
+                    &device,
+                    &hdr_view,
+                    &bloom_b_view,
+                    &linear_sampler,
+                    &debug_cfg_buf,
+                    &composite_debug_pipeline,
+                );
+
+                let timestamps = if req_features.contains(wgpu::Features::TIMESTAMP_QUERY) {
+                    let query_set = device.create_query_set(&wgpu::QuerySetDescriptor {
+                        label: Some("GpuPassTimestampQueries"),
+                        ty: wgpu::QueryType::Timestamp,
+                        count: TS_QUERY_COUNT,
+                    });
+                    let resolve_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("GpuTimestampResolveBuf"),
+                        size: TS_BUF_BYTES,
+                        usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+                        mapped_at_creation: false,
+                    });
+                    let readback_buf = Arc::new(device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("GpuTimestampReadbackBuf"),
+                        size: TS_BUF_BYTES,
+                        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                        mapped_at_creation: false,
+                    }));
+                    Some(GpuTimestampResources {
+                        query_set,
+                        resolve_buf,
+                        readback_buf,
+                        period_ns: queue.get_timestamp_period(),
+                        in_flight: Arc::new(AtomicBool::new(false)),
+                        result: Arc::new(Mutex::new(None)),
+                    })
+                } else {
+                    None
+                };
+
+                DebugGpuResources {
+                    debug_cfg_buf,
+                    probe_out_buf,
+                    probe_readback_buf,
+                    brick_bake_frame_buf,
+                    atlas_slice_readback_buf,
+                    raymarch_debug_pipeline,
+                    subpixel_debug_pipeline,
+                    composite_debug_pipeline,
+                    raymarch_debug_bg,
+                    subpixel_debug_bg,
+                    composite_debug_bg,
+                    probe_in_flight: Arc::new(AtomicBool::new(false)),
+                    probe_result: Arc::new(Mutex::new(None)),
+                    slice_in_flight: Arc::new(AtomicBool::new(false)),
+                    slice_result: Arc::new(Mutex::new(None)),
+                    timestamps,
+                    last_cpu_timings: (0.0, 0.0),
+                }
+            };
+
+            Ok(Self {
+                #[cfg(target_arch = "wasm32")]
+                surface,
+                #[cfg(target_arch = "wasm32")]
+                config,
+                #[cfg(not(target_arch = "wasm32"))]
+                _headless_tex,
+                #[cfg(not(target_arch = "wasm32"))]
+                headless_view,
+                #[cfg(not(target_arch = "wasm32"))]
+                adapter_name,
+                device,
+                queue,
+                width,
+                height,
+                frame_buf,
+                star_buf,
+                planet_buf,
+                moon_buf,
+                level_meta_buf,
+                pointer_grid_buf,
+                pointer_update_buf,
+                brick_job_buf,
+                staging_brick_buf,
+                brick_atlas_tex,
+                hdr_tex,
+                hdr_view,
+                bloom_a_tex,
+                bloom_a_view,
+                bloom_b_tex,
+                bloom_b_view,
+                linear_sampler,
+                update_ptr_pipeline,
+                bake_brick_pipeline,
+                raymarch_pipeline,
+                subpixel_pipeline,
+                bloom_h_pipeline,
+                bloom_v_pipeline,
+                composite_pipeline,
+                update_ptr_bg,
+                bake_brick_bg,
+                raymarch_bg,
+                subpixel_bg,
+                bloom_h_bg,
+                bloom_v_bg,
+                composite_bg,
+                #[cfg(feature = "debug_vis")]
+                debug,
+            })
+        }
+
+        fn create_hdr_targets(
+            device: &wgpu::Device,
+            width: u32,
+            height: u32,
+        ) -> (
+            wgpu::Texture,
+            wgpu::TextureView,
+            wgpu::Texture,
+            wgpu::TextureView,
+            wgpu::Texture,
+            wgpu::TextureView,
+        ) {
+            let make = |label: &str, w: u32, h: u32| {
+                let tex = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d {
+                        width: w.max(1),
+                        height: h.max(1),
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                    texture_binding_view_dimension: None,
+                });
+                let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+                (tex, view)
+            };
+            let (hdr_t, hdr_v) = make("HdrColorTarget", width, height);
+            let (ba_t, ba_v) = make("BloomATarget", (width / 2).max(1), (height / 2).max(1));
+            let (bb_t, bb_v) = make("BloomBTarget", (width / 2).max(1), (height / 2).max(1));
+            (hdr_t, hdr_v, ba_t, ba_v, bb_t, bb_v)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn create_post_bind_groups(
+            device: &wgpu::Device,
+            frame_buf: &wgpu::Buffer,
+            hdr_view: &wgpu::TextureView,
+            bloom_a_view: &wgpu::TextureView,
+            bloom_b_view: &wgpu::TextureView,
+            linear_sampler: &wgpu::Sampler,
+            bloom_h_pipeline: &wgpu::RenderPipeline,
+            bloom_v_pipeline: &wgpu::RenderPipeline,
+            composite_pipeline: &wgpu::RenderPipeline,
+        ) -> (wgpu::BindGroup, wgpu::BindGroup, wgpu::BindGroup) {
+            let bloom_h_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("BloomHBG"),
+                layout: &bloom_h_pipeline.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: frame_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::TextureView(hdr_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: wgpu::BindingResource::Sampler(linear_sampler),
+                    },
+                ],
+            });
+            let bloom_v_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("BloomVBG"),
+                layout: &bloom_v_pipeline.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: frame_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: wgpu::BindingResource::TextureView(bloom_a_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: wgpu::BindingResource::Sampler(linear_sampler),
+                    },
+                ],
+            });
+            let composite_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("CompositeBG"),
+                layout: &composite_pipeline.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::TextureView(hdr_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: wgpu::BindingResource::TextureView(bloom_b_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: wgpu::BindingResource::Sampler(linear_sampler),
+                    },
+                ],
+            });
+            (bloom_h_bg, bloom_v_bg, composite_bg)
+        }
+
+        #[cfg(feature = "debug_vis")]
+        fn create_composite_debug_bg(
+            device: &wgpu::Device,
+            hdr_view: &wgpu::TextureView,
+            bloom_b_view: &wgpu::TextureView,
+            linear_sampler: &wgpu::Sampler,
+            debug_cfg_buf: &wgpu::Buffer,
+            composite_debug_pipeline: &wgpu::RenderPipeline,
+        ) -> wgpu::BindGroup {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("CompositeDebugBG"),
+                layout: &composite_debug_pipeline.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::TextureView(hdr_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: wgpu::BindingResource::TextureView(bloom_b_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: wgpu::BindingResource::Sampler(linear_sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: debug_cfg_buf.as_entire_binding(),
+                    },
+                ],
+            })
+        }
+
+        pub fn dimensions(&self) -> (u32, u32) {
+            (self.width, self.height)
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn adapter_name(&self) -> &str {
+            &self.adapter_name
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        pub fn resize(&mut self, canvas: &web_sys::HtmlCanvasElement, width: u32, height: u32) {
+            let w = width.max(64);
+            let h = height.max(64);
+            if w == self.width && h == self.height {
+                return;
+            }
+            self.width = w;
+            self.height = h;
+            canvas.set_width(w);
+            canvas.set_height(h);
+            self.config.width = w;
+            self.config.height = h;
+            self.surface.configure(&self.device, &self.config);
+
+            let (hdr_t, hdr_v, ba_t, ba_v, bb_t, bb_v) =
+                Self::create_hdr_targets(&self.device, w, h);
+            self.hdr_tex = hdr_t;
+            self.hdr_view = hdr_v;
+            self.bloom_a_tex = ba_t;
+            self.bloom_a_view = ba_v;
+            self.bloom_b_tex = bb_t;
+            self.bloom_b_view = bb_v;
+
+            let (bh, bv, comp) = Self::create_post_bind_groups(
+                &self.device,
+                &self.frame_buf,
+                &self.hdr_view,
+                &self.bloom_a_view,
+                &self.bloom_b_view,
+                &self.linear_sampler,
+                &self.bloom_h_pipeline,
+                &self.bloom_v_pipeline,
+                &self.composite_pipeline,
+            );
+            self.bloom_h_bg = bh;
+            self.bloom_v_bg = bv;
+            self.composite_bg = comp;
+
+            #[cfg(feature = "debug_vis")]
+            {
+                self.debug.composite_debug_bg = Self::create_composite_debug_bg(
+                    &self.device,
+                    &self.hdr_view,
+                    &self.bloom_b_view,
+                    &self.linear_sampler,
+                    &self.debug.debug_cfg_buf,
+                    &self.debug.composite_debug_pipeline,
+                );
+            }
+        }
+
+        #[cfg(feature = "debug_vis")]
+        pub fn take_probe_result(&self) -> Option<DebugProbeOutGpu> {
+            self.debug.probe_result.lock().ok().and_then(|mut g| g.take())
+        }
+
+        #[cfg(feature = "debug_vis")]
+        pub fn take_atlas_slice_result(&self) -> Option<Vec<i8>> {
+            self.debug.slice_result.lock().ok().and_then(|mut g| g.take())
+        }
+
+        #[cfg(feature = "debug_vis")]
+        pub fn take_gpu_timings(&self) -> Option<GpuPassTimings> {
+            self.debug
+                .timestamps
+                .as_ref()
+                .and_then(|ts| ts.result.lock().ok().and_then(|mut g| g.take()))
+        }
+
+        #[cfg(feature = "debug_vis")]
+        pub fn gpu_timestamps_supported(&self) -> bool {
+            self.debug.timestamps.is_some()
+        }
+
+        /// Renders a frame and (under debug_vis) returns `(cpu_pack_upload_ms, cpu_encode_submit_ms)`.
+        #[cfg(feature = "debug_vis")]
+        pub fn render(
+            &mut self,
+            state: &EngineState,
+            system: &SolarSystem,
+            clipmap: &ClipmapManager,
+            update: &ClipmapUpdateOutput,
+            time_sec: f32,
+            debug_state: &DebugState,
+            request_atlas_slice_z: Option<u32>,
+        ) -> (f32, f32) {
+            let t_pack0 = now_ms();
+            let use_debug = debug_state.needs_debug_pipeline();
+            let trigger_probe = debug_state.pending_probe_pixel.is_some()
+                && !self.debug.probe_in_flight.load(Ordering::Acquire);
+
+            if use_debug {
+                let basis = quat_basis(state.orientation);
+                let dbg_gpu = debug_state.to_gpu(
+                    basis.forward,
+                    state.player_scale,
+                    state.collided_last_frame,
+                    state.last_collision_normal,
+                );
+                self.queue
+                    .write_buffer(&self.debug.debug_cfg_buf, 0, bytemuck::bytes_of(&dbg_gpu));
+            }
+
+            // Record bake frame indices for Overlay Bit 3 (Dirty / Recently Baked Bricks)
+            let frame_idx = debug_state.frame_index.max(1);
+            for job in update.brick_jobs.iter().take(MAX_BRICKS_PER_FRAME) {
+                self.queue.write_buffer(
+                    &self.debug.brick_bake_frame_buf,
+                    (job.brick_index as u64) * 4,
+                    bytemuck::bytes_of(&frame_idx),
+                );
+            }
+
+            self.render_inner(
+                state,
+                system,
+                clipmap,
+                update,
+                time_sec,
+                use_debug,
+                trigger_probe,
+                request_atlas_slice_z,
+                t_pack0,
+            );
+            self.debug.last_cpu_timings
+        }
+
+        #[cfg(not(feature = "debug_vis"))]
+        pub fn render(
+            &mut self,
+            state: &EngineState,
+            system: &SolarSystem,
+            clipmap: &ClipmapManager,
+            update: &ClipmapUpdateOutput,
+            time_sec: f32,
+        ) {
+            self.render_inner(state, system, clipmap, update, time_sec);
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn render_inner(
+            &mut self,
+            state: &EngineState,
+            system: &SolarSystem,
+            clipmap: &ClipmapManager,
+            update: &ClipmapUpdateOutput,
+            time_sec: f32,
+            #[cfg(feature = "debug_vis")] use_debug: bool,
+            #[cfg(feature = "debug_vis")] trigger_probe: bool,
+            #[cfg(feature = "debug_vis")] request_atlas_slice_z: Option<u32>,
+            #[cfg(feature = "debug_vis")] t_pack0: f64,
+        ) {
+            let ptr_count = update.pointer_updates.len().min(MAX_POINTER_UPDATES_PER_FRAME);
+            let packed = pack_scene(
+                state,
+                system,
+                clipmap,
+                self.width,
+                self.height,
+                time_sec,
+                ptr_count as u32,
+            );
+
+            self.queue
+                .write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&packed.frame));
+            self.queue
+                .write_buffer(&self.star_buf, 0, bytemuck::cast_slice(&packed.stars));
+            self.queue
+                .write_buffer(&self.planet_buf, 0, bytemuck::cast_slice(&packed.planets));
+            self.queue
+                .write_buffer(&self.moon_buf, 0, bytemuck::cast_slice(&packed.moons));
+            self.queue.write_buffer(
+                &self.level_meta_buf,
+                0,
+                bytemuck::cast_slice(&packed.level_metas),
+            );
+
+            #[cfg(feature = "debug_vis")]
+            let t_enc0 = now_ms();
+            #[cfg(feature = "debug_vis")]
+            let record_ts = self
+                .debug
+                .timestamps
+                .as_ref()
+                .map(|ts| !ts.in_flight.load(Ordering::Acquire))
+                .unwrap_or(false);
+
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("SolarSDFFrameEncoder"),
+                });
+
+            // 1. Optional full clear of 54-level pointer buffer (e.g. on seed regenerate)
+            if update.clear_all_pointers {
+                encoder.clear_buffer(&self.pointer_grid_buf, 0, None);
+            }
+
+            // 2. Scatter dirty toroidal pointer updates on GPU
+            if ptr_count > 0 {
+                let gpu_updates: Vec<PointerUpdateGpu> = update
+                    .pointer_updates
+                    .iter()
+                    .take(ptr_count)
+                    .map(|u| PointerUpdateGpu {
+                        global_slot: u.global_slot,
+                        value: u.value,
+                    })
+                    .collect();
+                self.queue.write_buffer(
+                    &self.pointer_update_buf,
+                    0,
+                    bytemuck::cast_slice(&gpu_updates),
+                );
+
+                #[cfg(feature = "debug_vis")]
+                let ptr_ts = if record_ts {
+                    self.debug.timestamps.as_ref().map(|ts| {
+                        wgpu::ComputePassTimestampWrites {
+                            query_set: &ts.query_set,
+                            beginning_of_pass_write_index: Some(0),
+                            end_of_pass_write_index: Some(1),
+                        }
+                    })
+                } else {
+                    None
+                };
+                #[cfg(not(feature = "debug_vis"))]
+                let ptr_ts = None;
+
+                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("UpdatePointersPass"),
+                    timestamp_writes: ptr_ts,
+                });
+                cpass.set_pipeline(&self.update_ptr_pipeline);
+                cpass.set_bind_group(0, &self.update_ptr_bg, &[]);
+                let groups = ((ptr_count as u32) + 63) / 64;
+                cpass.dispatch_workgroups(groups, 1, 1);
+            }
+
+            // 3. Bake newly exposed surface-crossing 8x8x8 bricks -> copy_buffer_to_texture into r8snorm 3D atlas
+            let job_count = update.brick_jobs.len().min(MAX_BRICKS_PER_FRAME);
+            if job_count > 0 {
+                let gpu_jobs: Vec<BrickJobGpu> = update
+                    .brick_jobs
+                    .iter()
+                    .take(job_count)
+                    .map(|j| {
+                        let rel = v3_sub(j.cell_min_world, state.position);
+                        BrickJobGpu {
+                            rel_min_voxel: [
+                                rel[0] as f32,
+                                rel[1] as f32,
+                                rel[2] as f32,
+                                j.voxel_spacing as f32,
+                            ],
+                            meta: [j.brick_index, j.level, j.body_index, j.body_kind as u32],
+                        }
+                    })
+                    .collect();
+                self.queue
+                    .write_buffer(&self.brick_job_buf, 0, bytemuck::cast_slice(&gpu_jobs));
+
+                {
+                    #[cfg(feature = "debug_vis")]
+                    let bake_ts = if record_ts {
+                        self.debug.timestamps.as_ref().map(|ts| {
+                            wgpu::ComputePassTimestampWrites {
+                                query_set: &ts.query_set,
+                                beginning_of_pass_write_index: Some(2),
+                                end_of_pass_write_index: Some(3),
+                            }
+                        })
+                    } else {
+                        None
+                    };
+                    #[cfg(not(feature = "debug_vis"))]
+                    let bake_ts = None;
+
+                    let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("BakeBricksPass"),
+                        timestamp_writes: bake_ts,
+                    });
+                    cpass.set_pipeline(&self.bake_brick_pipeline);
+                    cpass.set_bind_group(0, &self.bake_brick_bg, &[]);
+                    cpass.dispatch_workgroups(job_count as u32, 1, 1);
+                }
+
+                for (i, job) in update.brick_jobs.iter().take(job_count).enumerate() {
+                    let [ox, oy, oz] = brick_index_to_atlas_origin(job.brick_index);
+                    encoder.copy_buffer_to_texture(
+                        wgpu::TexelCopyBufferInfo {
+                            buffer: &self.staging_brick_buf,
+                            layout: wgpu::TexelCopyBufferLayout {
+                                offset: (i * STAGING_BYTES_PER_BRICK) as u64,
+                                bytes_per_row: Some(256),
+                                rows_per_image: Some(BRICK_RES),
+                            },
+                        },
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &self.brick_atlas_tex,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d {
+                                x: ox,
+                                y: oy,
+                                z: oz,
+                            },
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::Extent3d {
+                            width: BRICK_RES,
+                            height: BRICK_RES,
+                            depth_or_array_layers: BRICK_RES,
+                        },
+                    );
+                }
+            }
+
+            // 4. Primary Fullscreen Ray-March Pass -> Linear HDR target (no depth buffer)
+            {
+                #[cfg(feature = "debug_vis")]
+                let rm_ts = if record_ts {
+                    self.debug.timestamps.as_ref().map(|ts| {
+                        wgpu::RenderPassTimestampWrites {
+                            query_set: &ts.query_set,
+                            beginning_of_pass_write_index: Some(4),
+                            end_of_pass_write_index: Some(5),
+                        }
+                    })
+                } else {
+                    None
+                };
+                #[cfg(not(feature = "debug_vis"))]
+                let rm_ts = None;
+
+                let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("RaymarchHdrPass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &self.hdr_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: rm_ts,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                #[cfg(feature = "debug_vis")]
+                if use_debug {
+                    rpass.set_pipeline(&self.debug.raymarch_debug_pipeline);
+                    rpass.set_bind_group(0, &self.debug.raymarch_debug_bg, &[]);
+                } else {
+                    rpass.set_pipeline(&self.raymarch_pipeline);
+                    rpass.set_bind_group(0, &self.raymarch_bg, &[]);
+                }
+                #[cfg(not(feature = "debug_vis"))]
+                {
+                    rpass.set_pipeline(&self.raymarch_pipeline);
+                    rpass.set_bind_group(0, &self.raymarch_bg, &[]);
+                }
+                rpass.draw(0..3, 0..1);
+            }
+
+            // 5. Sub-Pixel Dot Pass (additive into Linear HDR target)
+            {
+                #[cfg(feature = "debug_vis")]
+                let sp_ts = if record_ts {
+                    self.debug.timestamps.as_ref().map(|ts| {
+                        wgpu::RenderPassTimestampWrites {
+                            query_set: &ts.query_set,
+                            beginning_of_pass_write_index: Some(6),
+                            end_of_pass_write_index: Some(7),
+                        }
+                    })
+                } else {
+                    None
+                };
+                #[cfg(not(feature = "debug_vis"))]
+                let sp_ts = None;
+
+                let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("SubpixelDotPass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &self.hdr_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: sp_ts,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                #[cfg(feature = "debug_vis")]
+                if use_debug {
+                    rpass.set_pipeline(&self.debug.subpixel_debug_pipeline);
+                    rpass.set_bind_group(0, &self.debug.subpixel_debug_bg, &[]);
+                } else {
+                    rpass.set_pipeline(&self.subpixel_pipeline);
+                    rpass.set_bind_group(0, &self.subpixel_bg, &[]);
+                }
+                #[cfg(not(feature = "debug_vis"))]
+                {
+                    rpass.set_pipeline(&self.subpixel_pipeline);
+                    rpass.set_bind_group(0, &self.subpixel_bg, &[]);
+                }
+                rpass.draw(0..3, 0..1);
+            }
+
+            // 6. Simple Half-Res Separable Bloom (H then V)
+            {
+                #[cfg(feature = "debug_vis")]
+                let bh_ts = if record_ts {
+                    self.debug.timestamps.as_ref().map(|ts| {
+                        wgpu::RenderPassTimestampWrites {
+                            query_set: &ts.query_set,
+                            beginning_of_pass_write_index: Some(8),
+                            end_of_pass_write_index: Some(9),
+                        }
+                    })
+                } else {
+                    None
+                };
+                #[cfg(not(feature = "debug_vis"))]
+                let bh_ts = None;
+
+                let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("BloomHPass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &self.bloom_a_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: bh_ts,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                rpass.set_pipeline(&self.bloom_h_pipeline);
+                rpass.set_bind_group(0, &self.bloom_h_bg, &[]);
+                rpass.draw(0..3, 0..1);
+            }
+            {
+                #[cfg(feature = "debug_vis")]
+                let bv_ts = if record_ts {
+                    self.debug.timestamps.as_ref().map(|ts| {
+                        wgpu::RenderPassTimestampWrites {
+                            query_set: &ts.query_set,
+                            beginning_of_pass_write_index: Some(10),
+                            end_of_pass_write_index: Some(11),
+                        }
+                    })
+                } else {
+                    None
+                };
+                #[cfg(not(feature = "debug_vis"))]
+                let bv_ts = None;
+
+                let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("BloomVPass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &self.bloom_b_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: bv_ts,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                rpass.set_pipeline(&self.bloom_v_pipeline);
+                rpass.set_bind_group(0, &self.bloom_v_bg, &[]);
+                rpass.draw(0..3, 0..1);
+            }
+
+            // 7. Final HDR + Bloom Composite & Tonemap to Swapchain Canvas (or Headless Target)
+            #[cfg(target_arch = "wasm32")]
+            let frame_tex = match self.surface.get_current_texture() {
+                wgpu::CurrentSurfaceTexture::Success(t)
+                | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
+                wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                    self.surface.configure(&self.device, &self.config);
+                    return;
+                }
+                _ => return,
+            };
+            #[cfg(target_arch = "wasm32")]
+            let swap_view_owned = frame_tex
+                .texture
+                .create_view(&wgpu::TextureViewDescriptor::default());
+            #[cfg(target_arch = "wasm32")]
+            let swap_view = &swap_view_owned;
+            #[cfg(not(target_arch = "wasm32"))]
+            let swap_view = &self.headless_view;
+
+            {
+                #[cfg(feature = "debug_vis")]
+                let comp_ts = if record_ts {
+                    self.debug.timestamps.as_ref().map(|ts| {
+                        wgpu::RenderPassTimestampWrites {
+                            query_set: &ts.query_set,
+                            beginning_of_pass_write_index: Some(12),
+                            end_of_pass_write_index: Some(13),
+                        }
+                    })
+                } else {
+                    None
+                };
+                #[cfg(not(feature = "debug_vis"))]
+                let comp_ts = None;
+
+                let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("CompositePass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: swap_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: comp_ts,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                #[cfg(feature = "debug_vis")]
+                if use_debug {
+                    rpass.set_pipeline(&self.debug.composite_debug_pipeline);
+                    rpass.set_bind_group(0, &self.debug.composite_debug_bg, &[]);
+                } else {
+                    rpass.set_pipeline(&self.composite_pipeline);
+                    rpass.set_bind_group(0, &self.composite_bg, &[]);
+                }
+                #[cfg(not(feature = "debug_vis"))]
+                {
+                    rpass.set_pipeline(&self.composite_pipeline);
+                    rpass.set_bind_group(0, &self.composite_bg, &[]);
+                }
+                rpass.draw(0..3, 0..1);
+            }
+
+            // Optional async readbacks (Click-to-Probe & 3D Brick Atlas Z-Slice Inspector)
+            #[cfg(feature = "debug_vis")]
+            let do_slice_copy = if let Some(z) = request_atlas_slice_z {
+                if !self.debug.slice_in_flight.load(Ordering::Acquire) {
+                    let z_clamped = z.min(ATLAS_TEXEL_DIM - 1);
+                    encoder.copy_texture_to_buffer(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &self.brick_atlas_tex,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d {
+                                x: 0,
+                                y: 0,
+                                z: z_clamped,
+                            },
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::TexelCopyBufferInfo {
+                            buffer: &self.debug.atlas_slice_readback_buf,
+                            layout: wgpu::TexelCopyBufferLayout {
+                                offset: 0,
+                                bytes_per_row: Some(ATLAS_TEXEL_DIM),
+                                rows_per_image: Some(ATLAS_TEXEL_DIM),
+                            },
+                        },
+                        wgpu::Extent3d {
+                            width: ATLAS_TEXEL_DIM,
+                            height: ATLAS_TEXEL_DIM,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            #[cfg(feature = "debug_vis")]
+            if trigger_probe {
+                encoder.copy_buffer_to_buffer(
+                    &self.debug.probe_out_buf,
+                    0,
+                    &self.debug.probe_readback_buf,
+                    0,
+                    std::mem::size_of::<DebugProbeOutGpu>() as u64,
+                );
+            }
+
+            #[cfg(feature = "debug_vis")]
+            if record_ts {
+                if let Some(ts) = &self.debug.timestamps {
+                    encoder.resolve_query_set(&ts.query_set, 0..TS_QUERY_COUNT, &ts.resolve_buf, 0);
+                    encoder.copy_buffer_to_buffer(
+                        &ts.resolve_buf,
+                        0,
+                        &ts.readback_buf,
+                        0,
+                        TS_BUF_BYTES,
+                    );
+                }
+            }
+
+            self.queue.submit(std::iter::once(encoder.finish()));
+            #[cfg(target_arch = "wasm32")]
+            self.queue.present(frame_tex);
+
+            #[cfg(feature = "debug_vis")]
+            {
+                let t_done = now_ms();
+                self.debug.last_cpu_timings = ((t_enc0 - t_pack0) as f32, (t_done - t_enc0) as f32);
+            }
+
+            #[cfg(feature = "debug_vis")]
+            if record_ts {
+                if let Some(ts) = &self.debug.timestamps {
+                    ts.in_flight.store(true, Ordering::Release);
+                    let buf = Arc::clone(&ts.readback_buf);
+                    let in_flight = Arc::clone(&ts.in_flight);
+                    let slot = Arc::clone(&ts.result);
+                    let period_ns = ts.period_ns as f64;
+                    let did_ptr = ptr_count > 0;
+                    let did_bake = job_count > 0;
+                    let slice = buf.slice(..);
+                    let buf_cb = Arc::clone(&buf);
+                    slice.map_async(wgpu::MapMode::Read, move |res| {
+                        if res.is_ok() {
+                            if let Ok(mapped) = buf_cb.slice(..).get_mapped_range() {
+                                if mapped.len() >= (TS_QUERY_COUNT as usize) * 8 {
+                                    let q: &[u64] = bytemuck::cast_slice(
+                                        &mapped[..(TS_QUERY_COUNT as usize) * 8],
+                                    );
+                                    let diff_ms = |s: usize, e: usize| -> f32 {
+                                        if q[e] >= q[s] {
+                                            ((q[e] - q[s]) as f64 * period_ns * 1e-6) as f32
+                                        } else {
+                                            0.0
+                                        }
+                                    };
+                                    let gpu_t = GpuPassTimings {
+                                        supported: true,
+                                        update_pointers_ms: if did_ptr { diff_ms(0, 1) } else { 0.0 },
+                                        bake_bricks_ms: if did_bake { diff_ms(2, 3) } else { 0.0 },
+                                        raymarch_ms: diff_ms(4, 5),
+                                        subpixel_ms: diff_ms(6, 7),
+                                        bloom_h_ms: diff_ms(8, 9),
+                                        bloom_v_ms: diff_ms(10, 11),
+                                        composite_ms: diff_ms(12, 13),
+                                    };
+                                    if let Ok(mut guard) = slot.lock() {
+                                        *guard = Some(gpu_t);
+                                    }
+                                }
+                            }
+                            buf_cb.unmap();
+                        }
+                        in_flight.store(false, Ordering::Release);
+                    });
+                }
+            }
+
+            #[cfg(feature = "debug_vis")]
+            if trigger_probe {
+                self.debug.probe_in_flight.store(true, Ordering::Release);
+                let buf = Arc::clone(&self.debug.probe_readback_buf);
+                let in_flight = Arc::clone(&self.debug.probe_in_flight);
+                let slot = Arc::clone(&self.debug.probe_result);
+                let slice = buf.slice(..);
+                let buf_cb = Arc::clone(&buf);
+                slice.map_async(wgpu::MapMode::Read, move |res| {
+                    if res.is_ok() {
+                        if let Ok(mapped) = buf_cb.slice(..).get_mapped_range() {
+                            if mapped.len() >= std::mem::size_of::<DebugProbeOutGpu>() {
+                                let val: DebugProbeOutGpu = *bytemuck::from_bytes(
+                                    &mapped[..std::mem::size_of::<DebugProbeOutGpu>()],
+                                );
+                                if let Ok(mut guard) = slot.lock() {
+                                    *guard = Some(val);
+                                }
+                            }
+                        }
+                        buf_cb.unmap();
+                    }
+                    in_flight.store(false, Ordering::Release);
+                });
+            }
+
+            #[cfg(feature = "debug_vis")]
+            if do_slice_copy {
+                self.debug.slice_in_flight.store(true, Ordering::Release);
+                let buf = Arc::clone(&self.debug.atlas_slice_readback_buf);
+                let in_flight = Arc::clone(&self.debug.slice_in_flight);
+                let slot = Arc::clone(&self.debug.slice_result);
+                let slice = buf.slice(..);
+                let buf_cb = Arc::clone(&buf);
+                slice.map_async(wgpu::MapMode::Read, move |res| {
+                    if res.is_ok() {
+                        if let Ok(mapped) = buf_cb.slice(..).get_mapped_range() {
+                            let signed: Vec<i8> = mapped.iter().map(|&b| b as i8).collect();
+                            if let Ok(mut guard) = slot.lock() {
+                                *guard = Some(signed);
+                            }
+                        }
+                        buf_cb.unmap();
+                    }
+                    in_flight.store(false, Ordering::Release);
+                });
+            }
+
+            // In headless native benchmark mode, wait for GPU completion & timestamp readback every frame
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+            }
+        }
+    }
+}
+
+#[cfg(any(target_arch = "wasm32", feature = "native_bench"))]
+pub use gpu::WebGpuRenderer;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn validate_wgsl(name: &str, src: &str) {
+        let module = naga::front::wgsl::parse_str(src)
+            .unwrap_or_else(|e| panic!("WGSL parse failed for {name}:\n{}", e.emit_to_string(src)));
+        let mut validator = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::empty(),
+        );
+        validator
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("WGSL validation failed for {name}:\n{e:?}"));
+    }
+
+    #[test]
+    fn gpu_struct_sizes_are_16_byte_aligned() {
+        assert_eq!(std::mem::size_of::<FrameUniformsGpu>(), 96);
+        assert_eq!(std::mem::size_of::<StarGpu>(), 32);
+        assert_eq!(std::mem::size_of::<BodyGpu>(), 160);
+        assert_eq!(std::mem::size_of::<LevelMetaGpu>(), 32);
+        assert_eq!(std::mem::size_of::<BrickJobGpu>(), 32);
+        assert_eq!(std::mem::size_of::<PointerUpdateGpu>(), 8);
+    }
+
+    #[test]
+    fn all_wgsl_shaders_parse_and_validate_strictly() {
+        validate_wgsl("bake_brick", &format!("{SDF_WGSL}\n{BAKE_BRICK_WGSL}"));
+        validate_wgsl("raymarch", &format!("{SDF_WGSL}\n{RAYMARCH_WGSL}"));
+        validate_wgsl("subpixel", &format!("{SDF_WGSL}\n{SUBPIXEL_WGSL}"));
+
+        #[cfg(feature = "debug_vis")]
+        {
+            validate_wgsl(
+                "raymarch_debug",
+                &format!("{SDF_WGSL}\n{RAYMARCH_DEBUG_WGSL}"),
+            );
+            validate_wgsl(
+                "subpixel_debug",
+                &format!("{SDF_WGSL}\n{SUBPIXEL_DEBUG_WGSL}"),
+            );
+        }
+    }
+}
