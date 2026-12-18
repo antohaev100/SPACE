@@ -19,9 +19,9 @@ use crate::debug::{DebugConfigGpu, DebugProbeOutGpu, DebugState};
 ))]
 use crate::profiler::{GpuPassTimings, now_ms};
 
-pub const MAX_STARS_GPU: usize = 4;
-pub const MAX_PLANETS_GPU: usize = 8;
-pub const MAX_MOONS_GPU: usize = 8;
+pub const MAX_STARS_GPU: usize = 32;
+pub const MAX_PLANETS_GPU: usize = 32;
+pub const MAX_MOONS_GPU: usize = 32;
 
 pub const SDF_WGSL: &str = include_str!("shaders/sdf.wgsl");
 pub const BAKE_BRICK_WGSL: &str = include_str!("shaders/bake_brick.wgsl");
@@ -67,6 +67,12 @@ pub struct BodyGpu {
     pub peak_pad: [f32; 4],
     pub far_tint: [f32; 4],
     pub macro_grad_shell: [f32; 4],
+    pub ocean_params: [f32; 4],
+    pub biome_params: [f32; 4],
+    pub ocean_col_arch: [f32; 4],
+    pub flora_col_pad: [f32; 4],
+    pub ice_col_pad: [f32; 4],
+    pub dune_col_pad: [f32; 4],
 }
 
 #[repr(C)]
@@ -185,10 +191,16 @@ pub fn pack_scene(
         let cam_shell = cam_dist - p.radius;
         let radial_up = v3_norm(cam_local);
         let (cell, frac) = split_1m_i32_frac(cam_local);
-        let (cam_macro_disp, cam_macro_grad) = if cam_dist < 1.5e9 {
-            evaluate_macro_terrain_and_grad(cam_local, p.radius, p.max_terrain_height, p.seed)
+        let (cam_macro_disp, cam_macro_grad, cam_cont_signed) = if cam_dist < 1.5e9 {
+            evaluate_macro_terrain_and_grad(
+                cam_local,
+                p.radius,
+                p.max_terrain_height,
+                p.climate.ocean_frac as f64,
+                p.seed,
+            )
         } else {
-            (0.0, [0.0; 3])
+            (0.0, [0.0; 3], 0.0)
         };
         let cam_net_shell = (cam_shell - cam_macro_disp) as f32;
 
@@ -207,7 +219,7 @@ pub fn pack_scene(
             ],
             cam_cell_1m: cell,
             cam_frac_1m: [frac[0], frac[1], frac[2], p.max_terrain_height as f32],
-            meta_u32: [p.seed, p.parent_star_id, 1, 0],
+            meta_u32: [p.seed, p.parent_star_id, 1, p.climate.archetype.as_u32()],
             basin_rough: [
                 p.palette.basin[0],
                 p.palette.basin[1],
@@ -239,6 +251,27 @@ pub fn pack_scene(
                 cam_macro_grad[2],
                 cam_net_shell,
             ],
+            ocean_params: [
+                p.climate.ocean_level_m as f32,
+                p.climate.ocean_frac,
+                p.climate.wetness,
+                p.climate.ice_frac,
+            ],
+            biome_params: [
+                p.climate.habitability,
+                p.climate.flora_density,
+                p.climate.dune_frac,
+                cam_cont_signed,
+            ],
+            ocean_col_arch: [
+                p.palette.ocean[0],
+                p.palette.ocean[1],
+                p.palette.ocean[2],
+                p.climate.archetype.as_u32() as f32,
+            ],
+            flora_col_pad: [p.palette.flora[0], p.palette.flora[1], p.palette.flora[2], 0.0],
+            ice_col_pad: [p.palette.ice[0], p.palette.ice[1], p.palette.ice[2], 0.0],
+            dune_col_pad: [p.palette.dune[0], p.palette.dune[1], p.palette.dune[2], 0.0],
         };
     }
 
@@ -250,10 +283,16 @@ pub fn pack_scene(
         let cam_shell = cam_dist - m.radius;
         let radial_up = v3_norm(cam_local);
         let (cell, frac) = split_1m_i32_frac(cam_local);
-        let (cam_macro_disp, cam_macro_grad) = if cam_dist < 1.5e9 {
-            evaluate_macro_terrain_and_grad(cam_local, m.radius, m.max_terrain_height, m.seed)
+        let (cam_macro_disp, cam_macro_grad, cam_cont_signed) = if cam_dist < 1.5e9 {
+            evaluate_macro_terrain_and_grad(
+                cam_local,
+                m.radius,
+                m.max_terrain_height,
+                m.climate.ocean_frac as f64,
+                m.seed,
+            )
         } else {
-            (0.0, [0.0; 3])
+            (0.0, [0.0; 3], 0.0)
         };
         let cam_net_shell = (cam_shell - cam_macro_disp) as f32;
 
@@ -272,7 +311,7 @@ pub fn pack_scene(
             ],
             cam_cell_1m: cell,
             cam_frac_1m: [frac[0], frac[1], frac[2], m.max_terrain_height as f32],
-            meta_u32: [m.seed, m.parent_planet_id, 2, 0],
+            meta_u32: [m.seed, m.parent_planet_id, 2, m.climate.archetype.as_u32()],
             basin_rough: [
                 m.palette.basin[0],
                 m.palette.basin[1],
@@ -304,6 +343,27 @@ pub fn pack_scene(
                 cam_macro_grad[2],
                 cam_net_shell,
             ],
+            ocean_params: [
+                m.climate.ocean_level_m as f32,
+                m.climate.ocean_frac,
+                m.climate.wetness,
+                m.climate.ice_frac,
+            ],
+            biome_params: [
+                m.climate.habitability,
+                m.climate.flora_density,
+                m.climate.dune_frac,
+                cam_cont_signed,
+            ],
+            ocean_col_arch: [
+                m.palette.ocean[0],
+                m.palette.ocean[1],
+                m.palette.ocean[2],
+                m.climate.archetype.as_u32() as f32,
+            ],
+            flora_col_pad: [m.palette.flora[0], m.palette.flora[1], m.palette.flora[2], 0.0],
+            ice_col_pad: [m.palette.ice[0], m.palette.ice[1], m.palette.ice[2], 0.0],
+            dune_col_pad: [m.palette.dune[0], m.palette.dune[1], m.palette.dune[2], 0.0],
         };
     }
 
@@ -2813,7 +2873,7 @@ mod tests {
     fn gpu_struct_sizes_are_16_byte_aligned() {
         assert_eq!(std::mem::size_of::<FrameUniformsGpu>(), 96);
         assert_eq!(std::mem::size_of::<StarGpu>(), 32);
-        assert_eq!(std::mem::size_of::<BodyGpu>(), 176);
+        assert_eq!(std::mem::size_of::<BodyGpu>(), 272);
         assert_eq!(std::mem::size_of::<LevelMetaGpu>(), 32);
         assert_eq!(std::mem::size_of::<BrickJobGpu>(), 32);
         assert_eq!(std::mem::size_of::<PointerUpdateGpu>(), 8);

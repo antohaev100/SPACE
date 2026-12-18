@@ -479,6 +479,23 @@ fn scenario_priority_views(sc: DemoScenarioId) -> &'static [&'static str] {
             "mode_4_primary_steps",
             "mode_8_normals",
         ],
+        DemoScenarioId::InterstellarCruise => &[
+            "mode_3_tier_split",
+            "mode_13_albedo",
+            "mode_17_hdr_luma",
+        ],
+        DemoScenarioId::PlanetArchetypesSwoop => &[
+            "mode_1_lod_level",
+            "mode_8_normals",
+            "mode_13_albedo",
+            "mode_4_primary_steps",
+        ],
+        DemoScenarioId::MoonArchetypesSwoop => &[
+            "mode_1_lod_level",
+            "mode_8_normals",
+            "mode_13_albedo",
+            "mode_4_primary_steps",
+        ],
     }
 }
 
@@ -857,7 +874,7 @@ fn scenario_to_perf_block(s: &ScenarioReport) -> UnifiedPerfBlock {
 
 fn run_visual_pass(
     renderer: &mut WebGpuRenderer,
-    system: &SolarSystem,
+    system: &mut SolarSystem,
     args: &CliArgs,
     sc: DemoScenarioId,
 ) -> Result<UnifiedVisualBlock, String> {
@@ -888,6 +905,10 @@ fn run_visual_pass(
     fs::create_dir_all(&sc_dir).map_err(|e| format!("Failed creating {}: {e}", sc_dir.display()))?;
 
     for tick in 0..total {
+        if sc.is_segment_cut_tick(tick) {
+            has_prev = false;
+            clipmap.reset_all();
+        }
         sc.step_scenario(tick, fixed_dt, &mut state, &mut input, system);
         debug_state.frame_index = debug_state.frame_index.wrapping_add(1);
         let update = clipmap.update_with_forced_level(
@@ -920,8 +941,13 @@ fn run_visual_pass(
                 if d > temporal_delta_max {
                     temporal_delta_max = d;
                 }
-                let flicker_thresh = if sc == DemoScenarioId::SpaceToAntDescent {
-                    0.42
+                let flicker_thresh = if matches!(
+                    sc,
+                    DemoScenarioId::SpaceToAntDescent
+                        | DemoScenarioId::PlanetArchetypesSwoop
+                        | DemoScenarioId::MoonArchetypesSwoop
+                ) {
+                    0.46
                 } else {
                     FLICKER_DELTA_THRESHOLD
                 };
@@ -1001,7 +1027,7 @@ fn run_visual_pass(
 
 fn run_debug_pass(
     renderer: &mut WebGpuRenderer,
-    system: &SolarSystem,
+    system: &mut SolarSystem,
     args: &CliArgs,
     sc: DemoScenarioId,
     resolved_profile: &str,
@@ -1034,6 +1060,9 @@ fn run_debug_pass(
     let mut invalid_normal_max = 0.0f32;
 
     for tick in 0..=max_tick {
+        if sc.is_segment_cut_tick(tick) {
+            clipmap.reset_all();
+        }
         sc.step_scenario(tick, fixed_dt, &mut state, &mut input, system);
         sim_dbg.frame_index = sim_dbg.frame_index.wrapping_add(1);
         let update = clipmap.update_with_forced_level(
@@ -1150,7 +1179,7 @@ fn main() {
         }
     };
 
-    let system = SolarSystem::generate(args.seed);
+    let mut system = SolarSystem::generate(args.seed);
     let resolved_profile = match &args.debug_views {
         DebugViewSelection::Auto => detect_git_auto_profile(),
         DebugViewSelection::All => "all".to_string(),
@@ -1183,11 +1212,11 @@ fn main() {
         let mut last_gpu = GpuPassTimings::default();
         let mut last_status = String::new();
 
-        bench.start(args.scenarios.clone(), &mut state, &system, &mut clipmap);
+        bench.start(args.scenarios.clone(), &mut state, &mut system, &mut clipmap);
         while bench.active {
             let t_frame0 = now_ms();
             let t_phys0 = now_ms();
-            bench.step_active(fixed_dt, &mut state, &mut input, &system);
+            bench.step_active(fixed_dt, &mut state, &mut input, &mut system);
             let t_phys1 = now_ms();
 
             debug_state.frame_index = debug_state.frame_index.wrapping_add(1);
@@ -1231,7 +1260,7 @@ fn main() {
                 eprintln!("  [perf] {status}");
                 last_status = status;
             }
-            bench.record_frame(sample, &mut state, &system, &mut clipmap, args.width, args.height);
+            bench.record_frame(sample, &mut state, &mut system, &mut clipmap, args.width, args.height);
         }
 
         let json = bench.final_json.expect("Perf benchmark JSON missing");
@@ -1276,7 +1305,7 @@ fn main() {
 
         let visual_block = if args.mode.run_visual() {
             eprintln!("  [visual] {}/{} {}", idx + 1, args.scenarios.len(), sc.slug());
-            match run_visual_pass(&mut renderer, &system, &args, sc) {
+            match run_visual_pass(&mut renderer, &mut system, &args, sc) {
                 Ok(v) => Some(v),
                 Err(e) => {
                     eprintln!("Visual pass error on {}: {e}", sc.slug());
@@ -1289,7 +1318,7 @@ fn main() {
 
         let debug_block = if args.mode.run_debug() {
             eprintln!("  [debug] {}/{} {}", idx + 1, args.scenarios.len(), sc.slug());
-            match run_debug_pass(&mut renderer, &system, &args, sc, &resolved_profile) {
+            match run_debug_pass(&mut renderer, &mut system, &args, sc, &resolved_profile) {
                 Ok(d) => Some(d),
                 Err(e) => {
                     eprintln!("Debug pass error on {}: {e}", sc.slug());

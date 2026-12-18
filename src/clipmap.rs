@@ -1,7 +1,7 @@
 #[cfg(feature = "debug_vis")]
 use crate::profiler::{ClipmapTimings, now_ms};
 use crate::solar_system::{
-    BodyKind, SolarSystem, Vec3, evaluate_solar_system_sdf, v3_len, v3_sub,
+    BodyKind, SolarSystem, Vec3, evaluate_solar_system_sdf, prop_envelope_m, v3_len, v3_sub,
 };
 
 pub const CLIPMAP_LEVELS: usize = 54; // L = 0 (1 mm) to L = 53 (~60 AU)
@@ -343,6 +343,7 @@ impl ClipmapManager {
             radius: f64,
             max_h: f64,
             cam_dist: f64,
+            flora_density: f32,
         }
         let mut bodies = Vec::with_capacity(system.planets.len() + system.moons.len());
         for p in &system.planets {
@@ -351,6 +352,7 @@ impl ClipmapManager {
                 radius: p.radius,
                 max_h: p.max_terrain_height,
                 cam_dist: v3_len(v3_sub(camera_pos, p.position)),
+                flora_density: p.climate.flora_density,
             });
         }
         for m in &system.moons {
@@ -359,6 +361,7 @@ impl ClipmapManager {
                 radius: m.radius,
                 max_h: m.max_terrain_height,
                 cam_dist: v3_len(v3_sub(camera_pos, m.position)),
+                flora_density: m.climate.flora_density,
             });
         }
 
@@ -605,15 +608,17 @@ impl ClipmapManager {
                     // Fast coarse bounding-shell rejection before evaluating noise SDF
                     let mut near_any_shell = false;
                     let mut deep_solid = false;
+                    let mut max_flora = 0.0_f32;
                     for b in &bodies {
                         let d_sph = v3_len(v3_sub(center, b.pos)) - b.radius;
-                        let shell_margin = half_diag + b.max_h * 1.35;
+                        let shell_margin = half_diag + b.max_h * 1.35 + 16.0;
                         if d_sph < -shell_margin {
                             deep_solid = true;
                             break;
                         }
                         if d_sph.abs() <= shell_margin {
                             near_any_shell = true;
+                            max_flora = max_flora.max(b.flora_density);
                         }
                     }
 
@@ -635,10 +640,11 @@ impl ClipmapManager {
                         continue;
                     }
 
-                    // Exact f64 SDF evaluation at brick center (conservative Lipschitz margin for steep terrain ridges)
+                    // Exact f64 SDF evaluation at brick center (conservative margin + prop canopy envelope)
                     let sample = evaluate_solar_system_sdf(center, system, s_l);
                     let thresh = half_diag * 2.4;
-                    if sample.distance > thresh {
+                    let pos_thresh = thresh + prop_envelope_m(s_l, max_flora);
+                    if sample.distance > pos_thresh {
                         self.levels[l].grid.as_mut().unwrap()[slot] = GPU_CELL_EMPTY;
                         pointer_updates.push(DirtyPointerUpdate {
                             global_slot: base_slot + slot as u32,

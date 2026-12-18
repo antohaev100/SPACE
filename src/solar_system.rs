@@ -2,6 +2,11 @@ use serde::{Deserialize, Serialize};
 
 pub const AU_METERS: f64 = 1.495_978_707e11;
 pub const DEFAULT_SEED: u64 = 4_281_974;
+/// Spacing between infinite procedural star-system sectors (~6.73 billion km = 45 AU).
+pub const STAR_SECTOR_SIZE: f64 = 45.0 * AU_METERS;
+pub const MAX_STREAMED_STARS: usize = 32;
+pub const MAX_STREAMED_PLANETS: usize = 32;
+pub const MAX_STREAMED_MOONS: usize = 32;
 
 pub type Vec3 = [f64; 3];
 pub type Quat = [f32; 4]; // [x, y, z, w]
@@ -240,14 +245,111 @@ pub fn parse_seed_input(raw: &str) -> u64 {
     cleaned.parse::<u64>().unwrap_or(DEFAULT_SEED)
 }
 
-// --- Decoupled Star / Planet / Moon Data Structures (Spec §3.1) ---
+#[inline]
+fn sector_seed(universe_seed: u64, sx: i64, sy: i64, sz: i64) -> u64 {
+    let mut h = universe_seed
+        ^ (sx as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ (sy as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+        ^ (sz as u64).wrapping_mul(0x94d0_49bb_1331_11eb);
+    h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h = (h ^ (h >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^ (h >> 31)
+}
+
+// --- Dynamic Pixel-Driven Visibility Formula (Coupled to FOV + Screen Size + Resolution Scale) ---
+
+#[inline]
+pub fn smoothstep(edge0: f64, edge1: f64, x: f64) -> f64 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Returns [0, 1] activation weight for a procedural feature class whose maximum span is `max_span`
+/// at world pixel width `pixel_size = t * pixel_angle`.
+/// Activates BEFORE 1 pixel can see it (at 0.25 px) and reaches full weight by 1.25 px.
+#[inline]
+pub fn pixel_layer_weight(max_span: f64, pixel_size: f64) -> f64 {
+    smoothstep(0.25 * pixel_size, 1.25 * pixel_size, max_span)
+}
+
+/// Dynamic distance at which an object of maximum span `max_span` reaches `px_threshold` pixels.
+#[inline]
+pub fn dynamic_gen_distance(max_span: f64, pixel_angle: f64, px_threshold: f64) -> f64 {
+    max_span / (px_threshold.max(1e-4) * pixel_angle.max(1e-7))
+}
+
+/// Conservative height envelope above base terrain for surface props (layers 12–20) so CPU clipmap
+/// classification allocates all bricks containing trees/boulders/bushes/grass without evaluating them.
+#[inline]
+pub fn prop_envelope_m(voxel_spacing: f64, flora_density: f32) -> f64 {
+    let mut env = 0.0_f64;
+    if voxel_spacing < 42.0 && flora_density > 0.05 {
+        env = env.max(13.5); // Layer 12: Trees
+    } else if voxel_spacing < 14.0 {
+        env = env.max(3.5); // Layer 13-14: Boulders & Bushes
+    } else if voxel_spacing < 1.0 {
+        env = env.max(0.4); // Layer 15-20: Cobbles -> Gravel
+    }
+    env
+}
+
+// --- Hierarchical Archetypes, Climate, & Parent-Consistent Palettes ---
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BodyArchetype {
+    Habitable = 0,
+    AridDesert = 1,
+    Oceanic = 2,
+    Glacial = 3,
+    RockyVolcanic = 4,
+}
+
+impl BodyArchetype {
+    pub fn as_u32(self) -> u32 {
+        self as u32
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Habitable => "Habitable",
+            Self::AridDesert => "Arid Desert",
+            Self::Oceanic => "Oceanic",
+            Self::Glacial => "Glacial",
+            Self::RockyVolcanic => "Rocky Volcanic",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct BodyClimate {
+    pub archetype: BodyArchetype,
+    /// Target fraction of surface area below ocean/basin rim [0.0..0.90].
+    pub ocean_frac: f32,
+    /// 1.0 = liquid oceans & lakes; 0.35 = frozen/slush ice seas; 0.0 = dried-up ocean & lake basins.
+    pub wetness: f32,
+    /// Polar ice cap & glacier coverage [0.0..1.0].
+    pub ice_frac: f32,
+    /// Overall habitability score [0.0..1.0] driving biological layers.
+    pub habitability: f32,
+    /// Probabilistic density of trees, bushes, leaves/pinecones, acorns/nuts, pellets, grass [0.0..1.0].
+    pub flora_density: f32,
+    /// Wind-sculpted sand dunes & sandy hill coverage [0.0..1.0].
+    pub dune_frac: f32,
+    /// Exact sea-level elevation relative to `radius` in meters (computed from `ocean_frac` & `max_terrain_height`).
+    pub ocean_level_m: f64,
+}
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct BodyPalette {
+    pub ocean: Rgb,
     pub basin: Rgb,
     pub plain: Rgb,
     pub ridge: Rgb,
     pub peak: Rgb,
+    pub flora: Rgb,
+    pub ice: Rgb,
+    pub dune: Rgb,
+    /// Area-weighted composite of ocean + continent + flora + ridge + ice (strict scale conservation).
     pub far_tint: Rgb,
 }
 
@@ -255,6 +357,7 @@ pub struct BodyPalette {
 pub struct StarBody {
     pub id: u32,
     pub name: &'static str,
+    pub sector: [i64; 3],
     pub position: Vec3,
     pub radius: f64,
     pub luminosity: f32,
@@ -274,6 +377,7 @@ pub struct PlanetBody {
     pub seed: u32,
     pub max_terrain_height: f64,
     pub terrain_roughness: f32,
+    pub climate: BodyClimate,
     pub palette: BodyPalette,
 }
 
@@ -289,6 +393,7 @@ pub struct MoonBody {
     pub seed: u32,
     pub max_terrain_height: f64,
     pub terrain_roughness: f32,
+    pub climate: BodyClimate,
     pub palette: BodyPalette,
 }
 
@@ -298,251 +403,650 @@ pub struct SolarSystem {
     pub stars: Vec<StarBody>,
     pub planets: Vec<PlanetBody>,
     pub moons: Vec<MoonBody>,
+    last_stream_pos: Vec3,
+    last_stream_pixel_angle: f64,
+    stream_initialized: bool,
 }
 
 fn star_color_from_temp(temp_k: f64) -> Rgb {
-    if temp_k < 4200.0 {
-        [1.0, 0.72, 0.45]
-    } else if temp_k < 5400.0 {
-        [1.0, 0.86, 0.68]
-    } else if temp_k < 6400.0 {
-        [1.0, 0.96, 0.88]
-    } else if temp_k < 8000.0 {
-        [0.92, 0.96, 1.0]
+    if temp_k < 3800.0 {
+        [1.0, 0.62, 0.36]
+    } else if temp_k < 5000.0 {
+        [1.0, 0.78, 0.54]
+    } else if temp_k < 6300.0 {
+        [1.0, 0.95, 0.86]
+    } else if temp_k < 8200.0 {
+        [0.91, 0.96, 1.0]
     } else {
-        [0.78, 0.88, 1.0]
+        [0.74, 0.86, 1.0]
     }
+}
+
+#[inline]
+fn lerp_rgb(a: Rgb, b: Rgb, t: f32) -> Rgb {
+    let t = t.clamp(0.0, 1.0);
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+    ]
 }
 
 fn jitter_rgb(base: Rgb, rng: &mut SplitMix64, amount: f64) -> Rgb {
     [
-        (base[0] as f64 + rng.range(-amount, amount)).clamp(0.03, 1.0) as f32,
-        (base[1] as f64 + rng.range(-amount, amount)).clamp(0.03, 1.0) as f32,
-        (base[2] as f64 + rng.range(-amount, amount)).clamp(0.03, 1.0) as f32,
+        (base[0] as f64 + rng.range(-amount, amount)).clamp(0.02, 0.98) as f32,
+        (base[1] as f64 + rng.range(-amount, amount)).clamp(0.02, 0.98) as f32,
+        (base[2] as f64 + rng.range(-amount, amount)).clamp(0.02, 0.98) as f32,
     ]
 }
 
-struct PlanetArchetype {
-    names: [&'static str; 4],
-    palette: BodyPalette,
-    albedo: f32,
-    roughness: f32,
-    height_ratio: f64,
-}
-
-const ARCHETYPES: [PlanetArchetype; 6] = [
-    PlanetArchetype {
-        names: ["Pyros", "Kaldor", "Ignis", "Vulcanis"],
-        palette: BodyPalette {
-            basin: [0.09, 0.08, 0.08],
-            plain: [0.22, 0.17, 0.15],
-            ridge: [0.46, 0.25, 0.16],
-            peak: [0.82, 0.38, 0.14],
-            far_tint: [0.48, 0.27, 0.19],
-        },
-        albedo: 0.22,
-        roughness: 0.72,
-        height_ratio: 0.0042,
-    },
-    PlanetArchetype {
-        names: ["Aurelia", "Veridia", "Solara", "Caledon"],
-        palette: BodyPalette {
-            basin: [0.11, 0.24, 0.36],
-            plain: [0.44, 0.37, 0.28],
-            ridge: [0.58, 0.36, 0.24],
-            peak: [0.85, 0.86, 0.88],
-            far_tint: [0.46, 0.56, 0.64],
-        },
-        albedo: 0.36,
-        roughness: 0.64,
-        height_ratio: 0.0038,
-    },
-    PlanetArchetype {
-        names: ["Rubicon", "Ochre", "Tharsis", "Sirocco"],
-        palette: BodyPalette {
-            basin: [0.32, 0.17, 0.12],
-            plain: [0.64, 0.34, 0.21],
-            ridge: [0.76, 0.48, 0.31],
-            peak: [0.89, 0.76, 0.64],
-            far_tint: [0.68, 0.39, 0.25],
-        },
-        albedo: 0.29,
-        roughness: 0.58,
-        height_ratio: 0.0048,
-    },
-    PlanetArchetype {
-        names: ["Kronos", "Helion", "Aether", "Hyperion"],
-        palette: BodyPalette {
-            basin: [0.34, 0.27, 0.22],
-            plain: [0.66, 0.55, 0.42],
-            ridge: [0.79, 0.67, 0.52],
-            peak: [0.92, 0.86, 0.76],
-            far_tint: [0.74, 0.62, 0.48],
-        },
-        albedo: 0.52,
-        roughness: 0.32,
-        height_ratio: 0.0014,
-    },
-    PlanetArchetype {
-        names: ["Borealis", "Glacies", "Nyx", "Vesper"],
-        palette: BodyPalette {
-            basin: [0.16, 0.28, 0.38],
-            plain: [0.48, 0.63, 0.74],
-            ridge: [0.72, 0.82, 0.89],
-            peak: [0.92, 0.96, 0.99],
-            far_tint: [0.58, 0.74, 0.86],
-        },
-        albedo: 0.58,
-        roughness: 0.55,
-        height_ratio: 0.0032,
-    },
-    PlanetArchetype {
-        names: ["Thule", "Ultima", "Orpheus", "Erebus"],
-        palette: BodyPalette {
-            basin: [0.18, 0.19, 0.23],
-            plain: [0.38, 0.37, 0.41],
-            ridge: [0.56, 0.54, 0.58],
-            peak: [0.82, 0.84, 0.88],
-            far_tint: [0.48, 0.49, 0.54],
-        },
-        albedo: 0.44,
-        roughness: 0.68,
-        height_ratio: 0.0052,
-    },
+const STAR_NAMES: [&str; 12] = [
+    "Sol", "Vega", "Altair", "Lyra-A", "Kepler", "Cygnus", "Sirius", "Procyon", "Antares",
+    "Arcturus", "Helios", "Rigel",
 ];
 
-const MOON_NAMES: [&str; 6] = ["Selene", "Phobos", "Lyra", "Io-Minor", "Calypso", "Tethys"];
+const PLANET_NAMES: [&str; 20] = [
+    "Pyros", "Aurelia", "Rubicon", "Thalassa", "Borealis", "Veridia", "Kaldor", "Solara",
+    "Ochre", "Pelagios", "Glacies", "Caledon", "Tharsis", "Sirocco", "Nyx", "Vesper", "Orpheus",
+    "Erebus", "Aether", "Hyperion",
+];
 
-impl SolarSystem {
-    pub fn generate(seed: u64) -> Self {
-        let mut rng = SplitMix64::new(seed);
+const MOON_NAMES: [&str; 10] = [
+    "Selene", "Phobos", "Lyra", "Io-Minor", "Calypso", "Tethys", "Europa-II", "Titania", "Oberon",
+    "Rhea",
+];
 
-        let star_temp = rng.range(5100.0, 6800.0);
-        let star_radius = rng.range(6.4e8, 8.2e8);
-        let star = StarBody {
-            id: 0,
-            name: "Sol",
-            position: [0.0, 0.0, 0.0],
-            radius: star_radius,
-            luminosity: rng.range(0.95, 1.45) as f32,
-            temperature_k: star_temp as f32,
-            color: star_color_from_temp(star_temp),
+/// Computes the conserved far-space tint directly from a body's child ocean, continent, flora,
+/// mountain-ridge, dune, and glacier colors weighted by their surface area fractions.
+fn compute_conserved_far_tint(palette: &BodyPalette, climate: &BodyClimate) -> Rgb {
+    let ocean_w = climate.ocean_frac.clamp(0.0, 0.92);
+    let land_w = 1.0 - ocean_w;
+    let ocean_vis = if climate.wetness > 0.5 {
+        palette.ocean
+    } else if climate.wetness > 0.15 {
+        lerp_rgb(palette.ocean, palette.ice, 0.62)
+    } else {
+        // Dried ocean basin shows basin floor / salt flats
+        lerp_rgb(palette.basin, palette.ocean, 0.45)
+    };
+
+    let flora_w = (climate.flora_density * 0.72).clamp(0.0, 0.75);
+    let dune_w = (climate.dune_frac * 0.45 * (1.0 - flora_w)).clamp(0.0, 0.55);
+    let ice_w = (climate.ice_frac * 0.45).clamp(0.0, 0.80);
+    let mtn_w = (0.22 * (1.0 - ice_w)).clamp(0.05, 0.30);
+
+    let mut land_col = lerp_rgb(palette.plain, palette.flora, flora_w);
+    land_col = lerp_rgb(land_col, palette.dune, dune_w);
+    land_col = lerp_rgb(land_col, palette.ridge, mtn_w);
+    land_col = lerp_rgb(land_col, palette.ice, ice_w);
+
+    lerp_rgb(land_col, ocean_vis, ocean_w.min(1.0 - land_w * 0.05))
+}
+
+fn roll_planet_archetype(rng: &mut SplitMix64) -> BodyArchetype {
+    let r = rng.next_f64();
+    if r < 0.50 {
+        BodyArchetype::Habitable // ~50% habitable planets as requested
+    } else if r < 0.68 {
+        BodyArchetype::AridDesert
+    } else if r < 0.78 {
+        BodyArchetype::Oceanic
+    } else if r < 0.90 {
+        BodyArchetype::Glacial
+    } else {
+        BodyArchetype::RockyVolcanic
+    }
+}
+
+fn roll_moon_archetype(rng: &mut SplitMix64) -> BodyArchetype {
+    let r = rng.next_f64();
+    if r < 0.15 {
+        BodyArchetype::Habitable // ~15% rare habitable moons
+    } else if r < 0.52 {
+        BodyArchetype::RockyVolcanic
+    } else if r < 0.78 {
+        BodyArchetype::Glacial
+    } else if r < 0.92 {
+        BodyArchetype::AridDesert
+    } else {
+        BodyArchetype::Oceanic
+    }
+}
+
+/// Generates probabilistic climate + parent-consistent palette for a planet or moon archetype.
+fn generate_climate_and_palette(
+    archetype: BodyArchetype,
+    radius: f64,
+    is_moon: bool,
+    rng: &mut SplitMix64,
+) -> (BodyClimate, BodyPalette, f32, f32, f64) {
+    let height_ratio = match archetype {
+        BodyArchetype::Habitable => rng.range(0.0034, 0.0046),
+        BodyArchetype::AridDesert => rng.range(0.0040, 0.0054),
+        BodyArchetype::Oceanic => rng.range(0.0028, 0.0040),
+        BodyArchetype::Glacial => rng.range(0.0028, 0.0042),
+        BodyArchetype::RockyVolcanic => rng.range(0.0046, 0.0064),
+    } * if is_moon { 1.25 } else { 1.0 };
+    let max_h = radius * height_ratio;
+
+    let (ocean_frac, wetness, ice_frac, habitability, flora_density, dune_frac, albedo, roughness) =
+        match archetype {
+            BodyArchetype::Habitable => (
+                rng.range(0.36, 0.64) as f32,
+                1.0_f32,
+                rng.range(0.14, 0.34) as f32,
+                rng.range(0.75, 1.0) as f32,
+                rng.range(0.62, 0.96) as f32,
+                rng.range(0.22, 0.44) as f32,
+                rng.range(0.34, 0.44) as f32,
+                rng.range(0.58, 0.70) as f32,
+            ),
+            BodyArchetype::AridDesert => (
+                rng.range(0.14, 0.32) as f32, // dried-up ocean/sea basins
+                0.0_f32,
+                rng.range(0.02, 0.10) as f32,
+                rng.range(0.04, 0.14) as f32,
+                rng.range(0.04, 0.14) as f32, // sparse hardy desert shrubs
+                rng.range(0.68, 0.96) as f32,
+                rng.range(0.28, 0.38) as f32,
+                rng.range(0.54, 0.68) as f32,
+            ),
+            BodyArchetype::Oceanic => (
+                rng.range(0.70, 0.86) as f32,
+                1.0_f32,
+                rng.range(0.10, 0.28) as f32,
+                rng.range(0.45, 0.80) as f32,
+                rng.range(0.45, 0.82) as f32,
+                rng.range(0.25, 0.48) as f32,
+                rng.range(0.38, 0.48) as f32,
+                rng.range(0.46, 0.60) as f32,
+            ),
+            BodyArchetype::Glacial => (
+                rng.range(0.38, 0.72) as f32,
+                0.35_f32, // frozen ice seas
+                rng.range(0.72, 0.95) as f32,
+                rng.range(0.0, 0.08) as f32,
+                rng.range(0.0, 0.06) as f32,
+                rng.range(0.12, 0.30) as f32,
+                rng.range(0.54, 0.68) as f32,
+                rng.range(0.42, 0.58) as f32,
+            ),
+            BodyArchetype::RockyVolcanic => (
+                rng.range(0.08, 0.28) as f32, // dried lava/maria basins
+                0.0_f32,
+                rng.range(0.0, 0.08) as f32,
+                0.0_f32,
+                0.0_f32,
+                rng.range(0.10, 0.28) as f32,
+                rng.range(0.22, 0.36) as f32,
+                rng.range(0.70, 0.86) as f32,
+            ),
         };
 
-        let orbital_au = [0.50, 1.05, 1.78, 5.1, 11.4, 24.8];
-        let radius_km: [(f64, f64); 6] = [
-            (2400.0, 3600.0),
-            (5800.0, 6900.0),
-            (3800.0, 5200.0),
-            (28000.0, 46000.0),
-            (14000.0, 22000.0),
-            (2100.0, 3200.0),
+    // Randomize distinct regional color themes per body while keeping parent/child harmony
+    let flora_themes: [Rgb; 4] = [
+        [0.14, 0.34, 0.12], // temperate lush green
+        [0.10, 0.28, 0.16], // boreal pine emerald
+        [0.24, 0.35, 0.11], // olive / golden savanna
+        [0.12, 0.32, 0.26], // alien teal-jade forest
+    ];
+    let flora_base = flora_themes[(rng.next_u32() as usize) % flora_themes.len()];
+
+    let mut palette = match archetype {
+        BodyArchetype::Habitable => BodyPalette {
+            ocean: jitter_rgb([0.04, 0.16, 0.34], rng, 0.03),
+            basin: jitter_rgb([0.16, 0.26, 0.24], rng, 0.04),
+            plain: jitter_rgb([0.36, 0.34, 0.24], rng, 0.05),
+            ridge: jitter_rgb([0.44, 0.39, 0.34], rng, 0.05),
+            peak: jitter_rgb([0.84, 0.87, 0.90], rng, 0.03),
+            flora: jitter_rgb(flora_base, rng, 0.04),
+            ice: jitter_rgb([0.86, 0.92, 0.97], rng, 0.03),
+            dune: jitter_rgb([0.66, 0.56, 0.38], rng, 0.05),
+            far_tint: [0.0; 3],
+        },
+        BodyArchetype::AridDesert => BodyPalette {
+            ocean: jitter_rgb([0.46, 0.37, 0.29], rng, 0.04), // dried evaporite salt/clay flats
+            basin: jitter_rgb([0.36, 0.22, 0.15], rng, 0.04),
+            plain: jitter_rgb([0.62, 0.35, 0.20], rng, 0.06),
+            ridge: jitter_rgb([0.52, 0.27, 0.17], rng, 0.05),
+            peak: jitter_rgb([0.82, 0.64, 0.48], rng, 0.04),
+            flora: jitter_rgb([0.28, 0.31, 0.16], rng, 0.03), // hardy sage scrub
+            ice: jitter_rgb([0.82, 0.80, 0.78], rng, 0.03),
+            dune: jitter_rgb([0.74, 0.48, 0.27], rng, 0.06),
+            far_tint: [0.0; 3],
+        },
+        BodyArchetype::Oceanic => BodyPalette {
+            ocean: jitter_rgb([0.03, 0.20, 0.38], rng, 0.04),
+            basin: jitter_rgb([0.09, 0.32, 0.36], rng, 0.04),
+            plain: jitter_rgb([0.42, 0.40, 0.28], rng, 0.04),
+            ridge: jitter_rgb([0.34, 0.32, 0.30], rng, 0.04),
+            peak: jitter_rgb([0.78, 0.80, 0.82], rng, 0.03),
+            flora: jitter_rgb([0.11, 0.35, 0.16], rng, 0.04),
+            ice: jitter_rgb([0.85, 0.93, 0.98], rng, 0.02),
+            dune: jitter_rgb([0.74, 0.67, 0.49], rng, 0.04),
+            far_tint: [0.0; 3],
+        },
+        BodyArchetype::Glacial => BodyPalette {
+            ocean: jitter_rgb([0.14, 0.28, 0.42], rng, 0.04),
+            basin: jitter_rgb([0.22, 0.34, 0.46], rng, 0.04),
+            plain: jitter_rgb([0.56, 0.68, 0.78], rng, 0.05),
+            ridge: jitter_rgb([0.36, 0.42, 0.49], rng, 0.05),
+            peak: jitter_rgb([0.92, 0.96, 0.99], rng, 0.02),
+            flora: jitter_rgb([0.18, 0.26, 0.22], rng, 0.03),
+            ice: jitter_rgb([0.84, 0.92, 0.98], rng, 0.03),
+            dune: jitter_rgb([0.72, 0.80, 0.88], rng, 0.04), // wind-packed snow dunes
+            far_tint: [0.0; 3],
+        },
+        BodyArchetype::RockyVolcanic => {
+            let warm_tint = rng.next_f64() < 0.45 && !is_moon;
+            if warm_tint {
+                BodyPalette {
+                    ocean: jitter_rgb([0.13, 0.10, 0.10], rng, 0.03), // cooled dark lava maria
+                    basin: jitter_rgb([0.18, 0.14, 0.13], rng, 0.03),
+                    plain: jitter_rgb([0.30, 0.23, 0.20], rng, 0.04),
+                    ridge: jitter_rgb([0.46, 0.30, 0.22], rng, 0.05),
+                    peak: jitter_rgb([0.72, 0.42, 0.24], rng, 0.04),
+                    flora: [0.22, 0.20, 0.18],
+                    ice: jitter_rgb([0.62, 0.64, 0.68], rng, 0.03),
+                    dune: jitter_rgb([0.34, 0.26, 0.22], rng, 0.04), // volcanic ash dunes
+                    far_tint: [0.0; 3],
+                }
+            } else {
+                BodyPalette {
+                    ocean: jitter_rgb([0.16, 0.17, 0.19], rng, 0.03), // dark mare basalt
+                    basin: jitter_rgb([0.22, 0.23, 0.25], rng, 0.03),
+                    plain: jitter_rgb([0.39, 0.40, 0.42], rng, 0.04),
+                    ridge: jitter_rgb([0.56, 0.56, 0.59], rng, 0.04),
+                    peak: jitter_rgb([0.78, 0.79, 0.82], rng, 0.03),
+                    flora: [0.30, 0.31, 0.32],
+                    ice: jitter_rgb([0.76, 0.80, 0.86], rng, 0.03),
+                    dune: jitter_rgb([0.44, 0.44, 0.46], rng, 0.04), // regolith dust drifts
+                    far_tint: [0.0; 3],
+                }
+            }
+        }
+    };
+
+    // Ocean level anchored at 0.0 relative to base radius; continent shelf shifts around ocean_frac
+    let ocean_level_m = 0.0_f64;
+
+    let climate = BodyClimate {
+        archetype,
+        ocean_frac,
+        wetness,
+        ice_frac,
+        habitability,
+        flora_density,
+        dune_frac,
+        ocean_level_m,
+    };
+    palette.far_tint = compute_conserved_far_tint(&palette, &climate);
+
+    (climate, palette, albedo, roughness, max_h)
+}
+
+fn generate_sector_system(
+    universe_seed: u64,
+    sector: [i64; 3],
+    star_id: u32,
+    base_planet_id: u32,
+    base_moon_id: u32,
+) -> (StarBody, Vec<PlanetBody>, Vec<MoonBody>) {
+    let is_home = sector == [0, 0, 0];
+    let s_seed = if is_home {
+        universe_seed
+    } else {
+        sector_seed(universe_seed, sector[0], sector[1], sector[2])
+    };
+    let mut rng = SplitMix64::new(s_seed);
+
+    let star_pos = if is_home {
+        [0.0, 0.0, 0.0]
+    } else {
+        let base = [
+            sector[0] as f64 * STAR_SECTOR_SIZE,
+            sector[1] as f64 * STAR_SECTOR_SIZE,
+            sector[2] as f64 * STAR_SECTOR_SIZE,
         ];
+        [
+            base[0] + rng.range(-0.32, 0.32) * STAR_SECTOR_SIZE,
+            base[1] + rng.range(-0.22, 0.22) * STAR_SECTOR_SIZE,
+            base[2] + rng.range(-0.32, 0.32) * STAR_SECTOR_SIZE,
+        ]
+    };
 
-        let mut planets = Vec::with_capacity(6);
-        let mut moons = Vec::with_capacity(4);
-        let mut moon_id: u32 = 0;
+    let star_temp = if is_home {
+        rng.range(5400.0, 6500.0)
+    } else {
+        rng.range(3200.0, 10800.0)
+    };
+    let star_radius = if is_home {
+        rng.range(6.4e8, 8.2e8)
+    } else {
+        rng.range(3.8e8, 1.65e9)
+    };
+    let star_name = if is_home {
+        "Sol"
+    } else {
+        STAR_NAMES[(rng.next_u32() as usize) % STAR_NAMES.len()]
+    };
+    let star = StarBody {
+        id: star_id,
+        name: star_name,
+        sector,
+        position: star_pos,
+        radius: star_radius,
+        luminosity: rng.range(0.85, 1.75) as f32,
+        temperature_k: star_temp as f32,
+        color: star_color_from_temp(star_temp),
+    };
 
-        for i in 0..6 {
-            let spec = &ARCHETYPES[i];
-            let orbit_dist = orbital_au[i] * rng.range(0.92, 1.08) * AU_METERS;
-            let angle = (i as f64) * 1.12 + rng.range(-0.28, 0.28);
-            let inc = rng.range(-0.045, 0.045);
-            let radius = rng.range(radius_km[i].0, radius_km[i].1) * 1000.0;
-            let local_offset = [
-                angle.cos() * orbit_dist,
-                inc.sin() * orbit_dist,
-                angle.sin() * orbit_dist,
-            ];
-            let position = v3_add(star.position, local_offset);
-            let name = spec.names[(rng.next_u32() as usize) % spec.names.len()];
+    let planet_count = if is_home {
+        6usize
+    } else {
+        3 + (rng.next_u32() as usize % 4)
+    };
 
-            let planet = PlanetBody {
-                id: i as u32,
-                name,
-                parent_star_id: 0,
-                local_offset,
-                position,
-                radius,
-                albedo: spec.albedo,
-                seed: (rng.next_u32() % 90_000) + 1_000,
-                max_terrain_height: radius * spec.height_ratio,
-                terrain_roughness: (spec.roughness as f64 + rng.range(-0.08, 0.08)).clamp(0.15, 0.95)
-                    as f32,
-                palette: BodyPalette {
-                    basin: jitter_rgb(spec.palette.basin, &mut rng, 0.04),
-                    plain: jitter_rgb(spec.palette.plain, &mut rng, 0.05),
-                    ridge: jitter_rgb(spec.palette.ridge, &mut rng, 0.05),
-                    peak: jitter_rgb(spec.palette.peak, &mut rng, 0.03),
-                    far_tint: jitter_rgb(spec.palette.far_tint, &mut rng, 0.05),
-                },
-            };
-            planets.push(planet);
+    let home_orbital_au = [0.50, 1.05, 1.78, 4.2, 9.4, 16.8];
+    let home_radius_km: [(f64, f64); 6] = [
+        (2400.0, 3600.0),
+        (5800.0, 6900.0),
+        (3800.0, 5200.0),
+        (7200.0, 9600.0),
+        (11000.0, 16500.0),
+        (4600.0, 6400.0),
+    ];
+    let home_archetypes = [
+        BodyArchetype::RockyVolcanic,
+        BodyArchetype::Habitable,
+        BodyArchetype::AridDesert,
+        BodyArchetype::Oceanic,
+        BodyArchetype::Glacial,
+        BodyArchetype::Habitable,
+    ];
 
-            let moon_count = match i {
-                1 => 1,
-                3 => 2,
-                4 => 1,
+    let mut planets = Vec::with_capacity(planet_count);
+    let mut moons = Vec::new();
+    let mut moon_counter = base_moon_id;
+
+    for i in 0..planet_count {
+        let archetype = if is_home {
+            home_archetypes[i]
+        } else {
+            roll_planet_archetype(&mut rng)
+        };
+        let orbit_dist = if is_home {
+            home_orbital_au[i] * rng.range(0.92, 1.08) * AU_METERS
+        } else {
+            (0.45 * 2.15_f64.powi(i as i32)) * rng.range(0.82, 1.22) * AU_METERS
+        };
+        let angle = (i as f64) * 1.12 + rng.range(-0.28, 0.28);
+        let inc = rng.range(-0.045, 0.045);
+        let radius = if is_home {
+            rng.range(home_radius_km[i].0, home_radius_km[i].1) * 1000.0
+        } else {
+            match archetype {
+                BodyArchetype::Glacial | BodyArchetype::Oceanic => rng.range(5200.0, 18000.0) * 1000.0,
+                _ => rng.range(2400.0, 9200.0) * 1000.0,
+            }
+        };
+        let local_offset = [
+            angle.cos() * orbit_dist,
+            inc.sin() * orbit_dist,
+            angle.sin() * orbit_dist,
+        ];
+        let position = v3_add(star.position, local_offset);
+        let name = PLANET_NAMES[((base_planet_id as usize) + i) % PLANET_NAMES.len()];
+        let (climate, palette, albedo, roughness, max_h) =
+            generate_climate_and_palette(archetype, radius, false, &mut rng);
+
+        let pid = base_planet_id + i as u32;
+        let planet = PlanetBody {
+            id: pid,
+            name,
+            parent_star_id: star_id,
+            local_offset,
+            position,
+            radius,
+            albedo,
+            seed: (rng.next_u32() % 90_000) + 1_000,
+            max_terrain_height: max_h,
+            terrain_roughness: roughness,
+            climate,
+            palette,
+        };
+        planets.push(planet);
+
+        let moon_count = if is_home {
+            match i {
+                1 => 1, // Rocky moon orbiting flagship habitable planet
+                3 => 2, // 1 Rocky + 1 Habitable moon orbiting oceanic planet
+                4 => 1, // Glacial moon orbiting glacial planet
                 _ => 0,
+            }
+        } else {
+            let r = rng.next_f64();
+            if r < 0.35 {
+                0
+            } else if r < 0.78 {
+                1
+            } else {
+                2
+            }
+        };
+
+        for m in 0..moon_count {
+            let m_arch = if is_home {
+                match (i, m) {
+                    (1, 0) => BodyArchetype::RockyVolcanic,
+                    (3, 0) => BodyArchetype::RockyVolcanic,
+                    (3, 1) => BodyArchetype::Habitable, // Rare habitable moon for benchmarks & fun
+                    (4, 0) => BodyArchetype::Glacial,
+                    _ => roll_moon_archetype(&mut rng),
+                }
+            } else {
+                roll_moon_archetype(&mut rng)
             };
-            for m in 0..moon_count {
-                let m_radius = if i == 1 {
-                    rng.range(1300.0, 1750.0) * 1000.0
-                } else {
-                    rng.range(900.0, 2200.0) * 1000.0
-                };
-                let m_orbit = radius * if i == 1 { 6.5 } else { 3.4 + m as f64 * 2.2 };
-                let m_angle = if i == 1 {
-                    angle + std::f64::consts::PI + 0.52
-                } else {
-                    rng.range(0.0, std::f64::consts::TAU)
-                };
-                let m_elev = if i == 1 { 0.24 } else { rng.range(-0.18, 0.18) };
-                let m_offset = [
-                    m_angle.cos() * m_elev.cos() * m_orbit,
-                    m_elev.sin() * m_orbit,
-                    m_angle.sin() * m_elev.cos() * m_orbit,
-                ];
-                let moon = MoonBody {
-                    id: moon_id,
-                    name: MOON_NAMES[(moon_id as usize) % MOON_NAMES.len()],
-                    parent_planet_id: i as u32,
-                    local_offset: m_offset,
-                    position: v3_add(position, m_offset),
-                    radius: m_radius,
-                    albedo: 0.34,
-                    seed: (rng.next_u32() % 90_000) + 10_000,
-                    max_terrain_height: m_radius * 0.006,
-                    terrain_roughness: 0.78,
-                    palette: BodyPalette {
-                        basin: [0.19, 0.20, 0.22],
-                        plain: [0.39, 0.40, 0.42],
-                        ridge: [0.58, 0.58, 0.60],
-                        peak: [0.78, 0.79, 0.81],
-                        far_tint: [0.55, 0.56, 0.59],
-                    },
-                };
-                moons.push(moon);
-                moon_id += 1;
+            let m_radius = if is_home && i == 1 {
+                rng.range(1350.0, 1750.0) * 1000.0
+            } else {
+                rng.range(850.0, 2300.0) * 1000.0
+            };
+            let m_orbit = radius * if is_home && i == 1 { 6.5 } else { 3.6 + m as f64 * 2.4 };
+            let m_angle = if is_home && i == 1 {
+                angle + std::f64::consts::PI + 0.52
+            } else {
+                rng.range(0.0, std::f64::consts::TAU)
+            };
+            let m_elev = if is_home && i == 1 {
+                0.24
+            } else {
+                rng.range(-0.18, 0.18)
+            };
+            let m_offset = [
+                m_angle.cos() * m_elev.cos() * m_orbit,
+                m_elev.sin() * m_orbit,
+                m_angle.sin() * m_elev.cos() * m_orbit,
+            ];
+            let (m_climate, m_palette, m_albedo, m_rough, m_max_h) =
+                generate_climate_and_palette(m_arch, m_radius, true, &mut rng);
+
+            let moon = MoonBody {
+                id: moon_counter,
+                name: MOON_NAMES[(moon_counter as usize) % MOON_NAMES.len()],
+                parent_planet_id: pid,
+                local_offset: m_offset,
+                position: v3_add(position, m_offset),
+                radius: m_radius,
+                albedo: m_albedo,
+                seed: (rng.next_u32() % 90_000) + 10_000,
+                max_terrain_height: m_max_h,
+                terrain_roughness: m_rough,
+                climate: m_climate,
+                palette: m_palette,
+            };
+            moons.push(moon);
+            moon_counter += 1;
+        }
+    }
+
+    (star, planets, moons)
+}
+
+impl SolarSystem {
+    /// Generates the initial universe view centered on Home Sector `(0, 0, 0)` plus surrounding
+    /// procedural star systems so distant stars are immediately visible as sub-pixel HDR dots.
+    pub fn generate(seed: u64) -> Self {
+        let mut sys = Self {
+            seed,
+            stars: Vec::new(),
+            planets: Vec::new(),
+            moons: Vec::new(),
+            last_stream_pos: [0.0, 0.0, 0.0],
+            last_stream_pixel_angle: 0.001,
+            stream_initialized: false,
+        };
+        sys.stream_around([0.0, 0.0, 0.0], 0.001);
+        sys
+    }
+
+    /// Streams infinite procedural star systems around `camera_pos` using the dynamic `pixel_angle`
+    /// visibility formula. Pre-generates distant stars & nearby planets/moons cheaply for sub-pixel
+    /// HDR dot rendering before they resolve into 1-px disks.
+    pub fn stream_around(&mut self, camera_pos: Vec3, pixel_angle: f64) {
+        let pa = pixel_angle.clamp(1e-6, 0.05);
+        if self.stream_initialized {
+            let moved = v3_len(v3_sub(camera_pos, self.last_stream_pos));
+            let pa_ratio = (pa / self.last_stream_pixel_angle.max(1e-7) - 1.0).abs();
+            // Skip re-streaming when camera hasn't moved far in interplanetary terms
+            if moved < 0.05 * AU_METERS && pa_ratio < 0.15 {
+                return;
+            }
+        }
+        self.last_stream_pos = camera_pos;
+        self.last_stream_pixel_angle = pa;
+        self.stream_initialized = true;
+
+        let cur_sx = (camera_pos[0] / STAR_SECTOR_SIZE).round() as i64;
+        let cur_sy = (camera_pos[1] / STAR_SECTOR_SIZE).round() as i64;
+        let cur_sz = (camera_pos[2] / STAR_SECTOR_SIZE).round() as i64;
+        let in_home_neighborhood = v3_len(camera_pos) < 35.0 * AU_METERS;
+
+        // Dynamic generation horizons coupled to FOV, screen width, and resolution scale:
+        // - Planets pre-generate well before 1 px (0.02 px sub-pixel dot margin, min 28 AU around current star)
+        // - Moons pre-generate well before 1 px (0.04 px sub-pixel dot margin, min 40M km)
+        let planet_gen_dist = dynamic_gen_distance(3.6e7, pa, 0.02).max(28.0 * AU_METERS);
+        let moon_gen_dist = dynamic_gen_distance(4.6e6, pa, 0.04).max(4.0e10);
+
+        struct SectorPack {
+            dist: f64,
+            is_home: bool,
+            star: StarBody,
+            planets: Vec<PlanetBody>,
+            moons: Vec<MoonBody>,
+        }
+
+        let mut packs: Vec<SectorPack> = Vec::with_capacity(27);
+        let mut next_star_id = 0u32;
+        let mut next_planet_id = 0u32;
+        let mut next_moon_id = 0u32;
+
+        // Always generate sector (0,0,0) first when near home so home indices stay rock-solid
+        let mut coords = Vec::with_capacity(27);
+        if in_home_neighborhood {
+            coords.push([0, 0, 0]);
+        }
+        for dz in -1..=1 {
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    let c = [cur_sx + dx, cur_sy + dy, cur_sz + dz];
+                    if in_home_neighborhood && c == [0, 0, 0] {
+                        continue;
+                    }
+                    coords.push(c);
+                }
             }
         }
 
-        Self {
-            seed,
-            stars: vec![star],
-            planets,
-            moons,
+        for c in coords {
+            let (star, planets, moons) =
+                generate_sector_system(self.seed, c, next_star_id, next_planet_id, next_moon_id);
+            next_star_id += 1;
+            next_planet_id += planets.len() as u32;
+            next_moon_id += moons.len() as u32;
+            let dist = v3_len(v3_sub(star.position, camera_pos));
+            packs.push(SectorPack {
+                dist,
+                is_home: c == [0, 0, 0],
+                star,
+                planets,
+                moons,
+            });
         }
+
+        // Sort nearest stars first (keeping Home System at slot 0 when in home neighborhood)
+        packs.sort_by(|a, b| {
+            if in_home_neighborhood {
+                if a.is_home != b.is_home {
+                    return b.is_home.cmp(&a.is_home);
+                }
+            }
+            a.dist.total_cmp(&b.dist)
+        });
+
+        let mut out_stars = Vec::with_capacity(MAX_STREAMED_STARS);
+        let mut out_planets = Vec::with_capacity(MAX_STREAMED_PLANETS);
+        let mut out_moons = Vec::with_capacity(MAX_STREAMED_MOONS);
+
+        for (idx, pack) in packs.into_iter().enumerate() {
+            if out_stars.len() < MAX_STREAMED_STARS {
+                out_stars.push(pack.star);
+            }
+            let include_system_bodies = idx == 0 || pack.dist <= planet_gen_dist;
+            if !include_system_bodies {
+                continue;
+            }
+            for p in pack.planets {
+                if out_planets.len() >= MAX_STREAMED_PLANETS {
+                    break;
+                }
+                let p_dist = v3_len(v3_sub(p.position, camera_pos));
+                let pid = p.id;
+                let keep_home_moons = in_home_neighborhood && pack.is_home;
+                out_planets.push(p);
+                if keep_home_moons || p_dist <= moon_gen_dist {
+                    for m in &pack.moons {
+                        if m.parent_planet_id == pid && out_moons.len() < MAX_STREAMED_MOONS {
+                            out_moons.push(m.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        self.stars = out_stars;
+        self.planets = out_planets;
+        self.moons = out_moons;
+    }
+
+    /// Finds the first planet index matching the given archetype (or falls back to index 0).
+    pub fn find_planet_by_archetype(&self, arch: BodyArchetype) -> usize {
+        self.planets
+            .iter()
+            .position(|p| p.climate.archetype == arch)
+            .unwrap_or(0)
+    }
+
+    /// Finds the first moon index matching the given archetype (or falls back to index 0).
+    pub fn find_moon_by_archetype(&self, arch: BodyArchetype) -> usize {
+        self.moons
+            .iter()
+            .position(|m| m.climate.archetype == arch)
+            .unwrap_or(0)
     }
 }
 
 // --- Unified Multi-Scale Procedural SDF (Matches src/shaders/sdf.wgsl) ---
-
-#[inline]
-pub fn smoothstep(edge0: f64, edge1: f64, x: f64) -> f64 {
-    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
 
 #[inline]
 fn hash3_u32(ix: i32, iy: i32, iz: i32, seed: u32) -> u32 {
@@ -635,92 +1139,162 @@ pub fn value_noise_3d(x: f64, y: f64, z: f64, seed: u32) -> f64 {
 
 #[inline]
 fn smooth_ridge(n: f64) -> f64 {
-    // C2 smooth ridge crest eliminates C0 knife-edge planar creases across large octaves
     (0.515 - (n * n + 0.006).sqrt()) * 1.75
 }
 
+/// Evaluates macro tectonic layers (Layers 3, 4, 6, 7: Oceans, Continents, Mountain Ranges, Islands)
+/// matching `src/shaders/sdf.wgsl`. Returns `(displacement_m, continent_signed)`.
 #[inline]
-fn evaluate_macro_only_f64(
+fn evaluate_macro_layers_f64(
     local_pos: Vec3,
     radius: f64,
     max_terrain_height: f64,
+    ocean_frac: f64,
     body_seed: u32,
-) -> f64 {
-    let mut total = 0.0;
-    let mut wl = (radius * 0.42).max(16384.0);
-    let mut amp = max_terrain_height * 0.55;
-    for oct in 0..4u32 {
-        let inv_wl = 1.0 / wl;
-        let n = value_noise_3d(
-            local_pos[0] * inv_wl,
-            local_pos[1] * inv_wl,
-            local_pos[2] * inv_wl,
-            body_seed.wrapping_add(oct.wrapping_mul(97)),
-        );
-        total += smooth_ridge(n) * amp;
-        wl *= 0.40;
-        amp *= 0.53;
+    voxel_spacing: f64,
+) -> (f64, f64) {
+    // Layer 3 & 4: Oceans & Continents
+    let wl0 = (radius * 0.50).max(32_768.0);
+    let wl1 = (wl0 * 0.42).max(16_384.0);
+    let w_cont = pixel_layer_weight(radius * 1.8, voxel_spacing);
+    if w_cont <= 0.0001 {
+        return (0.0, 0.0);
     }
-    total
+
+    let inv0 = 1.0 / wl0;
+    let n0 = value_noise_3d(
+        local_pos[0] * inv0,
+        local_pos[1] * inv0,
+        local_pos[2] * inv0,
+        body_seed,
+    );
+    let inv1 = 1.0 / wl1;
+    let n1 = value_noise_3d(
+        local_pos[0] * inv1,
+        local_pos[1] * inv1,
+        local_pos[2] * inv1,
+        body_seed.wrapping_add(97),
+    );
+    let cont_raw = n0 * 0.72 + n1 * 0.28;
+    let sea_thresh = (ocean_frac * 2.0 - 1.0) * 0.52;
+    let cont_signed = cont_raw - sea_thresh;
+
+    let shelf = smoothstep(-0.14, 0.14, cont_signed);
+    let mut total = ((shelf * 2.0 - 1.0) * 0.26 + cont_signed * 0.18) * max_terrain_height * w_cont;
+
+    // Layer 6: Mountain Ranges (~1,000 km span)
+    let w_mtn = pixel_layer_weight(1.2e6, voxel_spacing);
+    if w_mtn > 0.0001 {
+        let wl2 = (radius * 0.12).max(16_384.0);
+        let inv2 = 1.0 / wl2;
+        let n2 = value_noise_3d(
+            local_pos[0] * inv2,
+            local_pos[1] * inv2,
+            local_pos[2] * inv2,
+            body_seed.wrapping_add(194),
+        );
+        let land_mask = smoothstep(-0.02, 0.22, cont_signed);
+        let mtn_chain = smooth_ridge(n2).max(0.0);
+        total += mtn_chain * max_terrain_height * (0.44 * (0.28 + 0.72 * land_mask)) * w_mtn;
+    }
+
+    // Layer 7: Islands (~500 km span, emerging from ocean/coastal basins)
+    let w_isl = pixel_layer_weight(5.0e5, voxel_spacing);
+    if w_isl > 0.0001 && ocean_frac > 0.08 {
+        let wl3 = (radius * 0.045).max(16_384.0);
+        let inv3 = 1.0 / wl3;
+        let n3 = value_noise_3d(
+            local_pos[0] * inv3,
+            local_pos[1] * inv3,
+            local_pos[2] * inv3,
+            body_seed.wrapping_add(291),
+        );
+        let ocean_mask = 1.0 - smoothstep(-0.18, 0.06, cont_signed);
+        let isl = smoothstep(0.28, 0.78, n3);
+        total += isl * max_terrain_height * 0.48 * ocean_mask * w_isl;
+    }
+
+    (total, cont_signed)
 }
 
-/// Evaluates the unclamped 4-octave macro terrain displacement (wl >= 171km) and its f64 gradient
-/// at camera-local coordinates once per frame so close-range GPU raymarching skips macro noise completely.
+/// Evaluates unclamped macro layers (wl >= 16.4 km) and their exact f64 gradient at camera-local
+/// coordinates once per frame so close-range GPU raymarching skips macro octaves completely.
 pub fn evaluate_macro_terrain_and_grad(
     local_pos: Vec3,
     radius: f64,
     max_terrain_height: f64,
+    ocean_frac: f64,
     body_seed: u32,
-) -> (f64, [f32; 3]) {
+) -> (f64, [f32; 3], f32) {
     if max_terrain_height <= 0.0 {
-        return (0.0, [0.0; 3]);
+        return (0.0, [0.0; 3], 0.0);
     }
-    let val = evaluate_macro_only_f64(local_pos, radius, max_terrain_height, body_seed);
+    let (val, cont_signed) =
+        evaluate_macro_layers_f64(local_pos, radius, max_terrain_height, ocean_frac, body_seed, 0.001);
     let h = 0.25;
     let inv_2h = 0.5 / h;
-    let gx = (evaluate_macro_only_f64(
+    let gx = (evaluate_macro_layers_f64(
         [local_pos[0] + h, local_pos[1], local_pos[2]],
         radius,
         max_terrain_height,
+        ocean_frac,
         body_seed,
-    ) - evaluate_macro_only_f64(
+        0.001,
+    )
+    .0 - evaluate_macro_layers_f64(
         [local_pos[0] - h, local_pos[1], local_pos[2]],
         radius,
         max_terrain_height,
+        ocean_frac,
         body_seed,
-    )) * inv_2h;
-    let gy = (evaluate_macro_only_f64(
+        0.001,
+    )
+    .0) * inv_2h;
+    let gy = (evaluate_macro_layers_f64(
         [local_pos[0], local_pos[1] + h, local_pos[2]],
         radius,
         max_terrain_height,
+        ocean_frac,
         body_seed,
-    ) - evaluate_macro_only_f64(
+        0.001,
+    )
+    .0 - evaluate_macro_layers_f64(
         [local_pos[0], local_pos[1] - h, local_pos[2]],
         radius,
         max_terrain_height,
+        ocean_frac,
         body_seed,
-    )) * inv_2h;
-    let gz = (evaluate_macro_only_f64(
+        0.001,
+    )
+    .0) * inv_2h;
+    let gz = (evaluate_macro_layers_f64(
         [local_pos[0], local_pos[1], local_pos[2] + h],
         radius,
         max_terrain_height,
+        ocean_frac,
         body_seed,
-    ) - evaluate_macro_only_f64(
+        0.001,
+    )
+    .0 - evaluate_macro_layers_f64(
         [local_pos[0], local_pos[1], local_pos[2] - h],
         radius,
         max_terrain_height,
+        ocean_frac,
         body_seed,
-    )) * inv_2h;
-    (val, [gx as f32, gy as f32, gz as f32])
+        0.001,
+    )
+    .0) * inv_2h;
+    (val, [gx as f32, gy as f32, gz as f32], cont_signed as f32)
 }
 
-/// Early-stop octave-clamped multi-scale terrain displacement in meters (Spec §3.2).
-/// Wavelengths are exact powers of 2 so fine octaves align cleanly with the 256m CPU cell split.
+/// Evaluates all hierarchical terrain layers (Layers 3, 4, 6, 7, 8, 9, 10, 11 + micro-relief / sand grains)
+/// matching `src/shaders/sdf.wgsl`.
 pub fn evaluate_terrain_displacement(
     local_pos: Vec3,
     radius: f64,
     max_terrain_height: f64,
     roughness: f64,
+    climate: &BodyClimate,
     body_seed: u32,
     voxel_spacing: f64,
 ) -> f64 {
@@ -728,103 +1302,185 @@ pub fn evaluate_terrain_displacement(
         return 0.0;
     }
 
-    let min_wavelength = (2.8 * voxel_spacing).max(0.002);
-    let fade_upper = min_wavelength * 2.0;
+    let (mut total, cont_signed) = evaluate_macro_layers_f64(
+        local_pos,
+        radius,
+        max_terrain_height,
+        climate.ocean_frac as f64,
+        body_seed,
+        voxel_spacing,
+    );
 
-    let mut total: f64 = 0.0;
     let rough_boost = 0.75 + roughness * 0.55;
+    let land_mask = smoothstep(-0.04, 0.12, cont_signed);
 
-    // 4 planetary-scale macro octaves (matches src/shaders/sdf.wgsl)
-    let mut wl = (radius * 0.42).max(16384.0);
-    let mut amp = max_terrain_height * 0.55;
-    for oct in 0..4u32 {
-        if wl < min_wavelength {
-            return total.clamp(-max_terrain_height, max_terrain_height);
-        }
-        let fade = smoothstep(min_wavelength, fade_upper, wl);
-        let inv_wl = 1.0 / wl;
-        let n = value_noise_3d(
-            local_pos[0] * inv_wl,
-            local_pos[1] * inv_wl,
-            local_pos[2] * inv_wl,
-            body_seed.wrapping_add(oct.wrapping_mul(97)),
+    // Layer 8: Inland Lakes (~50 km span, 16384 m wavelength)
+    let w_lake = pixel_layer_weight(50_000.0, voxel_spacing);
+    if w_lake > 0.0001 && land_mask > 0.01 {
+        let inv = 1.0 / 16_384.0;
+        let n_lake = value_noise_3d(
+            local_pos[0] * inv,
+            local_pos[1] * inv,
+            local_pos[2] * inv,
+            body_seed.wrapping_add(388),
         );
-        total += smooth_ridge(n) * amp * fade;
-        wl *= 0.40;
-        amp *= 0.53;
+        let basin = smoothstep(-0.42, -0.78, n_lake);
+        total -= basin * max_terrain_height * 0.075 * land_mask * w_lake;
     }
 
-    // 11 exact power-of-two fine octaves (4096m down to 4mm grit)
-    wl = 4096.0;
-    amp = max_terrain_height * 0.032 * rough_boost;
-    for f_oct in 0..11u32 {
-        if wl < min_wavelength {
-            break; // Early-stop octave clamping
-        }
-        let fade = smoothstep(min_wavelength, fade_upper, wl);
-        let inv_wl = 1.0 / wl;
-        let n = value_noise_3d(
-            local_pos[0] * inv_wl,
-            local_pos[1] * inv_wl,
-            local_pos[2] * inv_wl,
-            body_seed.wrapping_add((f_oct + 4).wrapping_mul(97)),
+    // Layer 9: Glaciers & U-shaped Valleys (~20 km span, 4096 m wavelength)
+    let w_val = pixel_layer_weight(20_000.0, voxel_spacing);
+    if w_val > 0.0001 {
+        let inv = 1.0 / 4096.0;
+        let n_val = value_noise_3d(
+            local_pos[0] * inv,
+            local_pos[1] * inv,
+            local_pos[2] * inv,
+            body_seed.wrapping_add(485),
         );
-        let shaped = if f_oct < 2 {
-            smooth_ridge(n)
+        let u_valley = (n_val * n_val + 0.02).sqrt() - 0.55;
+        total += u_valley * max_terrain_height * 0.036 * rough_boost * w_val;
+    }
+
+    // Layer 10: Individual Mountains (~5 km span, 1024 m & 256 m wavelengths)
+    let w_peak = pixel_layer_weight(5_000.0, voxel_spacing);
+    if w_peak > 0.0001 {
+        let inv1024 = 1.0 / 1024.0;
+        let n_p0 = value_noise_3d(
+            local_pos[0] * inv1024,
+            local_pos[1] * inv1024,
+            local_pos[2] * inv1024,
+            body_seed.wrapping_add(582),
+        );
+        total += smooth_ridge(n_p0) * max_terrain_height * 0.018 * rough_boost * w_peak;
+
+        let w_p1 = pixel_layer_weight(1_200.0, voxel_spacing);
+        if w_p1 > 0.0001 {
+            let inv256 = 1.0 / 256.0;
+            let n_p1 = value_noise_3d(
+                local_pos[0] * inv256,
+                local_pos[1] * inv256,
+                local_pos[2] * inv256,
+                body_seed.wrapping_add(679),
+            );
+            total += smooth_ridge(n_p1) * max_terrain_height * 0.0055 * rough_boost * w_p1;
+        }
+    }
+
+    // Layer 11: Sand Dunes & Hills (~100 m span, 64 m rolling hills + 16 m directional wind dunes)
+    let w_dune = pixel_layer_weight(120.0, voxel_spacing);
+    if w_dune > 0.0001 {
+        let inv64 = 1.0 / 64.0;
+        let n_hill = value_noise_3d(
+            local_pos[0] * inv64,
+            local_pos[1] * inv64,
+            local_pos[2] * inv64,
+            body_seed.wrapping_add(776),
+        );
+        total += n_hill * max_terrain_height * 0.0016 * rough_boost * w_dune;
+
+        let w_d16 = pixel_layer_weight(35.0, voxel_spacing);
+        if w_d16 > 0.0001 {
+            let inv16 = 1.0 / 16.0;
+            let n_w = value_noise_3d(
+                local_pos[0] * inv16,
+                local_pos[1] * inv16,
+                local_pos[2] * inv16,
+                body_seed.wrapping_add(873),
+            );
+            let dune_strength = (climate.dune_frac as f64).clamp(0.05, 1.0);
+            let phase = (local_pos[0] * 0.78 + local_pos[2] * 0.62) * (std::f64::consts::TAU / 16.0)
+                + n_w * 2.2;
+            // Asymmetric windward/leeward sand dune crest
+            let dune_wave = phase.sin() + 0.32 * (2.0 * phase - 0.6).sin();
+            total += (n_w * 0.45 + dune_wave * 0.55 * dune_strength)
+                * (max_terrain_height * 0.00045).clamp(0.45, 3.2)
+                * w_d16;
+        }
+    }
+
+    // Fine rocky/soil micro-octaves + Layer 21: Coarse Sand Grains (4m down to 2mm)
+    let fine_wls = [4.0_f64, 1.0, 0.25, 0.0625, 0.015625, 0.00390625];
+    let fine_amps = [0.22_f64, 0.065, 0.018, 0.0048, 0.0014, 0.00045];
+    for (idx, (&wl, &base_amp)) in fine_wls.iter().zip(fine_amps.iter()).enumerate() {
+        let w = pixel_layer_weight(wl * 2.2, voxel_spacing);
+        if w <= 0.0001 {
+            break;
+        }
+        let inv = 1.0 / wl;
+        let n = value_noise_3d(
+            local_pos[0] * inv,
+            local_pos[1] * inv,
+            local_pos[2] * inv,
+            body_seed.wrapping_add(970 + (idx as u32) * 97),
+        );
+        let grain_boost = if idx >= 4 {
+            0.7 + 0.8 * (climate.dune_frac as f64)
         } else {
-            n
+            rough_boost
         };
-        total += shaped * amp * fade;
-        wl *= 0.25;
-        amp *= 0.26;
+        total += n * base_amp * grain_boost * w;
     }
 
     total.clamp(-max_terrain_height, max_terrain_height)
 }
 
-/// Optional deterministic cell-based scattered props hook gated by voxel spacing s(L) (Spec §3.2).
+/// CPU collision-safe surface prop SDF (Trees trunks & Boulders) for player collision.
 pub fn evaluate_surface_props_sdf(
     local_pos: Vec3,
     base_terrain_sdf: f64,
+    climate: &BodyClimate,
     body_seed: u32,
     voxel_spacing: f64,
 ) -> f64 {
-    if voxel_spacing > 0.8 || base_terrain_sdf.abs() > 2.5 {
+    if voxel_spacing > 12.0 || base_terrain_sdf.abs() > 13.5 {
         return base_terrain_sdf;
     }
-
-    let vs_fade = 1.0 - smoothstep(0.45, 0.80, voxel_spacing);
+    let radial_up = v3_norm(local_pos);
+    let ground_p = v3_sub(local_pos, v3_scale(radial_up, base_terrain_sdf));
     let mut d = base_terrain_sdf;
-    let scales = [4.0_f64, 0.5_f64, 0.0625_f64]; // exact divisors of 256m cell split
 
-    for (i, &cell) in scales.iter().enumerate() {
-        if cell < 3.0 * voxel_spacing {
-            break;
+    // Layer 13: Boulders (4m cell)
+    let w_b = pixel_layer_weight(3.5, voxel_spacing);
+    if w_b > 0.01 && base_terrain_sdf.abs() < 3.0 {
+        let cell = 4.0_f64;
+        let inv = 1.0 / cell;
+        let cx = (ground_p[0] * inv).floor();
+        let cy = (ground_p[1] * inv).floor();
+        let cz = (ground_p[2] * inv).floor();
+        let h = hash3(cx as i64 as i32, cy as i64 as i32, cz as i64 as i32, body_seed.wrapping_add(2111));
+        let thresh = 0.82 - 0.08 * (1.0 - climate.habitability as f64);
+        if h > thresh {
+            let center = [(cx + 0.5) * cell, (cy + 0.5) * cell, (cz + 0.5) * cell];
+            let off = v3_sub(ground_p, center);
+            let h_off = v3_sub(off, v3_scale(radial_up, v3_dot(off, radial_up)));
+            let r = (0.42 + (h - thresh) * 3.8).min(1.35) * w_b;
+            let bd = (v3_len_sq(h_off) + (base_terrain_sdf - r * 0.35).powi(2)).sqrt() - r;
+            d = d.min(bd);
         }
-        let fade = smoothstep(3.0 * voxel_spacing, 6.0 * voxel_spacing, cell) * vs_fade;
-        let inv_cell = 1.0 / cell;
-        let cx_f = (local_pos[0] * inv_cell).floor();
-        let cy_f = (local_pos[1] * inv_cell).floor();
-        let cz_f = (local_pos[2] * inv_cell).floor();
-        let h = hash3(
-            cx_f as i64 as i32,
-            cy_f as i64 as i32,
-            cz_f as i64 as i32,
-            body_seed.wrapping_add(911 * (i as u32 + 1)),
-        );
-        let band = (base_terrain_sdf * 1.15).max(-base_terrain_sdf * 0.70);
-        if h > 0.84 && band < cell * 0.30 {
-            let surf_fade = 1.0 - smoothstep(cell * 0.05, cell * 0.30, band);
-            let w = fade * surf_fade;
-            let fx = (local_pos[0] * inv_cell - cx_f - 0.5) * cell;
-            let fy = (local_pos[1] * inv_cell - cy_f - 0.5) * cell;
-            let fz = (local_pos[2] * inv_cell - cz_f - 0.5) * cell;
-            let rock_r = cell * (0.14 + (h - 0.84) * 0.55) * w;
-            let rock_d = (fx * fx + fy * fy + fz * fz).sqrt() - rock_r;
-            let k = rock_r * 0.35 + 1e-5;
-            let t = (0.5 + 0.5 * (d - rock_d) / k).clamp(0.0, 1.0);
-            let smin_d = d * (1.0 - t) + rock_d * t - k * t * (1.0 - t);
-            d = d * (1.0 - w) + smin_d * w;
+    }
+
+    // Layer 12: Tree Trunks (16m cell, only on dry land with flora)
+    let w_t = pixel_layer_weight(12.0, voxel_spacing);
+    if w_t > 0.01 && climate.flora_density > 0.05 && base_terrain_sdf > -0.5 && base_terrain_sdf < 12.5 {
+        let cell = 16.0_f64;
+        let inv = 1.0 / cell;
+        let cx = (ground_p[0] * inv).floor();
+        let cy = (ground_p[1] * inv).floor();
+        let cz = (ground_p[2] * inv).floor();
+        let h = hash3(cx as i64 as i32, cy as i64 as i32, cz as i64 as i32, body_seed.wrapping_add(1777));
+        let tree_thresh = 1.0 - 0.32 * (climate.flora_density as f64);
+        if h > tree_thresh {
+            let center = [(cx + 0.5) * cell, (cy + 0.5) * cell, (cz + 0.5) * cell];
+            let off = v3_sub(ground_p, center);
+            let h_off = v3_sub(off, v3_scale(radial_up, v3_dot(off, radial_up)));
+            let r_horiz = v3_len(h_off);
+            let trunk_r = 0.45 * w_t;
+            let trunk_h = 5.0 * w_t;
+            let dy = (base_terrain_sdf - trunk_h).max(0.0).max(-base_terrain_sdf);
+            let trunk_d = ((r_horiz - trunk_r).max(0.0).powi(2) + dy * dy).sqrt()
+                + (r_horiz - trunk_r).min(0.0).max(base_terrain_sdf - trunk_h);
+            d = d.min(trunk_d);
         }
     }
 
@@ -843,6 +1499,42 @@ pub struct SdfSample {
     pub distance: f64,
     pub body_kind: BodyKind,
     pub body_index: u32,
+}
+
+#[inline]
+fn evaluate_body_sdf_cpu(
+    rel: Vec3,
+    radius: f64,
+    max_h: f64,
+    roughness: f64,
+    climate: &BodyClimate,
+    seed: u32,
+    voxel_spacing: f64,
+) -> f64 {
+    let d_sphere = v3_len(rel) - radius;
+    if d_sphere.abs() >= max_h * 1.35 + 16.0 {
+        return d_sphere;
+    }
+    let disp = evaluate_terrain_displacement(
+        rel,
+        radius,
+        max_h,
+        roughness,
+        climate,
+        seed,
+        voxel_spacing,
+    );
+    let mut d = d_sphere - disp;
+    let is_above_ocean = d_sphere > climate.ocean_level_m + 1.0;
+    if is_above_ocean {
+        d = evaluate_surface_props_sdf(rel, d, climate, seed, voxel_spacing);
+    }
+    // Union analytical liquid/frozen ocean sphere when body has an ocean
+    if climate.wetness > 0.15 && climate.ocean_frac > 0.02 {
+        let d_ocean = d_sphere - climate.ocean_level_m;
+        d = d.min(d_ocean);
+    }
+    d
 }
 
 pub fn evaluate_solar_system_sdf(
@@ -865,20 +1557,15 @@ pub fn evaluate_solar_system_sdf(
 
     for (i, p) in system.planets.iter().enumerate() {
         let rel = v3_sub(world_pos, p.position);
-        let d_sphere = v3_len(rel) - p.radius;
-        let mut d = d_sphere;
-        if d_sphere.abs() < p.max_terrain_height * 1.35 {
-            let disp = evaluate_terrain_displacement(
-                rel,
-                p.radius,
-                p.max_terrain_height,
-                p.terrain_roughness as f64,
-                p.seed,
-                voxel_spacing,
-            );
-            d = d_sphere - disp;
-            d = evaluate_surface_props_sdf(rel, d, p.seed, voxel_spacing);
-        }
+        let d = evaluate_body_sdf_cpu(
+            rel,
+            p.radius,
+            p.max_terrain_height,
+            p.terrain_roughness as f64,
+            &p.climate,
+            p.seed,
+            voxel_spacing,
+        );
         if d < best_dist {
             best_dist = d;
             best_kind = BodyKind::Planet;
@@ -888,20 +1575,15 @@ pub fn evaluate_solar_system_sdf(
 
     for (i, m) in system.moons.iter().enumerate() {
         let rel = v3_sub(world_pos, m.position);
-        let d_sphere = v3_len(rel) - m.radius;
-        let mut d = d_sphere;
-        if d_sphere.abs() < m.max_terrain_height * 1.35 {
-            let disp = evaluate_terrain_displacement(
-                rel,
-                m.radius,
-                m.max_terrain_height,
-                m.terrain_roughness as f64,
-                m.seed,
-                voxel_spacing,
-            );
-            d = d_sphere - disp;
-            d = evaluate_surface_props_sdf(rel, d, m.seed, voxel_spacing);
-        }
+        let d = evaluate_body_sdf_cpu(
+            rel,
+            m.radius,
+            m.max_terrain_height,
+            m.terrain_roughness as f64,
+            &m.climate,
+            m.seed,
+            voxel_spacing,
+        );
         if d < best_dist {
             best_dist = d;
             best_kind = BodyKind::Moon;
@@ -1039,41 +1721,106 @@ pub struct SpawnTransform {
     pub player_scale: f64,
 }
 
-fn find_sunlit_surface_point(
+/// Finds a sunlit, dry-land (above ocean level when possible) surface point on any planet or moon.
+pub fn find_sunlit_land_point_on_body(
     system: &SolarSystem,
-    planet_idx: usize,
+    kind: BodyKind,
+    body_idx: usize,
     voxel_spacing: f64,
 ) -> (Vec3, Vec3, Vec3) {
-    let planet = &system.planets[planet_idx.min(system.planets.len() - 1)];
+    let (b_pos, b_rad, b_max_h, b_rough, b_clim, b_seed) = match kind {
+        BodyKind::Planet => {
+            let p = &system.planets[body_idx.min(system.planets.len().saturating_sub(1))];
+            (
+                p.position,
+                p.radius,
+                p.max_terrain_height,
+                p.terrain_roughness as f64,
+                p.climate,
+                p.seed,
+            )
+        }
+        BodyKind::Moon => {
+            let m = &system.moons[body_idx.min(system.moons.len().saturating_sub(1))];
+            (
+                m.position,
+                m.radius,
+                m.max_terrain_height,
+                m.terrain_roughness as f64,
+                m.climate,
+                m.seed,
+            )
+        }
+        BodyKind::Star => {
+            let p = &system.planets[0];
+            (
+                p.position,
+                p.radius,
+                p.max_terrain_height,
+                p.terrain_roughness as f64,
+                p.climate,
+                p.seed,
+            )
+        }
+    };
+
     let star = &system.stars[0];
-    let to_star = v3_norm(v3_sub(star.position, planet.position));
+    let to_star = v3_norm(v3_sub(star.position, b_pos));
     let up_ref = if to_star[1].abs() > 0.9 {
         [1.0, 0.0, 0.0]
     } else {
         [0.0, 1.0, 0.0]
     };
     let tangent = v3_norm(v3_cross(to_star, up_ref));
-    let radial_up = v3_norm(v3_add(v3_scale(to_star, 0.56), v3_scale(tangent, 0.83)));
+    let bitangent = v3_norm(v3_cross(to_star, tangent));
 
-    let mut lo = planet.radius - planet.max_terrain_height * 1.1;
-    let mut hi = planet.radius + planet.max_terrain_height * 1.25;
-    for _ in 0..38 {
+    // Search sunlit hemisphere candidates for solid dry land (moderate elevation near coasts/plains)
+    let mut chosen_up = v3_norm(v3_add(v3_scale(to_star, 0.58), v3_scale(tangent, 0.81)));
+    let mut best_score = f64::NEG_INFINITY;
+    for k in 0..24 {
+        let ang = (k as f64) * 0.261_799;
+        let lat = ((k % 5) as f64 - 2.0) * 0.16;
+        let cand = v3_norm(v3_add(
+            v3_add(v3_scale(to_star, 0.65), v3_scale(tangent, ang.cos() * 0.72)),
+            v3_scale(bitangent, ang.sin() * 0.45 + lat),
+        ));
+        let rel = v3_scale(cand, b_rad);
+        let disp = evaluate_terrain_displacement(rel, b_rad, b_max_h, b_rough, &b_clim, b_seed, 10.0);
+        let above = disp - b_clim.ocean_level_m;
+        // Prefer gentle dry land slightly above ocean level (ideal for trees, dunes, grass, & coasts)
+        let score = if above > 15.0 && above < b_max_h * 0.42 {
+            1000.0 - (above - b_max_h * 0.12).abs()
+        } else if above > 2.0 {
+            200.0 + above.min(b_max_h * 0.5)
+        } else {
+            above
+        };
+        if score > best_score {
+            best_score = score;
+            chosen_up = cand;
+        }
+    }
+
+    let mut lo = b_rad - b_max_h * 1.1;
+    let mut hi = b_rad + b_max_h * 1.25;
+    for _ in 0..42 {
         let mid = 0.5 * (lo + hi);
-        let p = v3_add(planet.position, v3_scale(radial_up, mid));
-        let d = evaluate_solar_system_sdf(p, system, voxel_spacing).distance;
+        let rel = v3_scale(chosen_up, mid);
+        let d = evaluate_body_sdf_cpu(rel, b_rad, b_max_h, b_rough, &b_clim, b_seed, voxel_spacing);
         if d > 0.0 {
             hi = mid;
         } else {
             lo = mid;
         }
     }
-    let surface_pos = v3_add(planet.position, v3_scale(radial_up, hi));
-    (surface_pos, radial_up, to_star)
+    let surface_pos = v3_add(b_pos, v3_scale(chosen_up, hi));
+    (surface_pos, chosen_up, to_star)
 }
 
 pub fn planet_surface_spawn(system: &SolarSystem) -> SpawnTransform {
     let player_scale = 2.0;
-    let (surface_pos, radial_up, sun_dir) = find_sunlit_surface_point(system, 1, 0.5);
+    let (surface_pos, radial_up, sun_dir) =
+        find_sunlit_land_point_on_body(system, BodyKind::Planet, 1, 0.5);
     let position = v3_add(surface_pos, v3_scale(radial_up, 32.0));
     let horiz_sun = v3_norm(v3_sub(sun_dir, v3_scale(radial_up, v3_dot(sun_dir, radial_up))));
     let look_dir = v3_norm(v3_add(v3_scale(horiz_sun, 0.96), v3_scale(radial_up, -0.14)));
@@ -1112,15 +1859,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn deterministic_generation() {
+    fn deterministic_generation_and_infinite_streaming() {
         let a = SolarSystem::generate(DEFAULT_SEED);
         let b = SolarSystem::generate(DEFAULT_SEED);
-        assert_eq!(a.stars.len(), 1);
-        assert_eq!(a.planets.len(), 6);
-        assert!(!a.moons.is_empty());
+        // 3x3x3 star neighborhood around home sector = 27 stars pre-generated for sub-pixel dots
+        assert_eq!(a.stars.len(), 27);
+        assert!(a.planets.len() >= 6);
+        assert!(a.moons.len() >= 4);
         assert_eq!(a.planets[1].position, b.planets[1].position);
         assert_eq!(a.planets[1].radius, b.planets[1].radius);
+        assert_eq!(a.planets[1].climate.archetype, BodyArchetype::Habitable);
         assert_eq!(a.moons[0].position, b.moons[0].position);
+
+        // Flying to a distant sector deterministically streams a completely new star system
+        let mut far = SolarSystem::generate(DEFAULT_SEED);
+        far.stream_around([STAR_SECTOR_SIZE * 5.0, 0.0, -STAR_SECTOR_SIZE * 3.0], 0.001);
+        assert_eq!(far.stars.len(), 27);
+        assert_eq!(far.stars[0].sector, [5, 0, -3]);
+        assert!(!far.planets.is_empty());
+    }
+
+    #[test]
+    fn pixel_layer_activates_before_one_pixel() {
+        // Object span = 100 m at 4K 90 deg -> pixel_size ~ 100 m at 192 km (1 px)
+        // Must already be > 0 at 0.5 px (pixel_size = 200 m) and == 1.0 by 1.5 px (pixel_size = 66 m)
+        assert!(pixel_layer_weight(100.0, 200.0) > 0.0);
+        assert_eq!(pixel_layer_weight(100.0, 500.0), 0.0);
+        assert_eq!(pixel_layer_weight(100.0, 60.0), 1.0);
     }
 
     #[test]
@@ -1129,7 +1894,6 @@ mod tests {
         let spawn = planet_surface_spawn(&sys);
         let planet = &sys.planets[1];
         let radial_up = v3_norm(v3_sub(spawn.position, planet.position));
-        // Place camera slightly inside the planet surface
         let buried = v3_sub(spawn.position, v3_scale(radial_up, 40.0));
         let vel = v3_scale(radial_up, -10.0);
         let res = resolve_player_collision(buried, vel, 2.0, &sys, false);

@@ -301,35 +301,22 @@ fn eval_body_sdf_dbg(body: BodyGpu, p: vec3<f32>, voxel_spacing: f32) -> vec3<f3
     let max_h = body.cam_frac_1m.w;
     let disable_fade = (debug.flags & 2u) != 0u;
 
-    if (cam_dist < 1.5e9 && cam_shell <= radius * 0.25 && dot(p, p) < 10000.0 && voxel_spacing < 2.0 && !disable_fade && debug.max_octave_override < 0) {
-        let sph_delta = precise_sphere_delta(body, p);
-        if (abs(cam_shell + sph_delta) >= max_h * 1.12) {
-            return vec3<f32>(cam_shell + sph_delta, 0.0, 1.0);
-        }
-        let macro_delta = dot(body.macro_grad_shell.xyz, p);
-        let d_net = body.macro_grad_shell.w + sph_delta - macro_delta;
-        var d = d_net;
-        if (max_h > 0.0) {
-            let disp_fine = evaluate_body_fine_octaves(body, p, d_net, voxel_spacing);
-            let total_disp = body.far_tint.w + macro_delta + disp_fine;
-            d = select(
-                (cam_shell + sph_delta) - clamp(total_disp, -max_h, max_h),
-                d_net - disp_fine,
-                abs(total_disp) <= max_h,
-            );
-        }
-        let d_props = evaluate_body_props(body, p, d, voxel_spacing);
-        return vec3<f32>(d_props, 11.0, 1.0);
+    if (!disable_fade && debug.max_octave_override < 0) {
+        let d = evaluate_single_body_sdf(body, p, voxel_spacing);
+        return vec3<f32>(d, 11.0, 1.0);
     }
 
     let d_sphere = precise_sphere_sdf(body, p);
-    if (abs(d_sphere) >= max_h * 1.12) {
+    if (abs(d_sphere) >= max_h * 1.12 + 16.0) {
         return vec3<f32>(d_sphere, 0.0, 1.0);
     }
     let disp_info = eval_displacement_dbg(body, p, d_sphere, voxel_spacing);
-    let d = d_sphere - disp_info.x;
-    let d_props = evaluate_body_props(body, p, d, voxel_spacing);
-    return vec3<f32>(d_props, disp_info.y, disp_info.z);
+    var d = d_sphere - disp_info.x;
+    d = evaluate_body_props_ex(body, p, d_sphere, d, voxel_spacing).x;
+    if (body.ocean_params.z > 0.15 && body.ocean_params.y > 0.02) {
+        d = min(d, d_sphere - body.ocean_params.x);
+    }
+    return vec3<f32>(d, disp_info.y, disp_info.z);
 }
 
 fn eval_target_body_dbg(kind: u32, idx: u32, p: vec3<f32>, voxel_spacing: f32) -> f32 {
@@ -704,7 +691,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let b = planets[i];
         let ang_diam = (2.0 * b.rel_pos_radius.w) / max(b.ridge_dist.w, 1.0);
         if (ang_diam < 0.75 * pixel_angle) { continue; }
-        let bound_r = b.rel_pos_radius.w + b.cam_frac_1m.w * 0.92 + 4.0;
+        let bound_r = b.rel_pos_radius.w + b.cam_frac_1m.w * 1.05 + 16.0;
         let hit = ray_sphere_intersect(b.rel_pos_radius.xyz, bound_r, rd);
         if (hit.y > 0.0) {
             let t0 = max(0.0, hit.x);
@@ -720,7 +707,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let b = moons[i];
         let ang_diam = (2.0 * b.rel_pos_radius.w) / max(b.ridge_dist.w, 1.0);
         if (ang_diam < 0.75 * pixel_angle) { continue; }
-        let bound_r = b.rel_pos_radius.w + b.cam_frac_1m.w * 0.92 + 4.0;
+        let bound_r = b.rel_pos_radius.w + b.cam_frac_1m.w * 1.05 + 16.0;
         let hit = ray_sphere_intersect(b.rel_pos_radius.xyz, bound_r, rd);
         if (hit.y > 0.0) {
             let t0 = max(0.0, hit.x);
@@ -1021,7 +1008,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         if (target_kind == 1u) { body = planets[target_idx]; } else { body = moons[target_idx]; }
 
         let normal = estimate_normal_dbg(target_kind, target_idx, hit_p, hit_voxel, hit_brick_idx, hit_level);
-        let albedo = evaluate_body_albedo(body, hit_p, normal, t_hit);
+        let mat = evaluate_body_material(body, hit_p, normal, hit_voxel, t_hit);
+        let albedo = mat.albedo;
 
         // Evaluate exact SDF + octave stats when needed for mode 10, overlay bit 8, or probe
         var exact_info = vec3<f32>(0.0, 0.0, 1.0);
@@ -1066,7 +1054,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 if (si == 0u) { primary_shadow = sh_res.x; }
 
                 let half_vec = normalize(light_dir - rd);
-                let spec = pow(max(dot(normal, half_vec), 0.0), 28.0) * (1.0 - body.basin_rough.w) * 0.25;
+                let shininess = mix(12.0, 140.0, clamp(1.0 - mat.roughness, 0.0, 1.0));
+                let spec = pow(max(dot(normal, half_vec), 0.0), shininess) * mat.spec_strength;
                 let sun_rad = s.color_lum.rgb * (s.color_lum.w * 2.4);
                 direct_white = direct_white + sun_rad * (vec3<f32>(ndotl) + vec3<f32>(spec)) * sh_res.x;
                 direct_lit = direct_lit + sun_rad * (albedo * ndotl + vec3<f32>(spec)) * sh_res.x;

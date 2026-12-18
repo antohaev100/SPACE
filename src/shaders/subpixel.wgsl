@@ -95,10 +95,15 @@ fn fs_subpixel_dots(in: VsOut) -> @location(0) vec4<f32> {
             continue;
         }
         let au = dist / 1.4959787e11;
-        let flux = clamp(s.color_lum.w / max(au * au * 0.08, 0.02), 0.35, 18.0);
-        let sigma = pixel_angle * 1.15;
+        let is_far_star = au > 25.0;
+        let flux = select(
+            clamp(s.color_lum.w / max(au * au * 0.08, 0.02), 0.35, 18.0),
+            clamp(s.color_lum.w * 120.0 / max(au * au, 625.0), 0.22, 4.0),
+            is_far_star,
+        );
+        let sigma = pixel_angle * select(1.15, 0.90, is_far_star);
         let core = exp(-0.5 * (ang / sigma) * (ang / sigma));
-        let halo = exp(-ang / (pixel_angle * 4.5)) * 0.22;
+        let halo = exp(-ang / (pixel_angle * select(4.5, 2.8, is_far_star))) * select(0.22, 0.14, is_far_star);
         accum = accum + s.color_lum.rgb * (flux * (core + halo));
     }
 

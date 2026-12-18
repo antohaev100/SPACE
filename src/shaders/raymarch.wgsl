@@ -416,7 +416,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             if ((2.0 * b.rel_pos_radius.w) / max(b.ridge_dist.w, 1.0) < 0.75 * pixel_angle) {
                 continue;
             }
-            let bound_r = b.rel_pos_radius.w + b.cam_frac_1m.w * 0.92 + 4.0;
+            let bound_r = b.rel_pos_radius.w + b.cam_frac_1m.w * 1.05 + 16.0;
             let hit = ray_sphere_intersect(b.rel_pos_radius.xyz, bound_r, rd);
             if (hit.y > 0.0) {
                 let t0 = max(0.0, hit.x);
@@ -437,7 +437,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             if ((2.0 * b.rel_pos_radius.w) / max(b.ridge_dist.w, 1.0) < 0.75 * pixel_angle) {
                 continue;
             }
-            let bound_r = b.rel_pos_radius.w + b.cam_frac_1m.w * 0.92 + 4.0;
+            let bound_r = b.rel_pos_radius.w + b.cam_frac_1m.w * 1.05 + 16.0;
             let hit = ray_sphere_intersect(b.rel_pos_radius.xyz, bound_r, rd);
             if (hit.y > 0.0) {
                 let t0 = max(0.0, hit.x);
@@ -463,7 +463,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let body_center = select(moons[best_idx].rel_pos_radius.xyz, planets[best_idx].rel_pos_radius.xyz, best_kind == 1u);
         let body_radius = select(moons[best_idx].rel_pos_radius.w, planets[best_idx].rel_pos_radius.w, best_kind == 1u);
         let max_h = select(moons[best_idx].cam_frac_1m.w, planets[best_idx].cam_frac_1m.w, best_kind == 1u);
-        let max_shell = max_h * 0.92 + 4.0;
+        let max_shell = max_h * 1.05 + 16.0;
         let t_limit = min(t_exit, nearest_star_t);
         var t = t_enter;
 
@@ -596,11 +596,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             // Analytical + octave-clamped SDF fallback beyond populated clipmaps (Spec §2.3 & §5)
             if (!handled_by_clipmap) {
                 // Fast bounding-shell skip: well above max terrain height, advance via exact sphere SDF (0 noise octaves!)
-                if (d_sph > max_h * 0.90 + 4.0) {
+                if (d_sph > max_h * 1.03 + 16.0) {
                     cost = cost + 1u;
-                    t = t + max((d_sph - max_h * 0.89) * 0.95, eps);
+                    t = t + max((d_sph - (max_h * 1.02 + 15.0)) * 0.95, eps);
                     prev_was_analytic = false;
-                    air_clearance = max(d_sph - max_h * 0.89, 0.0);
+                    air_clearance = max(d_sph - (max_h * 1.02 + 15.0), 0.0);
                 } else {
                     cost = cost + 6u;
                     let eval_voxel = max(target_voxel, select(0.0, air_clearance * 0.08, air_clearance > 4.0));
@@ -701,17 +701,33 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             body = moons[target_idx];
         }
 
-        let albedo = evaluate_body_albedo(body, hit_p, normal, t_hit);
+        let mat = evaluate_body_material(body, hit_p, normal, hit_voxel, t_hit);
+        let albedo = mat.albedo;
+        var shade_n = normal;
+        if (mat.is_water > 0.5 && body.ridge_dist.w < 1.5e9 && hit_voxel < 250.0) {
+            // Subtle analytical wind ripples on liquid ocean/lake water
+            let wp = body.cam_frac_1m.xyz + hit_p;
+            let t_sec = frame.pixel_angle_res_time.z;
+            let wave_scale = clamp(0.035 / max(hit_voxel * 0.06, 1.0), 0.004, 0.035);
+            let wx = sin(wp.x * 0.65 + t_sec * 1.2 + wp.z * 0.35);
+            let wz = cos(wp.z * 0.72 - t_sec * 0.9 + wp.x * 0.28);
+            let r_up = body_radial_up(body, hit_p);
+            let tang = normalize(cross(r_up, select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(r_up.y) > 0.9)));
+            let bitang = cross(r_up, tang);
+            shade_n = normalize(normal + (tang * wx + bitang * wz) * wave_scale);
+        }
 
         // Dominant star lighting (up to 2 brightest stars, Spec §3.3)
         var direct = vec3<f32>(0.0);
         let star_count = min(frame.counts.x, 2u);
+        let ndotv = max(dot(shade_n, -rd), 0.0);
+        let fresnel = pow(1.0 - ndotv, 4.0);
         for (var si: u32 = 0u; si < star_count; si = si + 1u) {
             let s = stars[si];
             let to_star = s.rel_pos_radius.xyz - hit_p;
             let star_dist = max(length(to_star), 1.0);
             let light_dir = to_star / star_dist;
-            let ndotl = max(dot(normal, light_dir), 0.0);
+            let ndotl = max(dot(shade_n, light_dir), 0.0);
 
             let sun_peak = max(s.color_lum.r, max(s.color_lum.g, s.color_lum.b)) * s.color_lum.w * ndotl;
             var shadow: f32 = 1.0;
@@ -727,17 +743,20 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             }
 
             let half_vec = normalize(light_dir - rd);
-            let spec = pow(max(dot(normal, half_vec), 0.0), 28.0) * (1.0 - body.basin_rough.w) * 0.25;
+            let shininess = mix(12.0, 140.0, clamp(1.0 - mat.roughness, 0.0, 1.0));
+            let spec_f = mat.spec_strength * (1.0 + mat.is_water * (0.4 + 1.8 * fresnel));
+            let spec = pow(max(dot(shade_n, half_vec), 0.0), shininess) * spec_f;
             let sun_radiance = s.color_lum.rgb * (s.color_lum.w * 2.4);
-            direct = direct + sun_radiance * (albedo * ndotl + vec3<f32>(spec)) * shadow;
+            let water_sky_bounce = vec3<f32>(0.05, 0.12, 0.22) * (mat.is_water * fresnel * ndotl * 0.45);
+            direct = direct + sun_radiance * (albedo * ndotl + vec3<f32>(spec) + water_sky_bounce) * shadow;
         }
 
         // Only trace 2-tap SDF AO in shadow/terminator where ambient fill is actually visible
         var ao: f32 = 1.0;
-        if (max(direct.r, max(direct.g, direct.b)) < 0.22) {
+        if (max(direct.r, max(direct.g, direct.b)) < 0.22 && mat.is_water < 0.5) {
             ao = compute_sdf_ao(target_kind, target_idx, hit_p, normal, hit_voxel, hit_level);
         }
-        let ambient = albedo * vec3<f32>(0.018, 0.022, 0.032) * ao;
+        let ambient = albedo * vec3<f32>(0.022, 0.026, 0.036) * ao;
         return vec4<f32>(direct + ambient, 1.0);
     }
 

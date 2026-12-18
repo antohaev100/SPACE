@@ -1,4 +1,5 @@
-// Shared multi-scale SDF, precision-safe noise, and GPU data structures (Spec §3 & §4)
+// Shared 21-layer hierarchical procedural SDF, precision-safe noise, material classifier & GPU structs
+// Matches src/solar_system.rs (CPU f64) & src/renderer.rs (BodyGpu = 17 x vec4 = 272 bytes)
 
 struct FrameUniforms {
     cam_right_tan_half_fov: vec4<f32>, // xyz = right, w = tan(fov_y / 2)
@@ -15,22 +16,35 @@ struct StarGpu {
 };
 
 struct BodyGpu {
-    rel_pos_radius: vec4<f32>,  // xyz = body_pos - cam_pos, w = radius
-    radial_up_shell: vec4<f32>, // xyz = unit(cam_pos - body_pos), w = cam_dist - radius (f64 exact)
-    cam_cell_1m: vec4<i32>,     // xyz = floor(cam_pos - body_pos) in meters (exact i32)
-    cam_frac_1m: vec4<f32>,     // xyz = fract(cam_pos - body_pos) in [0, 1), w = max_terrain_height
-    meta_u32: vec4<u32>,        // x = seed, y = parent_id, z = kind (1=planet, 2=moon), w = 0
-    basin_rough: vec4<f32>,     // rgb = basin color, w = roughness
-    plain_albedo: vec4<f32>,    // rgb = plain color, w = albedo
-    ridge_dist: vec4<f32>,      // rgb = ridge color, w = cam_dist
+    rel_pos_radius: vec4<f32>,   // xyz = body_pos - cam_pos, w = radius
+    radial_up_shell: vec4<f32>,  // xyz = unit(cam_pos - body_pos), w = cam_dist - radius (f64 exact)
+    cam_cell_1m: vec4<i32>,      // xyz = floor(cam_pos - body_pos) in meters (exact i32)
+    cam_frac_1m: vec4<f32>,      // xyz = fract(cam_pos - body_pos) in [0, 1), w = max_terrain_height
+    meta_u32: vec4<u32>,         // x = seed, y = parent_id, z = kind (1=planet, 2=moon), w = archetype
+    basin_rough: vec4<f32>,      // rgb = basin color, w = roughness
+    plain_albedo: vec4<f32>,     // rgb = plain color, w = albedo
+    ridge_dist: vec4<f32>,       // rgb = ridge color, w = cam_dist
     peak_pad: vec4<f32>,         // rgb = peak color
-    far_tint: vec4<f32>,         // rgb = far tint color, w = cam_macro_disp (4 macro octaves at cam)
+    far_tint: vec4<f32>,         // rgb = conserved far tint, w = cam_macro_disp
     macro_grad_shell: vec4<f32>, // xyz = macro grad at cam, w = cam_net_shell (cam_shell - cam_macro_disp)
+    ocean_params: vec4<f32>,     // x = ocean_level_m, y = ocean_frac, z = wetness, w = ice_frac
+    biome_params: vec4<f32>,     // x = habitability, y = flora_density, z = dune_frac, w = cam_cont_signed
+    ocean_col_arch: vec4<f32>,   // rgb = ocean/dry-bed color, w = archetype as f32
+    flora_col_pad: vec4<f32>,    // rgb = flora canopy/grass color
+    ice_col_pad: vec4<f32>,      // rgb = glacier/snow color
+    dune_col_pad: vec4<f32>,     // rgb = sand dune/beach color
 };
 
 struct LevelMeta {
     rel_origin_voxel: vec4<f32>, // xyz = camera-relative (0,0,0) corner of 32^3 grid, w = s(L)
     origin_mod: vec4<u32>,       // xyz = toroidal_mod(origin_brick), w = active_flag
+};
+
+struct SurfaceMat {
+    albedo: vec3<f32>,
+    roughness: f32,
+    spec_strength: f32,
+    is_water: f32,
 };
 
 const CLIPMAP_LEVELS: u32 = 54u;
@@ -40,12 +54,18 @@ const BRICK_RES: u32 = 8u;
 const ATLAS_BRICKS_PER_AXIS: u32 = 32u;
 const ATLAS_MAX_BRICKS: u32 = ATLAS_BRICKS_PER_AXIS * ATLAS_BRICKS_PER_AXIS * ATLAS_BRICKS_PER_AXIS;
 const ATLAS_TEXEL_DIM: f32 = 256.0;
-const BRICK_NORM_RANGE_FACTOR: f32 = 2.0; // ±2.0 * s(L) maximizes r8snorm precision around surface crossing (Spec §4)
+const BRICK_NORM_RANGE_FACTOR: f32 = 2.0;
 
 const GPU_CELL_UNINIT: u32 = 0u;
 const GPU_CELL_EMPTY: u32 = 1u;
 const GPU_CELL_SOLID: u32 = 2u;
 const GPU_CELL_BRICK_OFFSET: u32 = 3u;
+
+// --- Dynamic Pixel-Driven Layer Activation Formula ---
+// Activates BEFORE 1 pixel can see `max_span` (starts at 0.25 px, full at 1.25 px).
+fn pixel_layer_weight(max_span: f32, pixel_size: f32) -> f32 {
+    return smoothstep(0.25 * pixel_size, 1.25 * pixel_size, max_span);
+}
 
 // --- Deterministic 32-bit Integer Hash (matches src/solar_system.rs) ---
 
@@ -81,7 +101,6 @@ fn value_noise_split(base_cell: vec3<i32>, local_f: vec3<f32>, seed: u32) -> f32
     let fl = floor(local_f);
     let ic = base_cell + vec3<i32>(fl);
     let f = local_f - fl;
-    // Quintic C2 fade + Perlin gradient noise eliminates cubic-Hermite lattice waffle lines
     let u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
 
     let sx0 = bitcast<u32>(ic.x) * 374761393u + seed * 1274126177u;
@@ -114,7 +133,6 @@ fn value_noise_split(base_cell: vec3<i32>, local_f: vec3<f32>, seed: u32) -> f32
     return clamp(mix(nxy0, nxy1, u.z) * 1.15, -1.0, 1.0);
 }
 
-/// Evaluates precision-safe 3D value noise at wavelength wl = 2^p meters using the CPU f64 1m cell split.
 fn value_noise_pow2_ge1(
     cam_cell_1m: vec3<i32>,
     cam_frac_plus_p: vec3<f32>,
@@ -149,12 +167,17 @@ fn value_noise_pow2_lt1(
     return value_noise_split(q, local_f, seed);
 }
 
-/// C2 smooth ridge shaping: eliminates C0 knife-edge planar creases across large noise octaves.
 fn smooth_ridge(n: f32) -> f32 {
     return (0.515 - sqrt(n * n + 0.006)) * 1.75;
 }
 
-/// Cancellation-free sphere signed distance delta at camera-relative offset p.
+fn smin_poly(a: f32, b: f32, k: f32) -> f32 {
+    let h = clamp(0.5 + 0.5 * (a - b) / max(k, 1e-6), 0.0, 1.0);
+    return mix(a, b, h) - k * h * (1.0 - h);
+}
+
+// --- Cancellation-Free Sphere Distance ---
+
 fn precise_sphere_delta(body: BodyGpu, p: vec3<f32>) -> f32 {
     let cam_dist = body.ridge_dist.w;
     let radial_up = body.radial_up_shell.xyz;
@@ -171,145 +194,573 @@ fn precise_sphere_sdf(body: BodyGpu, p: vec3<f32>) -> f32 {
     let cam_dist = body.ridge_dist.w;
     let radius = body.rel_pos_radius.w;
 
-    // When far from the planet or ray is far compared to cam_dist, standard camera-relative length is exact
     if (cam_shell > radius * 0.25 || dot(p, p) > cam_dist * cam_dist * 0.04) {
         return length(p - body.rel_pos_radius.xyz) - radius;
     }
-
     return cam_shell + precise_sphere_delta(body, p);
 }
 
-/// Evaluates fine octaves 0..10 (4096m down to 4mm grit) against remaining distance d_after_macro.
+fn body_radial_up(body: BodyGpu, p: vec3<f32>) -> vec3<f32> {
+    if (body.ridge_dist.w < body.rel_pos_radius.w * 1.25 && dot(p, p) < body.rel_pos_radius.w * body.rel_pos_radius.w * 0.0025) {
+        return body.radial_up_shell.xyz;
+    }
+    return normalize(p - body.rel_pos_radius.xyz);
+}
+
+// --- Macro Layers (Layers 3, 4, 6, 7): Oceans, Continents, Mountain Ranges, Islands ---
+// Returns vec2(macro_displacement_m, cont_signed)
+fn eval_macro_layers_gpu(body: BodyGpu, p: vec3<f32>, voxel_spacing: f32) -> vec2<f32> {
+    let radius = body.rel_pos_radius.w;
+    let max_h = body.cam_frac_1m.w;
+    let ocean_frac = body.ocean_params.y;
+    let seed = body.meta_u32.x;
+    let use_split = body.ridge_dist.w < 1.5e9;
+    let cam_cell = body.cam_cell_1m.xyz;
+    let cam_frac_p = body.cam_frac_1m.xyz + p;
+    let local_macro = p - body.rel_pos_radius.xyz;
+
+    let w_cont = pixel_layer_weight(radius * 1.8, voxel_spacing);
+    if (w_cont <= 0.0001) {
+        return vec2<f32>(0.0, 0.0);
+    }
+
+    let macro_q = vec3<i32>(cam_cell.x >> 12u, cam_cell.y >> 12u, cam_cell.z >> 12u);
+    let macro_r = vec3<f32>(vec3<i32>(cam_cell.x & 4095, cam_cell.y & 4095, cam_cell.z & 4095)) + cam_frac_p;
+
+    let wl0 = max(radius * 0.50, 32768.0);
+    let inv0 = 1.0 / wl0;
+    var n0: f32;
+    if (use_split) {
+        let qf = vec3<f32>(macro_q) * (4096.0 * inv0);
+        let q_fl = floor(qf);
+        n0 = value_noise_split(vec3<i32>(q_fl), (qf - q_fl) + (macro_r * inv0), seed);
+    } else {
+        n0 = value_noise_split(vec3<i32>(0), local_macro * inv0, seed);
+    }
+
+    let wl1 = max(wl0 * 0.42, 16384.0);
+    let inv1 = 1.0 / wl1;
+    var n1: f32;
+    if (use_split) {
+        let qf = vec3<f32>(macro_q) * (4096.0 * inv1);
+        let q_fl = floor(qf);
+        n1 = value_noise_split(vec3<i32>(q_fl), (qf - q_fl) + (macro_r * inv1), seed + 97u);
+    } else {
+        n1 = value_noise_split(vec3<i32>(0), local_macro * inv1, seed + 97u);
+    }
+
+    let cont_raw = n0 * 0.72 + n1 * 0.28;
+    let sea_thresh = (ocean_frac * 2.0 - 1.0) * 0.52;
+    let cont_signed = cont_raw - sea_thresh;
+    let shelf = smoothstep(-0.14, 0.14, cont_signed);
+    var total = ((shelf * 2.0 - 1.0) * 0.26 + cont_signed * 0.18) * max_h * w_cont;
+
+    // Layer 6: Mountain Ranges (~1,000 km span)
+    let w_mtn = pixel_layer_weight(1.2e6, voxel_spacing);
+    if (w_mtn > 0.0001) {
+        let wl2 = max(radius * 0.12, 16384.0);
+        let inv2 = 1.0 / wl2;
+        var n2: f32;
+        if (use_split) {
+            let qf = vec3<f32>(macro_q) * (4096.0 * inv2);
+            let q_fl = floor(qf);
+            n2 = value_noise_split(vec3<i32>(q_fl), (qf - q_fl) + (macro_r * inv2), seed + 194u);
+        } else {
+            n2 = value_noise_split(vec3<i32>(0), local_macro * inv2, seed + 194u);
+        }
+        let land_mask = smoothstep(-0.02, 0.22, cont_signed);
+        let mtn_chain = max(0.0, smooth_ridge(n2));
+        total = total + mtn_chain * max_h * (0.44 * (0.28 + 0.72 * land_mask)) * w_mtn;
+    }
+
+    // Layer 7: Islands (~500 km span, emerging from ocean/coastal basins)
+    let w_isl = pixel_layer_weight(5.0e5, voxel_spacing);
+    if (w_isl > 0.0001 && ocean_frac > 0.08) {
+        let wl3 = max(radius * 0.045, 16384.0);
+        let inv3 = 1.0 / wl3;
+        var n3: f32;
+        if (use_split) {
+            let qf = vec3<f32>(macro_q) * (4096.0 * inv3);
+            let q_fl = floor(qf);
+            n3 = value_noise_split(vec3<i32>(q_fl), (qf - q_fl) + (macro_r * inv3), seed + 291u);
+        } else {
+            n3 = value_noise_split(vec3<i32>(0), local_macro * inv3, seed + 291u);
+        }
+        let ocean_mask = 1.0 - smoothstep(-0.18, 0.06, cont_signed);
+        let isl = smoothstep(0.28, 0.78, n3);
+        total = total + isl * max_h * 0.48 * ocean_mask * w_isl;
+    }
+
+    return vec2<f32>(total, cont_signed);
+}
+
+// --- Meso + Fine Layers (Layers 8..11 + Layer 21 Sand Grains) ---
+// Evaluates Lakes (8), Glaciers & Valleys (9), Individual Mountains (10), Sand Dunes & Hills (11),
+// and fine rocky/sand micro-relief (4m down to 2mm coarse sand grains).
 fn evaluate_body_fine_octaves(
     body: BodyGpu,
     p: vec3<f32>,
     d_after_macro: f32,
+    cont_signed: f32,
     voxel_spacing: f32,
 ) -> f32 {
     let max_h = body.cam_frac_1m.w;
-    let min_wl = max(0.002, 2.8 * voxel_spacing);
-    let fade_upper = min_wl * 2.0;
     let seed = body.meta_u32.x;
     let rough_boost = 0.75 + body.basin_rough.w * 0.55;
+    let dune_frac = body.biome_params.z;
     let local_macro = p - body.rel_pos_radius.xyz;
     let cam_cell = body.cam_cell_1m.xyz;
     let cam_frac_p = body.cam_frac_1m.xyz + p;
     let use_split = body.ridge_dist.w < 1.5e9;
+    let land_mask = smoothstep(-0.04, 0.12, cont_signed);
 
     var fine: f32 = 0.0;
-    var wl: f32 = 4096.0;
-    var inv_wl: f32 = 1.0 / 4096.0;
-    var amp: f32 = max_h * 0.032 * rough_boost;
-    for (var f_oct: u32 = 0u; f_oct < 11u; f_oct = f_oct + 1u) {
-        if (wl < min_wl) {
-            break;
-        }
-        if (abs(d_after_macro - fine) > amp * 3.2) {
-            break;
-        }
-        let fade = smoothstep(min_wl, fade_upper, wl);
-        let oct_seed = seed + (f_oct + 4u) * 97u;
 
-        var base_cell = vec3<i32>(0);
-        var local_f: vec3<f32>;
-        if (!use_split) {
-            local_f = local_macro * inv_wl;
-        } else if (f_oct <= 6u) {
-            let shift = 12u - f_oct * 2u;
-            let mask = (1i << shift) - 1i;
-            base_cell = vec3<i32>(
-                cam_cell.x >> shift,
-                cam_cell.y >> shift,
-                cam_cell.z >> shift,
-            );
-            let r = vec3<i32>(
-                cam_cell.x & mask,
-                cam_cell.y & mask,
-                cam_cell.z & mask,
-            );
-            local_f = (vec3<f32>(r) + cam_frac_p) * inv_wl;
-        } else {
-            let mul_shift = (f_oct - 6u) * 2u;
-            let inv_wl_i = 1i << mul_shift;
-            base_cell = cam_cell * inv_wl_i;
-            local_f = cam_frac_p * f32(inv_wl_i);
-        }
-
-        let n = value_noise_split(base_cell, local_f, oct_seed);
-        let shaped = select(n, smooth_ridge(n), f_oct < 2u);
-        fine = fine + shaped * amp * fade;
-
-        wl = wl * 0.25;
-        inv_wl = inv_wl * 4.0;
-        amp = amp * 0.26;
+    // Layer 8: Inland Lakes (~50 km span, 16384m wavelength)
+    let w_lake = pixel_layer_weight(50000.0, voxel_spacing);
+    if (w_lake > 0.0001 && land_mask > 0.01 && abs(d_after_macro) < max_h * 0.25) {
+        let n_lake = select(
+            value_noise_split(vec3<i32>(0), local_macro * (1.0 / 16384.0), seed + 388u),
+            value_noise_pow2_ge1(cam_cell, cam_frac_p, 14u, 1.0 / 16384.0, seed + 388u),
+            use_split,
+        );
+        let basin = smoothstep(-0.42, -0.78, n_lake);
+        fine = fine - basin * max_h * 0.075 * land_mask * w_lake;
     }
+
+    // Layer 9: Glaciers & U-shaped Valleys (~20 km span, 4096m wavelength)
+    let w_val = pixel_layer_weight(20000.0, voxel_spacing);
+    let val_amp = max_h * 0.036 * rough_boost;
+    if (w_val > 0.0001 && abs(d_after_macro - fine) < val_amp * 4.0) {
+        let n_val = select(
+            value_noise_split(vec3<i32>(0), local_macro * (1.0 / 4096.0), seed + 485u),
+            value_noise_pow2_ge1(cam_cell, cam_frac_p, 12u, 1.0 / 4096.0, seed + 485u),
+            use_split,
+        );
+        let u_valley = sqrt(n_val * n_val + 0.02) - 0.55;
+        fine = fine + u_valley * val_amp * w_val;
+    }
+
+    // Layer 10: Individual Mountains (~5 km span, 1024m & 256m wavelengths)
+    let w_peak = pixel_layer_weight(5000.0, voxel_spacing);
+    let p0_amp = max_h * 0.018 * rough_boost;
+    if (w_peak > 0.0001 && abs(d_after_macro - fine) < p0_amp * 4.5) {
+        let n_p0 = select(
+            value_noise_split(vec3<i32>(0), local_macro * (1.0 / 1024.0), seed + 582u),
+            value_noise_pow2_ge1(cam_cell, cam_frac_p, 10u, 1.0 / 1024.0, seed + 582u),
+            use_split,
+        );
+        fine = fine + smooth_ridge(n_p0) * p0_amp * w_peak;
+
+        let w_p1 = pixel_layer_weight(1200.0, voxel_spacing);
+        let p1_amp = max_h * 0.0055 * rough_boost;
+        if (w_p1 > 0.0001 && abs(d_after_macro - fine) < p1_amp * 4.5) {
+            let n_p1 = select(
+                value_noise_split(vec3<i32>(0), local_macro * (1.0 / 256.0), seed + 679u),
+                value_noise_pow2_ge1(cam_cell, cam_frac_p, 8u, 1.0 / 256.0, seed + 679u),
+                use_split,
+            );
+            fine = fine + smooth_ridge(n_p1) * p1_amp * w_p1;
+        }
+    }
+
+    // Layer 11: Sand Dunes & Hills (~100 m span, 64m hills + 16m directional wind-sculpted dunes)
+    let w_dune = pixel_layer_weight(120.0, voxel_spacing);
+    let hill_amp = max_h * 0.0016 * rough_boost;
+    if (w_dune > 0.0001 && abs(d_after_macro - fine) < max(hill_amp * 4.5, 16.0)) {
+        let n_hill = select(
+            value_noise_split(vec3<i32>(0), local_macro * (1.0 / 64.0), seed + 776u),
+            value_noise_pow2_ge1(cam_cell, cam_frac_p, 6u, 1.0 / 64.0, seed + 776u),
+            use_split,
+        );
+        fine = fine + n_hill * hill_amp * w_dune;
+
+        let w_d16 = pixel_layer_weight(35.0, voxel_spacing);
+        let d16_amp = clamp(max_h * 0.00045, 0.45, 3.2);
+        if (w_d16 > 0.0001 && abs(d_after_macro - fine) < d16_amp * 4.5) {
+            let n_w = select(
+                value_noise_split(vec3<i32>(0), local_macro * (1.0 / 16.0), seed + 873u),
+                value_noise_pow2_ge1(cam_cell, cam_frac_p, 4u, 1.0 / 16.0, seed + 873u),
+                use_split,
+            );
+            let dune_strength = clamp(dune_frac, 0.05, 1.0);
+            // Precision-safe wrapped phase on 16m repeat cell
+            let rx = f32(cam_cell.x & 15) + cam_frac_p.x;
+            let rz = f32(cam_cell.z & 15) + cam_frac_p.z;
+            let phase = (rx * 0.78 + rz * 0.62) * (6.2831853 / 16.0) + n_w * 2.2;
+            let dune_wave = sin(phase) + 0.32 * sin(2.0 * phase - 0.6);
+            fine = fine + (n_w * 0.45 + dune_wave * 0.55 * dune_strength) * d16_amp * w_d16;
+        }
+    }
+
+    // Fine rocky/soil micro-octaves + Layer 21: Coarse Sand Grains (4m down to 2mm)
+    if (!use_split) {
+        return fine;
+    }
+
+    let w_4m = pixel_layer_weight(8.8, voxel_spacing);
+    if (w_4m > 0.0001 && abs(d_after_macro - fine) < 1.8) {
+        let n = value_noise_pow2_ge1(cam_cell, cam_frac_p, 2u, 0.25, seed + 970u);
+        fine = fine + n * 0.22 * rough_boost * w_4m;
+    }
+
+    let w_1m = pixel_layer_weight(2.2, voxel_spacing);
+    if (w_1m > 0.0001 && abs(d_after_macro - fine) < 0.6) {
+        let n = value_noise_split(cam_cell, cam_frac_p, seed + 1067u);
+        fine = fine + n * 0.065 * rough_boost * w_1m;
+    }
+
+    let w_25cm = pixel_layer_weight(0.55, voxel_spacing);
+    if (w_25cm > 0.0001 && abs(d_after_macro - fine) < 0.18) {
+        let n = value_noise_pow2_lt1(cam_cell, cam_frac_p, 4i, 4.0, seed + 1164u);
+        fine = fine + n * 0.018 * rough_boost * w_25cm;
+    }
+
+    let w_6cm = pixel_layer_weight(0.14, voxel_spacing);
+    if (w_6cm > 0.0001 && abs(d_after_macro - fine) < 0.06) {
+        let n = value_noise_pow2_lt1(cam_cell, cam_frac_p, 16i, 16.0, seed + 1261u);
+        fine = fine + n * 0.0048 * rough_boost * w_6cm;
+    }
+
+    let grain_boost = 0.7 + 0.8 * dune_frac;
+    let w_15mm = pixel_layer_weight(0.035, voxel_spacing);
+    if (w_15mm > 0.0001 && abs(d_after_macro - fine) < 0.02) {
+        let n = value_noise_pow2_lt1(cam_cell, cam_frac_p, 64i, 64.0, seed + 1358u);
+        fine = fine + n * 0.0014 * grain_boost * w_15mm;
+    }
+
+    // Layer 21: Coarse Sand Grains (~1-2mm micro-relief at ant level)
+    let w_sand = pixel_layer_weight(0.0085, voxel_spacing);
+    if (w_sand > 0.0001 && abs(d_after_macro - fine) < 0.008) {
+        let n = value_noise_pow2_lt1(cam_cell, cam_frac_p, 256i, 256.0, seed + 1455u);
+        fine = fine + n * 0.00045 * grain_boost * w_sand;
+    }
+
     return fine;
 }
 
-/// Optional deterministic cell-based scattered props hook gated by voxel spacing s(L) (Spec §3.2).
-fn evaluate_body_props(body: BodyGpu, p: vec3<f32>, base_sdf: f32, voxel_spacing: f32) -> f32 {
-    if (voxel_spacing > 0.8 || abs(base_sdf) > 2.5 || body.ridge_dist.w > 1.5e9) {
-        return base_sdf;
-    }
+// --- Ground-Projected Precision-Safe Cell Lookup for Surface Props (Layers 12..20) ---
+// Projects `p` onto the local ground plane (`ground_p = planet_local - radial_up * base_sdf`)
+// so vertical height along trees/bushes/boulders/grass NEVER slices across 3D cell walls!
 
-    let vs_fade = 1.0 - smoothstep(0.45, 0.80, voxel_spacing);
-    var d = base_sdf;
-    let cam_cell = body.cam_cell_1m.xyz;
-    let cam_frac_p = body.cam_frac_1m.xyz + p;
-    let seed = body.meta_u32.x;
+struct PropCell {
+    id: vec3<i32>,
+    horiz_off: vec3<f32>,
+};
 
-    // 3 scales: 4.0m boulders, 0.5m cobbles, 0.0625m pebbles (exact powers of 2)
-    for (var i: u32 = 0u; i < 3u; i = i + 1u) {
-        var cell: f32 = 4.0;
-        if (i == 1u) {
-            cell = 0.5;
-        } else if (i == 2u) {
-            cell = 0.0625;
-        }
-        if (cell < 3.0 * voxel_spacing) {
-            break;
-        }
-        let fade = smoothstep(3.0 * voxel_spacing, 6.0 * voxel_spacing, cell) * vs_fade;
-
-        var cx: vec3<i32>;
-        var frac_in_cell: vec3<f32>;
-        if (i == 0u) {
-            let q = vec3<i32>(cam_cell.x >> 2u, cam_cell.y >> 2u, cam_cell.z >> 2u);
-            let r = vec3<i32>(cam_cell.x & 3, cam_cell.y & 3, cam_cell.z & 3);
-            let sc = (vec3<f32>(r) + cam_frac_p) * 0.25;
-            let fl = floor(sc);
-            cx = q + vec3<i32>(fl);
-            frac_in_cell = sc - fl;
-        } else if (i == 1u) {
-            let sc = cam_frac_p * 2.0;
-            let fl = floor(sc);
-            cx = cam_cell * 2 + vec3<i32>(fl);
-            frac_in_cell = sc - fl;
-        } else {
-            let sc = cam_frac_p * 16.0;
-            let fl = floor(sc);
-            cx = cam_cell * 16 + vec3<i32>(fl);
-            frac_in_cell = sc - fl;
-        }
-
-        let h = hash3(cx.x, cx.y, cx.z, seed + 911u * (i + 1u));
-        let band = max(base_sdf * 1.15, -base_sdf * 0.70);
-        if (h > 0.84 && band < cell * 0.30) {
-            // Smooth C1 vertical attenuation anchors rocks into terrain without slicing caps mid-air
-            let surf_fade = 1.0 - smoothstep(cell * 0.05, cell * 0.30, band);
-            let w = fade * surf_fade;
-            let local_off = (frac_in_cell - 0.5) * cell;
-            let rock_r = cell * (0.14 + (h - 0.84) * 0.55) * w;
-            let rock_d = length(local_off) - rock_r;
-            let k = rock_r * 0.35 + 1e-5;
-            let t = clamp(0.5 + 0.5 * (d - rock_d) / k, 0.0, 1.0);
-            let smin_d = mix(d, rock_d, t) - k * t * (1.0 - t);
-            d = mix(d, smin_d, w);
-        }
-    }
-
-    return d;
+fn prop_cell_ge1(
+    cam_cell: vec3<i32>,
+    ground_frac_p: vec3<f32>,
+    radial_up: vec3<f32>,
+    shift: u32,
+    cell_size: f32,
+    inv_cell: f32,
+) -> PropCell {
+    let mask = (1i << shift) - 1i;
+    let q = vec3<i32>(cam_cell.x >> shift, cam_cell.y >> shift, cam_cell.z >> shift);
+    let r = vec3<i32>(cam_cell.x & mask, cam_cell.y & mask, cam_cell.z & mask);
+    let sc = (vec3<f32>(r) + ground_frac_p) * inv_cell;
+    let fl = floor(sc);
+    let id = q + vec3<i32>(fl);
+    let off = (sc - fl - 0.5) * cell_size;
+    let horiz = off - radial_up * dot(off, radial_up);
+    return PropCell(id, horiz);
 }
+
+fn prop_cell_lt1(
+    cam_cell: vec3<i32>,
+    ground_frac_p: vec3<f32>,
+    radial_up: vec3<f32>,
+    inv_cell_i: i32,
+    cell_size: f32,
+    inv_cell: f32,
+) -> PropCell {
+    let sc = ground_frac_p * inv_cell;
+    let fl = floor(sc);
+    let id = cam_cell * inv_cell_i + vec3<i32>(fl);
+    let off = (sc - fl - 0.5) * cell_size;
+    let horiz = off - radial_up * dot(off, radial_up);
+    return PropCell(id, horiz);
+}
+
+// Evaluates all 100% procedural SDF surface prop layers (Layers 12..20):
+//   1.0 = Tree Trunk, 2.0 = Tree Canopy, 3.0 = Boulder, 4.0 = Bush/Shrub,
+//   5.0 = Cobble/Large Rock, 6.0 = Pinecone/Fruit/Leaf, 7.0 = Pebble/Acorn/Nut,
+//   8.0 = Natural Pellet, 9.0 = Grass Blade, 10.0 = Gravel/Tiny Stone.
+// Returns vec3(combined_sdf, winning_prop_id, prop_hash_variation).
+fn evaluate_body_props_ex(
+    body: BodyGpu,
+    p: vec3<f32>,
+    d_sphere: f32,
+    base_sdf: f32,
+    voxel_spacing: f32,
+) -> vec3<f32> {
+    // Fast early out: too far, far above canopy, underground, or underwater
+    let ocean_lvl = body.ocean_params.x;
+    let wetness = body.ocean_params.z;
+    if (voxel_spacing > 42.0 || base_sdf > 14.0 || base_sdf < -1.5 || body.ridge_dist.w > 1.5e9) {
+        return vec3<f32>(base_sdf, 0.0, 0.0);
+    }
+    if (wetness > 0.5 && d_sphere < ocean_lvl + 1.5) {
+        return vec3<f32>(base_sdf, 0.0, 0.0);
+    }
+
+    let radial_up = body_radial_up(body, p);
+    let cam_cell = body.cam_cell_1m.xyz;
+    let ground_frac_p = body.cam_frac_1m.xyz + p - radial_up * base_sdf;
+    let seed = body.meta_u32.x;
+    let max_h = max(body.cam_frac_1m.w, 1.0);
+    let alt_frac = clamp((d_sphere - ocean_lvl) / max_h, 0.0, 1.0);
+    let lat = abs(radial_up.y);
+    let ice_line = 1.0 - body.ocean_params.w * 0.95;
+    let ice_suppress = 1.0 - smoothstep(ice_line - 0.12, ice_line + 0.06, lat + alt_frac * 0.55);
+    let flora_local = body.biome_params.y * ice_suppress * (1.0 - smoothstep(0.42, 0.68, alt_frac));
+    let rock_factor = clamp(1.0 - body.biome_params.x * 0.55 + alt_frac * 0.5, 0.25, 1.0);
+
+    var d = base_sdf;
+    var prop_id: f32 = 0.0;
+    var prop_var: f32 = 0.0;
+
+    // --- Layer 12: Trees (16m cell, ~8-12m canopy span, tapered trunk + organic canopy) ---
+    let w_tree = pixel_layer_weight(12.0, voxel_spacing);
+    if (w_tree > 0.005 && flora_local > 0.06 && base_sdf < 13.5 && base_sdf > -0.8) {
+        let pc = prop_cell_ge1(cam_cell, ground_frac_p, radial_up, 4u, 16.0, 0.0625);
+        let h = hash3(pc.id.x, pc.id.y, pc.id.z, seed + 1777u);
+        let thresh = 1.0 - 0.36 * flora_local;
+        if (h > thresh) {
+            let jx = (hash3(pc.id.x, pc.id.y, pc.id.z, seed + 1789u) - 0.5) * 4.0;
+            let jy = (hash3(pc.id.x, pc.id.y, pc.id.z, seed + 1801u) - 0.5) * 4.0;
+            let jz = (hash3(pc.id.x, pc.id.y, pc.id.z, seed + 1811u) - 0.5) * 4.0;
+            let jit = vec3<f32>(jx, jy, jz);
+            let h_jit = jit - radial_up * dot(jit, radial_up);
+            let off = pc.horiz_off - h_jit;
+            let r_horiz = length(off);
+
+            let size_v = clamp((h - thresh) / max(1.0 - thresh, 0.01), 0.0, 1.0);
+            let trunk_h = (3.4 + size_v * 2.8) * w_tree;
+            let trunk_r = (0.34 + size_v * 0.24) * w_tree * clamp(1.0 - base_sdf / max(trunk_h * 1.6, 0.1), 0.45, 1.0);
+            let dy_t = max(max(base_sdf - trunk_h, 0.0), -base_sdf);
+            let dr_t = r_horiz - trunk_r;
+            let d_trunk = (length(vec2<f32>(max(dr_t, 0.0), dy_t)) + min(max(dr_t, base_sdf - trunk_h), 0.0)) * 0.90;
+
+            let canopy_r = (2.2 + size_v * 2.1) * w_tree;
+            let canopy_y = trunk_h + canopy_r * 0.55;
+            let c_dy = (base_sdf - canopy_y) * 1.12;
+            let bump = 0.22 * canopy_r * (sin(off.x * 1.7 + h * 19.0) * cos(off.z * 1.7 + base_sdf * 1.4));
+            let d_canopy = (sqrt(r_horiz * r_horiz + c_dy * c_dy) - canopy_r + bump) * 0.84;
+
+            if (d_trunk < d) {
+                d = smin_poly(d, d_trunk, 0.25 * w_tree);
+                if (d_trunk < base_sdf - 0.02 && d_trunk <= d_canopy) {
+                    prop_id = 1.0;
+                    prop_var = size_v;
+                }
+            }
+            if (d_canopy < d) {
+                d = smin_poly(d, d_canopy, 0.35 * w_tree);
+                if (d_canopy < base_sdf - 0.02 && d_canopy < d_trunk) {
+                    prop_id = 2.0;
+                    prop_var = size_v;
+                }
+            }
+        }
+    }
+
+    // --- Layer 13: Boulders (4m cell, ~3m span, faceted angular SDF rock) ---
+    let w_boulder = pixel_layer_weight(3.5, voxel_spacing);
+    if (w_boulder > 0.005 && base_sdf < 2.8 && base_sdf > -0.6) {
+        let pc = prop_cell_ge1(cam_cell, ground_frac_p, radial_up, 2u, 4.0, 0.25);
+        let h = hash3(pc.id.x, pc.id.y, pc.id.z, seed + 2111u);
+        let thresh = 0.85 - 0.14 * rock_factor;
+        if (h > thresh) {
+            let v = clamp((h - thresh) / max(1.0 - thresh, 0.01), 0.0, 1.0);
+            let r = (0.38 + v * 0.92) * w_boulder;
+            let r_h = length(pc.horiz_off);
+            let dy = (base_sdf - r * 0.32) * 1.25;
+            let facet = 0.10 * r * (cos(pc.horiz_off.x * 3.1 + h * 11.0) + sin(pc.horiz_off.z * 3.1 - base_sdf * 2.5));
+            let d_b = (sqrt(r_h * r_h + dy * dy) - r + facet) * 0.86;
+            if (d_b < d) {
+                d = smin_poly(d, d_b, r * 0.22);
+                if (d_b < base_sdf - 0.01) {
+                    prop_id = 3.0;
+                    prop_var = v;
+                }
+            }
+        }
+    }
+
+    // --- Layer 14: Bushes & Tall Shrubs (4m cell, ~2m span, organic lumpy foliage) ---
+    let w_bush = pixel_layer_weight(2.4, voxel_spacing);
+    if (w_bush > 0.005 && flora_local > 0.04 && base_sdf < 2.4 && base_sdf > -0.4) {
+        let pc = prop_cell_ge1(cam_cell, ground_frac_p, radial_up, 2u, 4.0, 0.25);
+        let h = hash3(pc.id.x, pc.id.y, pc.id.z, seed + 2477u);
+        let thresh = 1.0 - 0.28 * flora_local;
+        if (h > thresh) {
+            let v = clamp((h - thresh) / max(1.0 - thresh, 0.01), 0.0, 1.0);
+            let r = (0.42 + v * 0.65) * w_bush;
+            let r_h = length(pc.horiz_off);
+            let dy = (base_sdf - r * 0.58) * 1.08;
+            let lump = 0.16 * r * sin(pc.horiz_off.x * 4.5 + h * 17.0) * cos(pc.horiz_off.z * 4.5 + base_sdf * 3.8);
+            let d_sh = (sqrt(r_h * r_h + dy * dy) - r + lump) * 0.85;
+            if (d_sh < d) {
+                d = smin_poly(d, d_sh, r * 0.25);
+                if (d_sh < base_sdf - 0.01) {
+                    prop_id = 4.0;
+                    prop_var = v;
+                }
+            }
+        }
+    }
+
+    // --- Layer 15: Cobbles & Large Rocks (0.5m cell, ~15cm span) ---
+    let w_cobble = pixel_layer_weight(0.22, voxel_spacing);
+    if (w_cobble > 0.005 && base_sdf < 0.30 && base_sdf > -0.15) {
+        let pc = prop_cell_lt1(cam_cell, ground_frac_p, radial_up, 2i, 0.5, 2.0);
+        let h = hash3(pc.id.x, pc.id.y, pc.id.z, seed + 2903u);
+        let thresh = 0.78 - 0.14 * rock_factor;
+        if (h > thresh) {
+            let v = clamp((h - thresh) / max(1.0 - thresh, 0.01), 0.0, 1.0);
+            let r = (0.045 + v * 0.065) * w_cobble;
+            let r_h = length(pc.horiz_off);
+            let dy = (base_sdf - r * 0.28) * 1.4;
+            let d_c = (sqrt(r_h * r_h + dy * dy) - r) * 0.88;
+            if (d_c < d) {
+                d = smin_poly(d, d_c, r * 0.25);
+                if (d_c < base_sdf - 0.002) {
+                    prop_id = 5.0;
+                    prop_var = v;
+                }
+            }
+        }
+    }
+
+    // --- Layer 16: Pinecones, Fruit & Leaves (0.25m cell, ~10cm span, flora-gated) ---
+    let w_leaf = pixel_layer_weight(0.12, voxel_spacing);
+    if (w_leaf > 0.005 && flora_local > 0.05 && base_sdf < 0.14 && base_sdf > -0.06) {
+        let pc = prop_cell_lt1(cam_cell, ground_frac_p, radial_up, 4i, 0.25, 4.0);
+        let h = hash3(pc.id.x, pc.id.y, pc.id.z, seed + 3319u);
+        let thresh = 1.0 - 0.32 * flora_local;
+        if (h > thresh) {
+            let v = clamp((h - thresh) / max(1.0 - thresh, 0.01), 0.0, 1.0);
+            let r = (0.024 + v * 0.032) * w_leaf;
+            let r_h = length(pc.horiz_off);
+            // Alternate between flatter leaves and ovoid pinecones/fruit
+            let squash = select(1.45, 2.6, v < 0.55);
+            let dy = (base_sdf - r * 0.22) * squash;
+            let d_l = (sqrt(r_h * r_h + dy * dy) - r) * 0.85;
+            if (d_l < d) {
+                d = smin_poly(d, d_l, r * 0.20);
+                if (d_l < base_sdf - 0.001) {
+                    prop_id = 6.0;
+                    prop_var = v;
+                }
+            }
+        }
+    }
+
+    // --- Layer 17: Pebbles / Acorns & Nuts (0.0625m cell, ~3cm span) ---
+    let w_peb = pixel_layer_weight(0.04, voxel_spacing);
+    if (w_peb > 0.005 && base_sdf < 0.055 && base_sdf > -0.025) {
+        let pc = prop_cell_lt1(cam_cell, ground_frac_p, radial_up, 16i, 0.0625, 16.0);
+        let h = hash3(pc.id.x, pc.id.y, pc.id.z, seed + 3709u);
+        let thresh = 0.72;
+        if (h > thresh) {
+            let v = clamp((h - thresh) / 0.28, 0.0, 1.0);
+            let r = (0.008 + v * 0.011) * w_peb;
+            let r_h = length(pc.horiz_off);
+            let dy = (base_sdf - r * 0.32) * 1.35;
+            let d_p = (sqrt(r_h * r_h + dy * dy) - r) * 0.88;
+            if (d_p < d) {
+                d = smin_poly(d, d_p, r * 0.22);
+                if (d_p < base_sdf - 0.0005) {
+                    prop_id = 7.0;
+                    prop_var = v;
+                }
+            }
+        }
+    }
+
+    // --- Layer 18: Natural Pellets (0.03125m cell, ~1cm span) ---
+    let w_pel = pixel_layer_weight(0.014, voxel_spacing);
+    if (w_pel > 0.005 && (flora_local > 0.04 || body.biome_params.x > 0.2) && base_sdf < 0.022 && base_sdf > -0.01) {
+        let pc = prop_cell_lt1(cam_cell, ground_frac_p, radial_up, 32i, 0.03125, 32.0);
+        let h = hash3(pc.id.x, pc.id.y, pc.id.z, seed + 4127u);
+        if (h > 0.82) {
+            let v = (h - 0.82) / 0.18;
+            let r = (0.003 + v * 0.0035) * w_pel;
+            let r_h = length(pc.horiz_off);
+            let dy = (base_sdf - r * 0.35) * 1.2;
+            let d_pl = (sqrt(r_h * r_h + dy * dy) - r) * 0.90;
+            if (d_pl < d) {
+                d = min(d, d_pl);
+                if (d_pl < base_sdf - 0.0002) {
+                    prop_id = 8.0;
+                    prop_var = v;
+                }
+            }
+        }
+    }
+
+    // --- Layer 19: Grass Blades (0.03125m cell, ~5mm width x ~4.5cm tall tapered blade tufts) ---
+    let w_grass = pixel_layer_weight(0.010, voxel_spacing);
+    if (w_grass > 0.005 && flora_local > 0.05 && base_sdf < 0.065 && base_sdf > -0.008) {
+        let pc = prop_cell_lt1(cam_cell, ground_frac_p, radial_up, 32i, 0.03125, 32.0);
+        let h = hash3(pc.id.x, pc.id.y, pc.id.z, seed + 4549u);
+        let thresh = 1.0 - 0.62 * flora_local;
+        if (h > thresh) {
+            let v = clamp((h - thresh) / max(1.0 - thresh, 0.01), 0.0, 1.0);
+            let blade_h = (0.028 + v * 0.032) * w_grass;
+            let t_h = clamp(base_sdf / max(blade_h, 0.001), 0.0, 1.0);
+            // Gentle deterministic bend along horizontal direction
+            let lean_x = (hash3(pc.id.x, pc.id.y, pc.id.z, seed + 4561u) - 0.5) * 0.012 * t_h * t_h;
+            let lean_z = (hash3(pc.id.x, pc.id.y, pc.id.z, seed + 4567u) - 0.5) * 0.012 * t_h * t_h;
+            let lean = vec3<f32>(lean_x, 0.0, lean_z);
+            let h_lean = lean - radial_up * dot(lean, radial_up);
+            let r_h = length(pc.horiz_off - h_lean);
+            let blade_r = mix(0.0038, 0.0008, t_h) * w_grass;
+            let dy_g = max(max(base_sdf - blade_h, 0.0), -base_sdf);
+            let dr_g = r_h - blade_r;
+            let d_g = (length(vec2<f32>(max(dr_g, 0.0), dy_g)) + min(max(dr_g, base_sdf - blade_h), 0.0)) * 0.85;
+            if (d_g < d) {
+                d = min(d, d_g);
+                if (d_g < base_sdf - 0.0002) {
+                    prop_id = 9.0;
+                    prop_var = v;
+                }
+            }
+        }
+    }
+
+    // --- Layer 20: Gravel & Tiny Stones (0.015625m cell, ~3mm span) ---
+    let w_gravel = pixel_layer_weight(0.005, voxel_spacing);
+    if (w_gravel > 0.005 && base_sdf < 0.012 && base_sdf > -0.006) {
+        let pc = prop_cell_lt1(cam_cell, ground_frac_p, radial_up, 64i, 0.015625, 64.0);
+        let h = hash3(pc.id.x, pc.id.y, pc.id.z, seed + 4993u);
+        if (h > 0.65) {
+            let v = (h - 0.65) / 0.35;
+            let r = (0.0014 + v * 0.0018) * w_gravel;
+            let r_h = length(pc.horiz_off);
+            let dy = (base_sdf - r * 0.25) * 1.4;
+            let d_gr = (sqrt(r_h * r_h + dy * dy) - r) * 0.90;
+            if (d_gr < d) {
+                d = min(d, d_gr);
+                if (d_gr < base_sdf - 0.0001) {
+                    prop_id = 10.0;
+                    prop_var = v;
+                }
+            }
+        }
+    }
+
+    return vec3<f32>(d, prop_id, prop_var);
+}
+
+fn evaluate_body_props(body: BodyGpu, p: vec3<f32>, base_sdf: f32, voxel_spacing: f32) -> f32 {
+    let d_sph = precise_sphere_sdf(body, p);
+    return evaluate_body_props_ex(body, p, d_sph, base_sdf, voxel_spacing).x;
+}
+
+// --- Complete Single-Body SDF (Terrain + Props + Analytical Ocean Union) ---
 
 fn evaluate_single_body_sdf_at_sph(
     body: BodyGpu,
@@ -324,19 +775,13 @@ fn evaluate_single_body_sdf_at_sph(
     let max_h = body.cam_frac_1m.w;
     let use_split = cam_dist < 1.5e9;
 
-    if (abs(d_sphere) >= max_h * 0.92 + 4.0 || max_h <= 0.0) {
+    if (abs(d_sphere) >= max_h * 1.05 + 16.0 || max_h <= 0.0) {
         return d_sphere;
     }
 
-    let min_wl = max(0.002, 2.8 * voxel_spacing);
-    let fade_upper = min_wl * 2.0;
-    let seed = body.meta_u32.x;
-    let cam_cell = body.cam_cell_1m.xyz;
-    let cam_frac_p = body.cam_frac_1m.xyz + p;
-
     var total: f32 = 0.0;
+    var cont_signed: f32 = body.biome_params.w;
     var d_after_macro: f32;
-    var skip_fine = false;
     let fast_close = use_split && cam_shell <= radius * 0.25 && dot(p, p) < 10000.0 && voxel_spacing < 2.0;
 
     if (fast_close) {
@@ -344,48 +789,33 @@ fn evaluate_single_body_sdf_at_sph(
         total = body.far_tint.w + macro_delta;
         d_after_macro = body.macro_grad_shell.w + sph_delta - macro_delta;
     } else {
-        let local_macro = p - body.rel_pos_radius.xyz;
-        let macro_q = vec3<i32>(cam_cell.x >> 12u, cam_cell.y >> 12u, cam_cell.z >> 12u);
-        let macro_r = vec3<f32>(vec3<i32>(cam_cell.x & 4095, cam_cell.y & 4095, cam_cell.z & 4095)) + cam_frac_p;
-        var wl: f32 = max(radius * 0.42, 16384.0);
-        var inv_wl: f32 = 1.0 / wl;
-        var amp: f32 = max_h * 0.55;
-        for (var oct: u32 = 0u; oct < 4u; oct = oct + 1u) {
-            if (wl < min_wl) {
-                skip_fine = true;
-                break;
-            }
-            let fade = smoothstep(min_wl, fade_upper, wl);
-            var n: f32;
-            if (use_split) {
-                let qf = vec3<f32>(macro_q) * (4096.0 * inv_wl);
-                let q_fl = floor(qf);
-                let base_c = vec3<i32>(q_fl);
-                let local_f = (qf - q_fl) + (macro_r * inv_wl);
-                n = value_noise_split(base_c, local_f, seed + oct * 97u);
-            } else {
-                n = value_noise_split(vec3<i32>(0), local_macro * inv_wl, seed + oct * 97u);
-            }
-            total = total + smooth_ridge(n) * amp * fade;
-            wl = wl * 0.40;
-            inv_wl = inv_wl * 2.5;
-            amp = amp * 0.53;
-        }
+        let macro_res = eval_macro_layers_gpu(body, p, voxel_spacing);
+        total = macro_res.x;
+        cont_signed = macro_res.y;
         d_after_macro = d_sphere - total;
     }
 
-    var disp_fine: f32 = 0.0;
-    if (!skip_fine) {
-        disp_fine = evaluate_body_fine_octaves(body, p, d_after_macro, voxel_spacing);
-    }
-
+    let disp_fine = evaluate_body_fine_octaves(body, p, d_after_macro, cont_signed, voxel_spacing);
     let total_disp = total + disp_fine;
-    let d = select(
+    var d = select(
         d_sphere - clamp(total_disp, -max_h, max_h),
         d_after_macro - disp_fine,
         fast_close && abs(total_disp) <= max_h,
     );
-    return evaluate_body_props(body, p, d, voxel_spacing);
+
+    // Surface props (Layers 12..20)
+    d = evaluate_body_props_ex(body, p, d_sphere, d, voxel_spacing).x;
+
+    // Layer 3: Analytical liquid/frozen ocean surface union
+    let ocean_lvl = body.ocean_params.x;
+    let ocean_frac = body.ocean_params.y;
+    let wetness = body.ocean_params.z;
+    if (wetness > 0.15 && ocean_frac > 0.02) {
+        let d_ocean = d_sphere - ocean_lvl;
+        d = min(d, d_ocean);
+    }
+
+    return d;
 }
 
 fn evaluate_single_body_sdf(body: BodyGpu, p: vec3<f32>, voxel_spacing: f32) -> f32 {
@@ -401,33 +831,196 @@ fn evaluate_single_body_sdf(body: BodyGpu, p: vec3<f32>, voxel_spacing: f32) -> 
     return evaluate_single_body_sdf_at_sph(body, p, d_sphere, sph_delta, voxel_spacing);
 }
 
-/// Shared deterministic planet/moon color palette with far-to-close continuity (Spec §3.3).
-fn evaluate_body_albedo(
+// --- Per-Hit Hierarchical Material Classifier (Evaluated ONCE on Surface Hit) ---
+
+fn evaluate_body_material(
     body: BodyGpu,
     p: vec3<f32>,
     normal: vec3<f32>,
+    hit_voxel: f32,
     ray_dist: f32,
-) -> vec3<f32> {
+) -> SurfaceMat {
     let max_h = max(body.cam_frac_1m.w, 1.0);
     let d_sphere = precise_sphere_sdf(body, p);
-    let alt_norm = clamp((d_sphere / max_h) * 0.5 + 0.5, 0.0, 1.0);
+    let ocean_lvl = body.ocean_params.x;
+    let ocean_frac = body.ocean_params.y;
+    let wetness = body.ocean_params.z;
+    let ice_frac = body.ocean_params.w;
+    let flora_density = body.biome_params.y;
+    let dune_frac = body.biome_params.z;
 
-    let radial_up = select(
-        normalize(p - body.rel_pos_radius.xyz),
-        body.radial_up_shell.xyz,
-        body.ridge_dist.w < body.rel_pos_radius.w * 1.25 && dot(p, p) < body.rel_pos_radius.w * body.rel_pos_radius.w * 0.0025
-    );
+    let radial_up = body_radial_up(body, p);
     let slope = clamp(1.0 - max(dot(normal, radial_up), 0.0), 0.0, 1.0);
+    let alt_rel = (d_sphere - ocean_lvl) / max_h;
+    let alt_norm = clamp(alt_rel * 0.5 + 0.5, 0.0, 1.0);
+    let lat = abs(radial_up.y);
 
-    // Low-to-high altitude stops
-    var col = mix(body.basin_rough.rgb, body.plain_albedo.rgb, smoothstep(0.18, 0.48, alt_norm));
-    col = mix(col, body.ridge_dist.rgb, smoothstep(0.45, 0.72, alt_norm));
-    col = mix(col, body.peak_pad.rgb, smoothstep(0.72, 0.94, alt_norm));
+    // Conserved far-space blend weight
+    let far_blend = smoothstep(body.rel_pos_radius.w * 3.0, body.rel_pos_radius.w * 20.0, ray_dist);
 
-    // Exposed rock strata on steeper slopes
-    col = mix(col, body.ridge_dist.rgb * 0.85, smoothstep(0.22, 0.65, slope) * 0.65);
+    // 1. Check Layer 3 Ocean & Layer 8 Lake Water Surfaces
+    let is_ocean_hit = wetness > 0.15 && ocean_frac > 0.02 && abs(d_sphere - ocean_lvl) <= max(hit_voxel * 2.2, 0.35);
+    if (is_ocean_hit) {
+        // Estimate underlying bathymetry depth for coastal shallow turquoise -> deep ocean gradient
+        let macro_res = eval_macro_layers_gpu(body, p, max(hit_voxel, 16.0));
+        let depth = max(0.0, ocean_lvl - macro_res.x);
+        let depth_t = smoothstep(0.0, max_h * 0.22, depth);
+        let shallow_col = mix(body.ocean_col_arch.rgb * 1.65 + vec3<f32>(0.02, 0.09, 0.08), body.basin_rough.rgb, 0.35);
+        var water_col = mix(shallow_col, body.ocean_col_arch.rgb, depth_t);
 
-    // Subtle micro-variation when close to surface
+        // Polar sea ice / frozen glacial oceans
+        let sea_ice_mask = smoothstep(1.0 - ice_frac * 0.85, 1.0 - ice_frac * 0.45, lat);
+        if (wetness < 0.5) {
+            // Frozen glacial sea
+            water_col = mix(water_col, body.ice_col_pad.rgb, 0.65 + 0.30 * sea_ice_mask);
+            let final_col = mix(water_col, body.far_tint.rgb, far_blend);
+            return SurfaceMat(final_col, 0.28, 0.55, 0.35);
+        }
+        // Subtle shoreline surf foam where depth is shallow
+        let foam = (1.0 - smoothstep(0.0, max_h * 0.012, depth)) * (1.0 - far_blend);
+        water_col = mix(water_col, vec3<f32>(0.86, 0.91, 0.94), foam * 0.55);
+        water_col = mix(water_col, body.ice_col_pad.rgb, sea_ice_mask * 0.92);
+        let final_col = mix(water_col, body.far_tint.rgb, far_blend);
+        let rough = mix(0.08, 0.30, sea_ice_mask);
+        let spec = mix(0.85, 0.45, sea_ice_mask);
+        return SurfaceMat(final_col, rough, spec, 1.0 - sea_ice_mask);
+    }
+
+    // 2. Dry Ocean Basins / Dried Lakebeds on Arid & Rocky Worlds (wetness == 0)
+    var col = body.plain_albedo.rgb;
+    var rough = body.basin_rough.w;
+    var spec_s: f32 = 0.22;
+
+    if (d_sphere < ocean_lvl + max_h * 0.01) {
+        // Exposed dried-up ocean seabed / salt flat / basalt mare
+        let dry_t = smoothstep(-max_h * 0.25, 0.0, d_sphere - ocean_lvl);
+        col = mix(body.ocean_col_arch.rgb, body.basin_rough.rgb, dry_t);
+        rough = clamp(body.basin_rough.w + 0.08, 0.25, 0.92);
+    } else {
+        // Continents, Islands, Plains, Sand Dunes, Vegetation, Mountain Ranges & Peaks
+        let beach_mask = (1.0 - smoothstep(0.0, 0.045, alt_rel)) * clamp(ocean_frac * 2.0 + dune_frac, 0.0, 1.0);
+        let dune_mask = clamp(dune_frac * (1.0 - smoothstep(0.08, 0.38, alt_rel)) * (1.0 - smoothstep(0.18, 0.42, slope)) + beach_mask * 0.85, 0.0, 1.0);
+        let ice_line = 1.0 - ice_frac * 0.95;
+        let glacier_mask = smoothstep(ice_line - 0.14, ice_line + 0.05, lat + alt_rel * 0.72);
+        let flora_mask = flora_density
+            * smoothstep(0.008, 0.055, alt_rel)
+            * (1.0 - smoothstep(0.32, 0.56, alt_rel))
+            * (1.0 - smoothstep(0.24, 0.52, slope))
+            * (1.0 - glacier_mask);
+
+        // Base continent plain -> sand dune -> flora -> mountain ridge -> snow peak
+        col = mix(body.plain_albedo.rgb, body.dune_col_pad.rgb, dune_mask);
+        col = mix(col, body.flora_col_pad.rgb, clamp(flora_mask, 0.0, 0.92));
+        col = mix(col, body.ridge_dist.rgb, smoothstep(0.32, 0.65, alt_rel));
+        col = mix(col, body.peak_pad.rgb, smoothstep(0.62, 0.90, alt_rel));
+
+        // Exposed rock strata on steeper cliff/mountain slopes
+        col = mix(col, body.ridge_dist.rgb * 0.86, smoothstep(0.24, 0.62, slope) * 0.75);
+
+        // Layer 8: Inland Lake Tint / Salt Playa inside carved lake depressions
+        if (hit_voxel < 25000.0 && body.ridge_dist.w < 1.5e9) {
+            let n_lake = value_noise_pow2_ge1(body.cam_cell_1m.xyz, body.cam_frac_1m.xyz + p, 14u, 1.0 / 16384.0, body.meta_u32.x + 388u);
+            let lake_m = smoothstep(-0.52, -0.70, n_lake) * (1.0 - smoothstep(0.25, 0.50, slope));
+            if (lake_m > 0.05) {
+                if (wetness > 0.5) {
+                    let lake_col = body.ocean_col_arch.rgb * vec3<f32>(0.95, 1.25, 1.05);
+                    col = mix(col, lake_col, lake_m * 0.90);
+                    rough = mix(rough, 0.10, lake_m);
+                    spec_s = mix(spec_s, 0.78, lake_m);
+                } else {
+                    // Dried salt/clay lakebed
+                    let playa = mix(body.dune_col_pad.rgb, vec3<f32>(0.76, 0.72, 0.65), 0.55);
+                    col = mix(col, playa, lake_m * 0.75);
+                }
+            }
+        }
+
+        // Layer 9: Glaciers & Polar Ice Sheets
+        col = mix(col, body.ice_col_pad.rgb, glacier_mask * 0.92);
+        rough = mix(rough, 0.28, glacier_mask);
+        spec_s = mix(spec_s, 0.42, glacier_mask);
+    }
+
+    // 3. Per-Prop Material Classification (Layers 12..20) when close enough to see props
+    if (hit_voxel < 42.0 && body.ridge_dist.w < 1.5e9) {
+        let fast_close = body.radial_up_shell.w <= body.rel_pos_radius.w * 0.25 && dot(p, p) < 10000.0 && hit_voxel < 2.0;
+        var d_after_macro: f32;
+        var cont_s: f32 = body.biome_params.w;
+        if (fast_close) {
+            let macro_delta = dot(body.macro_grad_shell.xyz, p);
+            let sph_delta = precise_sphere_delta(body, p);
+            d_after_macro = body.macro_grad_shell.w + sph_delta - macro_delta;
+        } else {
+            let macro_res = eval_macro_layers_gpu(body, p, hit_voxel);
+            d_after_macro = d_sphere - macro_res.x;
+            cont_s = macro_res.y;
+        }
+        let disp_fine = evaluate_body_fine_octaves(body, p, d_after_macro, cont_s, hit_voxel);
+        let base_d = d_after_macro - disp_fine;
+        let pr = evaluate_body_props_ex(body, p, d_sphere, base_d, hit_voxel);
+        let pid = pr.y;
+        let pvar = pr.z;
+
+        if (pid > 0.5) {
+            if (pid < 1.5) {
+                // Layer 12a: Tree Trunk (bark brown derived from plain/ridge)
+                col = mix(vec3<f32>(0.22, 0.14, 0.08), body.ridge_dist.rgb * 0.45, 0.35) * (0.85 + 0.30 * pvar);
+                rough = 0.88;
+                spec_s = 0.08;
+            } else if (pid < 2.5) {
+                // Layer 12b: Tree Canopy (parent flora tint with per-tree hue/value variation)
+                let canopy_tint = body.flora_col_pad.rgb * vec3<f32>(0.85 + 0.32 * pvar, 0.92 + 0.24 * pvar, 0.82 + 0.20 * (1.0 - pvar));
+                col = clamp(canopy_tint, vec3<f32>(0.02), vec3<f32>(0.95));
+                rough = 0.86;
+                spec_s = 0.10;
+            } else if (pid < 3.5) {
+                // Layer 13: Boulder (parent rock/ridge mineral tint)
+                col = mix(body.ridge_dist.rgb, body.plain_albedo.rgb, 0.30) * (0.82 + 0.34 * pvar);
+                rough = 0.78;
+                spec_s = 0.18;
+            } else if (pid < 4.5) {
+                // Layer 14: Bush / Tall Shrub (slightly brighter/warmer flora tint)
+                col = body.flora_col_pad.rgb * (0.95 + 0.30 * pvar);
+                rough = 0.85;
+                spec_s = 0.10;
+            } else if (pid < 5.5) {
+                // Layer 15: Cobbles & Large Rocks
+                col = mix(body.ridge_dist.rgb, body.basin_rough.rgb, 0.35) * (0.86 + 0.28 * pvar);
+                rough = 0.74;
+                spec_s = 0.20;
+            } else if (pid < 6.5) {
+                // Layer 16: Pinecones, Fruit & Fallen Leaves (warm autumn/bark/fruit tones matching parent flora)
+                let leaf_col = mix(body.flora_col_pad.rgb * vec3<f32>(1.45, 0.95, 0.55), vec3<f32>(0.42, 0.22, 0.10), pvar);
+                col = clamp(leaf_col, vec3<f32>(0.03), vec3<f32>(0.92));
+                rough = 0.76;
+                spec_s = 0.16;
+            } else if (pid < 7.5) {
+                // Layer 17: Pebbles / Acorns & Nuts
+                let acorn_col = vec3<f32>(0.34, 0.21, 0.11);
+                let pebble_col = mix(body.ridge_dist.rgb, body.dune_col_pad.rgb, 0.45);
+                col = mix(pebble_col, acorn_col, flora_density * 0.65) * (0.85 + 0.30 * pvar);
+                rough = 0.68;
+                spec_s = 0.22;
+            } else if (pid < 8.5) {
+                // Layer 18: Natural Pellets
+                col = mix(vec3<f32>(0.24, 0.18, 0.12), body.plain_albedo.rgb * 0.65, 0.4) * (0.88 + 0.24 * pvar);
+                rough = 0.82;
+                spec_s = 0.14;
+            } else if (pid < 9.5) {
+                // Layer 19: Grass Blades (fresh parent-derived grass green)
+                col = body.flora_col_pad.rgb * vec3<f32>(1.05, 1.28, 0.88) * (0.86 + 0.28 * pvar);
+                rough = 0.78;
+                spec_s = 0.16;
+            } else {
+                // Layer 20: Gravel & Tiny Stones
+                col = mix(body.ridge_dist.rgb, body.dune_col_pad.rgb, 0.40) * (0.78 + 0.42 * pvar);
+                rough = 0.72;
+                spec_s = 0.22;
+            }
+        }
+    }
+
+    // 4. Micro-scale Grain & Surface Variation (including Layer 21 Coarse Sand Grain sparkle at ant level)
     if (body.ridge_dist.w < 1.5e9) {
         let micro_n = value_noise_pow2_ge1(
             body.cam_cell_1m.xyz,
@@ -437,9 +1030,29 @@ fn evaluate_body_albedo(
             body.meta_u32.x + 733u,
         );
         col = col * (0.92 + 0.16 * micro_n);
+        if (hit_voxel < 0.015) {
+            let grain_n = value_noise_pow2_lt1(
+                body.cam_cell_1m.xyz,
+                body.cam_frac_1m.xyz + p,
+                256i,
+                256.0,
+                body.meta_u32.x + 1455u,
+            );
+            let grain_w = pixel_layer_weight(0.0085, hit_voxel);
+            col = col * (1.0 + 0.22 * grain_n * grain_w);
+        }
     }
 
-    // Smooth color continuity toward farTint at orbital / interplanetary scales
-    let far_blend = smoothstep(body.rel_pos_radius.w * 2.5, body.rel_pos_radius.w * 18.0, ray_dist);
-    return mix(col, body.far_tint.rgb, far_blend);
+    // 5. Smooth scale-conserving transition to `far_tint` at interplanetary distance
+    col = mix(col, body.far_tint.rgb, far_blend);
+    return SurfaceMat(col, rough, spec_s, 0.0);
+}
+
+fn evaluate_body_albedo(
+    body: BodyGpu,
+    p: vec3<f32>,
+    normal: vec3<f32>,
+    ray_dist: f32,
+) -> vec3<f32> {
+    return evaluate_body_material(body, p, normal, max(0.001, ray_dist * 0.001), ray_dist).albedo;
 }

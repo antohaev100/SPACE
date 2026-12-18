@@ -173,9 +173,13 @@ mod wasm_app {
             #[cfg(feature = "debug_vis")]
             let t1_phys = perf_now_ms();
 
+            // Stream infinite procedural star systems / planets / moons around camera using dynamic pixel_angle
+            self.system
+                .stream_around(self.state.position, self.clipmap.pixel_angle);
+
             #[cfg(feature = "debug_vis")]
             self.bench
-                .step_active(dt, &mut self.state, &mut self.input, &self.system);
+                .step_active(dt, &mut self.state, &mut self.input, &mut self.system);
             #[cfg(not(feature = "debug_vis"))]
             self.state.step(&mut self.input, dt, &self.system);
             #[cfg(feature = "debug_vis")]
@@ -338,7 +342,7 @@ mod wasm_app {
                     let finished = self.bench.record_frame(
                         sample,
                         &mut self.state,
-                        &self.system,
+                        &mut self.system,
                         &mut self.clipmap,
                         w,
                         h,
@@ -1048,7 +1052,7 @@ mod wasm_app {
                     let App {
                         ref mut bench,
                         ref mut state,
-                        ref system,
+                        ref mut system,
                         ref mut clipmap,
                         ref debug_ui,
                         ..
@@ -1117,7 +1121,7 @@ mod wasm_app {
                     let App {
                         ref mut bench,
                         ref mut state,
-                        ref system,
+                        ref mut system,
                         ref mut clipmap,
                         ref debug,
                         ref debug_ui,
@@ -1145,7 +1149,7 @@ mod wasm_app {
                         let App {
                             ref mut bench,
                             ref mut state,
-                            ref system,
+                            ref mut system,
                             ref mut clipmap,
                             ref debug,
                             ref debug_ui,

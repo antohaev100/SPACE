@@ -5,8 +5,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::clipmap::ClipmapManager;
 use crate::solar_system::{
-    SolarSystem, evaluate_solar_system_sdf, planet_surface_spawn, quat_basis, quat_look_at,
-    solar_system_spawn, v3_add, v3_dot, v3_norm, v3_scale, v3_sub,
+    BodyArchetype, BodyKind, STAR_SECTOR_SIZE, SolarSystem, evaluate_solar_system_sdf,
+    find_sunlit_land_point_on_body, planet_surface_spawn, quat_basis, quat_look_at,
+    solar_system_spawn, v3_add, v3_cross, v3_dot, v3_norm, v3_scale, v3_sub,
 };
 use crate::state::{EngineState, InputState, NavFrame, detect_nav_frame};
 
@@ -189,9 +190,12 @@ pub enum DemoScenarioId {
     PlanetFlyLowFast,
     PlanetFlyHighFast,
     SpaceToAntDescent,
+    InterstellarCruise,
+    PlanetArchetypesSwoop,
+    MoonArchetypesSwoop,
 }
 
-pub const ALL_SCENARIOS: [DemoScenarioId; 9] = [
+pub const ALL_SCENARIOS: [DemoScenarioId; 12] = [
     DemoScenarioId::SpaceLook,
     DemoScenarioId::PlanetLookAnt,
     DemoScenarioId::PlanetLookSurface,
@@ -201,6 +205,9 @@ pub const ALL_SCENARIOS: [DemoScenarioId; 9] = [
     DemoScenarioId::PlanetFlyLowFast,
     DemoScenarioId::PlanetFlyHighFast,
     DemoScenarioId::SpaceToAntDescent,
+    DemoScenarioId::InterstellarCruise,
+    DemoScenarioId::PlanetArchetypesSwoop,
+    DemoScenarioId::MoonArchetypesSwoop,
 ];
 
 impl DemoScenarioId {
@@ -215,6 +222,9 @@ impl DemoScenarioId {
             Self::PlanetFlyLowFast => "07_planet_fly_low_fast",
             Self::PlanetFlyHighFast => "08_planet_fly_high_fast",
             Self::SpaceToAntDescent => "09_space_to_ant_descent",
+            Self::InterstellarCruise => "10_interstellar_cruise",
+            Self::PlanetArchetypesSwoop => "11_planet_archetypes_swoop",
+            Self::MoonArchetypesSwoop => "12_moon_archetypes_swoop",
         }
     }
 
@@ -228,7 +238,10 @@ impl DemoScenarioId {
             Self::PlanetFlyLowSlow => "6. Planet Fly: Low & Slow (4x)",
             Self::PlanetFlyLowFast => "7. Planet Fly: Low & Fast (32x)",
             Self::PlanetFlyHighFast => "8. Planet Fly: High & Fast (256x)",
-            Self::SpaceToAntDescent => "9. Descent: Space to Ant (4mm)",
+            Self::SpaceToAntDescent => "9. Habitable Swoop: Orbit to Ant (4mm)",
+            Self::InterstellarCruise => "10. Interstellar: Multi-Star Stream",
+            Self::PlanetArchetypesSwoop => "11. Planets Swoop: Desert/Ocean/Glacial",
+            Self::MoonArchetypesSwoop => "12. Moons Swoop: Rocky & Habitable",
         }
     }
 
@@ -243,6 +256,9 @@ impl DemoScenarioId {
             Self::PlanetFlyLowFast => 20,
             Self::PlanetFlyHighFast => 20,
             Self::SpaceToAntDescent => 4,
+            Self::InterstellarCruise => 4,
+            Self::PlanetArchetypesSwoop => 4,
+            Self::MoonArchetypesSwoop => 4,
         }
     }
 
@@ -257,6 +273,9 @@ impl DemoScenarioId {
             Self::PlanetFlyLowFast => 45,
             Self::PlanetFlyHighFast => 45,
             Self::SpaceToAntDescent => 76,
+            Self::InterstellarCruise => 60,
+            Self::PlanetArchetypesSwoop => 90,
+            Self::MoonArchetypesSwoop => 64,
         }
     }
 
@@ -264,12 +283,35 @@ impl DemoScenarioId {
         self.warmup_frames() + self.measure_frames()
     }
 
+    /// True on the exact tick where a grouped multi-body benchmark jumps cleanly to a new body.
+    pub fn is_segment_cut_tick(self, tick: u32) -> bool {
+        let warm = self.warmup_frames();
+        let meas = self.measure_frames();
+        if tick < warm {
+            return false;
+        }
+        let m = tick - warm;
+        match self {
+            Self::PlanetArchetypesSwoop => {
+                let seg = meas / 3;
+                m == seg || m == seg * 2
+            }
+            Self::MoonArchetypesSwoop => {
+                let seg = meas / 2;
+                m == seg
+            }
+            _ => false,
+        }
+    }
+
     /// Returns 8–12 evenly spaced visual keyframe ticks inside the measured window.
     pub fn visual_keyframe_ticks(self) -> Vec<u32> {
         let warm = self.warmup_frames();
         let meas = self.measure_frames().max(1);
         let count = match self {
-            Self::SpaceToAntDescent => 12u32.min(meas),
+            Self::SpaceToAntDescent | Self::PlanetArchetypesSwoop | Self::MoonArchetypesSwoop => {
+                12u32.min(meas)
+            }
             _ => 8u32.min(meas),
         };
         (0..count)
@@ -303,11 +345,13 @@ impl DemoScenarioId {
     pub fn setup(
         self,
         state: &mut EngineState,
-        system: &SolarSystem,
+        system: &mut SolarSystem,
         clipmap: &mut ClipmapManager,
     ) {
         state.noclip = false;
         state.set_fov_deg(75.0);
+        // Ensure home sector is active before spawning home-system benchmarks
+        system.stream_around([0.0, 0.0, 0.0], 0.001);
         match self {
             Self::SpaceLook => {
                 let spawn = solar_system_spawn(system);
@@ -346,6 +390,27 @@ impl DemoScenarioId {
             Self::SpaceToAntDescent => {
                 apply_space_to_ant_descent_pose(system, state, 0, self.total_frames());
             }
+            Self::InterstellarCruise => {
+                apply_interstellar_cruise_pose(system, state, 0, self.total_frames());
+            }
+            Self::PlanetArchetypesSwoop => {
+                apply_planet_archetypes_swoop_pose(
+                    system,
+                    state,
+                    0,
+                    self.warmup_frames(),
+                    self.measure_frames(),
+                );
+            }
+            Self::MoonArchetypesSwoop => {
+                apply_moon_archetypes_swoop_pose(
+                    system,
+                    state,
+                    0,
+                    self.warmup_frames(),
+                    self.measure_frames(),
+                );
+            }
         }
         clipmap.reset_all();
     }
@@ -356,7 +421,6 @@ impl DemoScenarioId {
         let warm = self.warmup_frames();
         match self {
             Self::SpaceLook => {
-                // Full 360 deg yaw sweep + gentle pitch wave across stars/planets/moons
                 if tick >= warm {
                     let t = (tick - warm) as f64;
                     input.look_dx = std::f64::consts::TAU / (self.measure_frames().max(1) as f64);
@@ -394,25 +458,55 @@ impl DemoScenarioId {
             Self::PlanetFlyLowSlow | Self::PlanetFlyLowFast | Self::PlanetFlyHighFast => {
                 input.forward = true;
             }
-            Self::SpaceToAntDescent => {}
+            Self::SpaceToAntDescent
+            | Self::InterstellarCruise
+            | Self::PlanetArchetypesSwoop
+            | Self::MoonArchetypesSwoop => {}
         }
     }
 
-    /// Advances simulation for a single tick (uses scripted log-altitude trajectory for SpaceToAntDescent).
+    /// Advances simulation for a single tick (including dynamic multi-star streaming & swoop curves).
     pub fn step_scenario(
         self,
         tick: u32,
         dt: f64,
         state: &mut EngineState,
         input: &mut InputState,
-        system: &SolarSystem,
+        system: &mut SolarSystem,
     ) {
-        if self == Self::SpaceToAntDescent {
-            input.clear_keys();
-            apply_space_to_ant_descent_pose(system, state, tick, self.total_frames());
-        } else {
-            self.drive_input(tick, input);
-            state.step(input, dt, system);
+        match self {
+            Self::SpaceToAntDescent => {
+                input.clear_keys();
+                apply_space_to_ant_descent_pose(system, state, tick, self.total_frames());
+            }
+            Self::InterstellarCruise => {
+                input.clear_keys();
+                apply_interstellar_cruise_pose(system, state, tick, self.total_frames());
+            }
+            Self::PlanetArchetypesSwoop => {
+                input.clear_keys();
+                apply_planet_archetypes_swoop_pose(
+                    system,
+                    state,
+                    tick,
+                    self.warmup_frames(),
+                    self.measure_frames(),
+                );
+            }
+            Self::MoonArchetypesSwoop => {
+                input.clear_keys();
+                apply_moon_archetypes_swoop_pose(
+                    system,
+                    state,
+                    tick,
+                    self.warmup_frames(),
+                    self.measure_frames(),
+                );
+            }
+            _ => {
+                self.drive_input(tick, input);
+                state.step(input, dt, system);
+            }
         }
     }
 }
@@ -546,43 +640,199 @@ fn setup_ant_scale_pose(system: &SolarSystem, state: &mut EngineState) {
     state.last_horiz_fwd = quat_basis(state.orientation).forward;
 }
 
-/// Exponentially descends from deep space (2.8 * R) all the way down to 4mm ant-scale (+5cm).
+/// Fast-orbit-to-ant decelerating swoop around any planet or moon:
+/// flies fast around the body at max orbital height while simultaneously descending fast and
+/// smoothly slowing both forward and descent speeds down to +5cm ant level on sunlit land.
+fn apply_body_orbit_to_ant_swoop(
+    system: &SolarSystem,
+    kind: BodyKind,
+    body_idx: usize,
+    state: &mut EngineState,
+    u_raw: f64,
+) {
+    let (b_pos, b_rad) = match kind {
+        BodyKind::Planet => {
+            let p = &system.planets[body_idx.min(system.planets.len().saturating_sub(1))];
+            (p.position, p.radius)
+        }
+        BodyKind::Moon => {
+            let m = &system.moons[body_idx.min(system.moons.len().saturating_sub(1))];
+            (m.position, m.radius)
+        }
+        BodyKind::Star => {
+            let p = &system.planets[0];
+            (p.position, p.radius)
+        }
+    };
+
+    let (surface_pos, target_up, sun_dir) =
+        find_sunlit_land_point_on_body(system, kind, body_idx, 0.001);
+    let target_r = crate::solar_system::v3_len(v3_sub(surface_pos, b_pos));
+    let horiz_sun = v3_norm(v3_sub(sun_dir, v3_scale(target_up, v3_dot(sun_dir, target_up))));
+    let orbit_tang = v3_norm(v3_cross(target_up, horiz_sun));
+
+    let u = u_raw.clamp(0.0, 1.0);
+    // Exponential altitude descent from 2.4 * R down to 0.05 m (ant level)
+    let h_start = b_rad * 2.4;
+    let h_end = 0.05;
+    let h = h_start * (h_end / h_start).powf(u);
+
+    // Sweeping orbital arc that starts fast around the body (-1.05 rad) and smoothly slows to 0 at target_up
+    let arc_theta = -1.05 * (1.0 - u).powf(2.6);
+    let cur_up = v3_norm(v3_add(
+        v3_scale(target_up, arc_theta.cos()),
+        v3_scale(orbit_tang, arc_theta.sin()),
+    ));
+    let cur_fwd = v3_norm(v3_sub(
+        v3_scale(orbit_tang, arc_theta.cos()),
+        v3_scale(target_up, arc_theta.sin()),
+    ));
+
+    // When well above the target terrain, orbit at target_r + h; at the very end clamp cleanly above local SDF
+    let mut pos = v3_add(b_pos, v3_scale(cur_up, target_r + h));
+    if u > 0.72 {
+        let s = evaluate_solar_system_sdf(pos, system, (h * 0.2).clamp(0.001, 10.0)).distance;
+        let min_clear = h.max(0.05);
+        if s < min_clear {
+            pos = v3_add(pos, v3_scale(cur_up, min_clear - s));
+        }
+    }
+
+    // Look down toward the sweeping globe from high orbit, smoothly leveling forward to ant horizon
+    let t_tilt = ((u - 0.50) / 0.50).clamp(0.0, 1.0);
+    let tilt_smooth = t_tilt * t_tilt * (3.0 - 2.0 * t_tilt);
+    let look_high = v3_norm(v3_add(v3_scale(cur_up, -0.82), v3_scale(cur_fwd, 0.57)));
+    let look_ant = v3_norm(v3_add(v3_scale(horiz_sun, 0.88), v3_scale(cur_up, -0.46)));
+    let look_dir = v3_norm(v3_add(
+        v3_scale(look_high, 1.0 - tilt_smooth),
+        v3_scale(look_ant, tilt_smooth),
+    ));
+
+    state.position = pos;
+    state.orientation = quat_look_at(look_dir, cur_up);
+    state.player_scale = (h * 0.12).clamp(0.004, 1.5e6);
+    state.speed_multiplier = 1.0;
+    state.hold_duration = 0.0;
+    state.velocity = v3_add(v3_scale(cur_up, -(h * 0.22 * 60.0)), v3_scale(cur_fwd, h * 0.35 * 60.0));
+    state.nav_frame = detect_nav_frame(pos, system, state.nav_frame);
+    state.planet_aligned = matches!(state.nav_frame, NavFrame::Planet { .. });
+    state.last_horiz_fwd = cur_fwd;
+    state.surface_distance = h;
+}
+
+/// Habitable Planet Fast-Orbit-to-Ant Swoop (09_space_to_ant_descent).
 fn apply_space_to_ant_descent_pose(
     system: &SolarSystem,
     state: &mut EngineState,
     tick: u32,
     total_ticks: u32,
 ) {
-    let planet = &system.planets[1.min(system.planets.len() - 1)];
-    let (surface_pos, radial_up, horiz_sun) = find_ant_surface_target(system);
-
-    let h_start = planet.radius * 2.8;
-    let h_end = 0.05;
     let denom = total_ticks.saturating_sub(1).max(1) as f64;
     let u = (tick as f64 / denom).clamp(0.0, 1.0);
-    let h = h_start * (h_end / h_start).powf(u);
-    let pos = v3_add(surface_pos, v3_scale(radial_up, h));
+    let hab_idx = system.find_planet_by_archetype(BodyArchetype::Habitable);
+    apply_body_orbit_to_ant_swoop(system, BodyKind::Planet, hab_idx, state, u);
+}
 
-    // Smoothly pitch up from looking straight at the planet in space to viewing the ant-scale horizon
-    let t_tilt = ((u - 0.55) / 0.45).clamp(0.0, 1.0);
-    let tilt_smooth = t_tilt * t_tilt * (3.0 - 2.0 * t_tilt);
-    let look_space = v3_norm(v3_add(v3_scale(radial_up, -0.96), v3_scale(horiz_sun, 0.28)));
-    let look_ant = v3_norm(v3_add(v3_scale(horiz_sun, 0.90), v3_scale(radial_up, -0.38)));
-    let look_dir = v3_norm(v3_add(
-        v3_scale(look_space, 1.0 - tilt_smooth),
-        v3_scale(look_ant, tilt_smooth),
-    ));
+/// Interstellar Cruise (10_interstellar_cruise): flies across infinite star-sector space
+/// from Sol toward a newly streamed neighboring star system [1, 0, 0], dynamically streaming
+/// stars, planets, and moons as angular size crosses the pixel-driven horizon.
+fn apply_interstellar_cruise_pose(
+    system: &mut SolarSystem,
+    state: &mut EngineState,
+    tick: u32,
+    total_ticks: u32,
+) {
+    let denom = total_ticks.saturating_sub(1).max(1) as f64;
+    let u = (tick as f64 / denom).clamp(0.0, 1.0);
+    // Start in home system looking toward sector [1, 0, 0] and cruise smoothly into the neighboring star system
+    let start_pos = [1.8e11, 0.9e11, 1.2e11];
+    let target_sector_center = [STAR_SECTOR_SIZE, 0.0, 0.0];
+    // Ease-in-out S-curve across ~6.7 billion km so we see distant dots, warp across interstellar space, and slow near the new star
+    let s = u * u * (3.0 - 2.0 * u);
+    let pos = [
+        start_pos[0] + (target_sector_center[0] - start_pos[0]) * s,
+        start_pos[1] + (target_sector_center[1] - start_pos[1]) * s,
+        start_pos[2] + (target_sector_center[2] - start_pos[2]) * s,
+    ];
+    system.stream_around(pos, 0.0012);
+
+    // Look toward the nearest star ahead (or its first planet once we arrive)
+    let look_target = if u > 0.65 && !system.planets.is_empty() {
+        system.planets[0].position
+    } else if system.stars.len() > 1 && u < 0.50 {
+        // Look toward sector [1, 0, 0] star while approaching
+        system
+            .stars
+            .iter()
+            .find(|st| st.sector == [1, 0, 0])
+            .map(|st| st.position)
+            .unwrap_or(target_sector_center)
+    } else {
+        system.stars[0].position
+    };
+    let look_dir = v3_norm(v3_sub(look_target, pos));
 
     state.position = pos;
-    state.orientation = quat_look_at(look_dir, radial_up);
-    state.player_scale = (h * 0.12).clamp(0.004, 1.5e6);
+    state.orientation = quat_look_at(look_dir, [0.0, 1.0, 0.0]);
+    state.player_scale = 2.0e10;
     state.speed_multiplier = 1.0;
     state.hold_duration = 0.0;
-    state.velocity = v3_scale(radial_up, -(h * 0.22 * 60.0));
-    state.nav_frame = detect_nav_frame(pos, system, state.nav_frame);
-    state.planet_aligned = matches!(state.nav_frame, NavFrame::Planet { .. });
-    state.last_horiz_fwd = horiz_sun;
-    state.surface_distance = h;
+    state.velocity = [0.0, 0.0, 0.0];
+    state.nav_frame = NavFrame::Space;
+    state.planet_aligned = false;
+    state.last_horiz_fwd = look_dir;
+}
+
+/// Grouped Planet Archetypes Swoop (11_planet_archetypes_swoop):
+/// Sweeps AridDesert, Oceanic, and Glacial planets from fast high orbit down to ant level in one benchmark.
+fn apply_planet_archetypes_swoop_pose(
+    system: &SolarSystem,
+    state: &mut EngineState,
+    tick: u32,
+    warmup: u32,
+    measure: u32,
+) {
+    let archetypes = [
+        BodyArchetype::AridDesert,
+        BodyArchetype::Oceanic,
+        BodyArchetype::Glacial,
+    ];
+    if tick < warmup {
+        let idx = system.find_planet_by_archetype(archetypes[0]);
+        apply_body_orbit_to_ant_swoop(system, BodyKind::Planet, idx, state, 0.0);
+        return;
+    }
+    let m = tick - warmup;
+    let seg_len = (measure / 3).max(1);
+    let seg_idx = (m / seg_len).min(2) as usize;
+    let local_t = m - (seg_idx as u32) * seg_len;
+    let u = (local_t as f64 / seg_len.saturating_sub(1).max(1) as f64).clamp(0.0, 1.0);
+    let idx = system.find_planet_by_archetype(archetypes[seg_idx]);
+    apply_body_orbit_to_ant_swoop(system, BodyKind::Planet, idx, state, u);
+}
+
+/// Grouped Moon Archetypes Swoop (12_moon_archetypes_swoop):
+/// Sweeps RockyVolcanic Moon and Habitable Moon from fast high orbit down to ant level in one benchmark.
+fn apply_moon_archetypes_swoop_pose(
+    system: &SolarSystem,
+    state: &mut EngineState,
+    tick: u32,
+    warmup: u32,
+    measure: u32,
+) {
+    let archetypes = [BodyArchetype::RockyVolcanic, BodyArchetype::Habitable];
+    if tick < warmup {
+        let idx = system.find_moon_by_archetype(archetypes[0]);
+        apply_body_orbit_to_ant_swoop(system, BodyKind::Moon, idx, state, 0.0);
+        return;
+    }
+    let m = tick - warmup;
+    let seg_len = (measure / 2).max(1);
+    let seg_idx = (m / seg_len).min(1) as usize;
+    let local_t = m - (seg_idx as u32) * seg_len;
+    let u = (local_t as f64 / seg_len.saturating_sub(1).max(1) as f64).clamp(0.0, 1.0);
+    let idx = system.find_moon_by_archetype(archetypes[seg_idx]);
+    apply_body_orbit_to_ant_swoop(system, BodyKind::Moon, idx, state, u);
 }
 
 fn setup_planet_height_m_pose(
@@ -671,7 +921,7 @@ impl BenchmarkRunner {
         }
     }
 
-    pub fn start(&mut self, scenarios: Vec<DemoScenarioId>, state: &mut EngineState, system: &SolarSystem, clipmap: &mut ClipmapManager) {
+    pub fn start(&mut self, scenarios: Vec<DemoScenarioId>, state: &mut EngineState, system: &mut SolarSystem, clipmap: &mut ClipmapManager) {
         if scenarios.is_empty() {
             return;
         }
@@ -729,7 +979,7 @@ impl BenchmarkRunner {
     fn prepare_current_scenario(
         &self,
         state: &mut EngineState,
-        system: &SolarSystem,
+        system: &mut SolarSystem,
         clipmap: &mut ClipmapManager,
     ) {
         self.queue[self.current_idx].setup(state, system, clipmap);
@@ -741,7 +991,7 @@ impl BenchmarkRunner {
         dt: f64,
         state: &mut EngineState,
         input: &mut InputState,
-        system: &SolarSystem,
+        system: &mut SolarSystem,
     ) {
         if !self.active {
             state.step(input, dt, system);
@@ -762,7 +1012,7 @@ impl BenchmarkRunner {
         &mut self,
         timings: FrameTimings,
         state: &mut EngineState,
-        system: &SolarSystem,
+        system: &mut SolarSystem,
         clipmap: &mut ClipmapManager,
         canvas_w: u32,
         canvas_h: u32,
@@ -956,14 +1206,14 @@ mod tests {
 
     #[test]
     fn benchmark_runner_executes_all_scenarios_and_serializes_json() {
-        let sys = SolarSystem::generate(DEFAULT_SEED);
+        let mut sys = SolarSystem::generate(DEFAULT_SEED);
         let mut st = EngineState::from_system_surface(&sys);
         let mut cm = ClipmapManager::new();
         let mut runner = BenchmarkRunner::new();
         runner.start(
             vec![DemoScenarioId::SpaceLook, DemoScenarioId::PlanetLookAnt],
             &mut st,
-            &sys,
+            &mut sys,
             &mut cm,
         );
         assert!(runner.active);
@@ -973,7 +1223,7 @@ mod tests {
         for _ in 0..200 {
             let (sc, _) = (
                 DemoScenarioId::SpaceToAntDescent,
-                runner.step_active(0.016, &mut st, &mut inp, &sys),
+                runner.step_active(0.016, &mut st, &mut inp, &mut sys),
             );
             let _ = sc;
             let t = FrameTimings {
@@ -986,7 +1236,7 @@ mod tests {
                 },
                 ..Default::default()
             };
-            if runner.record_frame(t, &mut st, &sys, &mut cm, 960, 427) {
+            if runner.record_frame(t, &mut st, &mut sys, &mut cm, 960, 427) {
                 finished = true;
                 break;
             }
