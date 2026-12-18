@@ -743,11 +743,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             }
 
             let half_vec = normalize(light_dir - rd);
-            let shininess = mix(12.0, 140.0, clamp(1.0 - mat.roughness, 0.0, 1.0));
-            let spec_f = mat.spec_strength * (1.0 + mat.is_water * (0.4 + 1.8 * fresnel));
+            let shininess = mix(14.0, 180.0, clamp(1.0 - mat.roughness, 0.0, 1.0));
+            let spec_f = mat.spec_strength * select(1.0, 0.48 + 0.95 * fresnel, mat.is_water > 0.5);
             let spec = pow(max(dot(shade_n, half_vec), 0.0), shininess) * spec_f;
-            let sun_radiance = s.color_lum.rgb * (s.color_lum.w * 2.4);
-            let water_sky_bounce = vec3<f32>(0.05, 0.12, 0.22) * (mat.is_water * fresnel * ndotl * 0.45);
+            let sun_radiance = s.color_lum.rgb * (s.color_lum.w * 1.85);
+            let water_sky_bounce = vec3<f32>(0.04, 0.11, 0.20) * (mat.is_water * fresnel * ndotl * 0.35);
             direct = direct + sun_radiance * (albedo * ndotl + vec3<f32>(spec) + water_sky_bounce) * shadow;
         }
 

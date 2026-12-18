@@ -1054,9 +1054,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 if (si == 0u) { primary_shadow = sh_res.x; }
 
                 let half_vec = normalize(light_dir - rd);
-                let shininess = mix(12.0, 140.0, clamp(1.0 - mat.roughness, 0.0, 1.0));
-                let spec = pow(max(dot(normal, half_vec), 0.0), shininess) * mat.spec_strength;
-                let sun_rad = s.color_lum.rgb * (s.color_lum.w * 2.4);
+                let shininess = mix(14.0, 180.0, clamp(1.0 - mat.roughness, 0.0, 1.0));
+                let spec = pow(max(dot(normal, half_vec), 0.0), shininess) * mat.spec_strength * select(1.0, 0.52, mat.is_water > 0.5);
+                let sun_rad = s.color_lum.rgb * (s.color_lum.w * 1.85);
                 direct_white = direct_white + sun_rad * (vec3<f32>(ndotl) + vec3<f32>(spec)) * sh_res.x;
                 direct_lit = direct_lit + sun_rad * (albedo * ndotl + vec3<f32>(spec)) * sh_res.x;
             }

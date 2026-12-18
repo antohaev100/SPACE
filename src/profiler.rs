@@ -688,14 +688,14 @@ fn apply_body_orbit_to_ant_swoop(
         v3_scale(target_up, arc_theta.sin()),
     ));
 
-    // When well above the target terrain, orbit at target_r + h; at the very end clamp cleanly above local SDF
+    // Always keep the swooping camera safely above local terrain/ocean SDF on every tick
+    // so sweeping across tall mountain ranges at mid-orbit NEVER clips underground!
     let mut pos = v3_add(b_pos, v3_scale(cur_up, target_r + h));
-    if u > 0.72 {
-        let s = evaluate_solar_system_sdf(pos, system, (h * 0.2).clamp(0.001, 10.0)).distance;
-        let min_clear = h.max(0.05);
-        if s < min_clear {
-            pos = v3_add(pos, v3_scale(cur_up, min_clear - s));
-        }
+    let sample_s = (h * 0.15).clamp(0.001, 256.0);
+    let sdf_d = evaluate_solar_system_sdf(pos, system, sample_s).distance;
+    let min_clear = h.max(0.06);
+    if sdf_d < min_clear {
+        pos = v3_add(pos, v3_scale(cur_up, min_clear - sdf_d));
     }
 
     // Look down toward the sweeping globe from high orbit, smoothly leveling forward to ant horizon
@@ -744,31 +744,33 @@ fn apply_interstellar_cruise_pose(
 ) {
     let denom = total_ticks.saturating_sub(1).max(1) as f64;
     let u = (tick as f64 / denom).clamp(0.0, 1.0);
-    // Start in home system looking toward sector [1, 0, 0] and cruise smoothly into the neighboring star system
+    // Start in home system looking toward sector [1, 0, 0] and cruise smoothly right into the neighboring star system
     let start_pos = [1.8e11, 0.9e11, 1.2e11];
-    let target_sector_center = [STAR_SECTOR_SIZE, 0.0, 0.0];
-    // Ease-in-out S-curve across ~6.7 billion km so we see distant dots, warp across interstellar space, and slow near the new star
+    // Peek at sector [1, 0, 0] star position so we arrive ~0.12 AU from its star & inner planets
+    let mut probe_sys = system.clone();
+    probe_sys.stream_around([STAR_SECTOR_SIZE, 0.0, 0.0], 0.0012);
+    let dest_star_pos = probe_sys.stars[0].position;
+    let dest_pos = v3_add(dest_star_pos, [-0.18 * crate::solar_system::AU_METERS, 0.08 * crate::solar_system::AU_METERS, 0.14 * crate::solar_system::AU_METERS]);
+
     let s = u * u * (3.0 - 2.0 * u);
     let pos = [
-        start_pos[0] + (target_sector_center[0] - start_pos[0]) * s,
-        start_pos[1] + (target_sector_center[1] - start_pos[1]) * s,
-        start_pos[2] + (target_sector_center[2] - start_pos[2]) * s,
+        start_pos[0] + (dest_pos[0] - start_pos[0]) * s,
+        start_pos[1] + (dest_pos[1] - start_pos[1]) * s,
+        start_pos[2] + (dest_pos[2] - start_pos[2]) * s,
     ];
     system.stream_around(pos, 0.0012);
 
-    // Look toward the nearest star ahead (or its first planet once we arrive)
-    let look_target = if u > 0.65 && !system.planets.is_empty() {
-        system.planets[0].position
-    } else if system.stars.len() > 1 && u < 0.50 {
-        // Look toward sector [1, 0, 0] star while approaching
-        system
-            .stars
-            .iter()
-            .find(|st| st.sector == [1, 0, 0])
-            .map(|st| st.position)
-            .unwrap_or(target_sector_center)
+    // Track the destination star smoothly all the way in so it grows from a sub-pixel dot to a blazing star + planets
+    let look_target = if u > 0.80 && !system.planets.is_empty() {
+        let blend = ((u - 0.80) / 0.20).clamp(0.0, 1.0);
+        let p0 = system.planets[0].position;
+        [
+            dest_star_pos[0] + (p0[0] - dest_star_pos[0]) * blend * 0.45,
+            dest_star_pos[1] + (p0[1] - dest_star_pos[1]) * blend * 0.45,
+            dest_star_pos[2] + (p0[2] - dest_star_pos[2]) * blend * 0.45,
+        ]
     } else {
-        system.stars[0].position
+        dest_star_pos
     };
     let look_dir = v3_norm(v3_sub(look_target, pos));
 
