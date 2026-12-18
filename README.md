@@ -142,21 +142,6 @@ Run the exact same 6 deterministic scenarios, WGSL shaders, clipmap code, and ha
 .\bench.ps1 --compare perf_results/baseline.json
 ```
 
-### Measured Performance (`NVIDIA GeForce GTX 1050 Max-Q`, Vulkan, `960×427` @ `0.50×`)
-
-Comparing [perf_results/baseline.json](perf_results/baseline.json) → [perf_results/after_raymarch_v3.json](perf_results/after_raymarch_v3.json):
-
-| Scenario | Baseline GPU | Optimized GPU (`v3`) | GPU Change | FPS (Base → `v3`) |
-| --- | ---: | ---: | ---: | ---: |
-| `01_surface_cold_stream` | 401.75 ms | **258.81 ms** | **-35.6%** | 2.5 → **3.8** |
-| `02_surface_cached_steady` | 135.11 ms | **112.02 ms** | **-17.1%** | 7.3 → **8.7** |
-| `03_surface_fast_flight` | 112.76 ms | **95.51 ms** | **-15.3%** | 8.6 → **10.1** |
-| `04_ant_scale_grit` | 41.45 ms | **16.19 ms** | **-61.0%** | 22.9 → **54.4** |
-| `05_narrow_fov_35deg` | 297.66 ms | **132.08 ms** | **-55.6%** | 3.3 → **7.4** |
-| `06_solar_system_orbit` | 4.99 ms | **1.32 ms** | **-73.6%** | 162.4 → **403.0** |
-
----
-
 ## Testing
 
 All Rust unit tests—including strict `naga` WGSL parsing & validation across all production and debug shaders—run natively without a browser:
