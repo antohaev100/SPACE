@@ -48,30 +48,44 @@ const GPU_CELL_BRICK_OFFSET: u32 = 3u;
 
 // --- Deterministic 32-bit Integer Hash (matches src/solar_system.rs) ---
 
-fn hash3(ix: i32, iy: i32, iz: i32, seed: u32) -> f32 {
+fn hash3_u32(ix: i32, iy: i32, iz: i32, seed: u32) -> u32 {
     var h: u32 = bitcast<u32>(ix) * 374761393u
         + bitcast<u32>(iy) * 668265263u
         + bitcast<u32>(iz) * 2147483647u
         + seed * 1274126177u;
     h = (h ^ (h >> 13u)) * 1274126177u;
-    h = h ^ (h >> 16u);
-    return f32(h) * (1.0 / 4294967295.0);
+    return h ^ (h >> 16u);
+}
+
+fn hash3(ix: i32, iy: i32, iz: i32, seed: u32) -> f32 {
+    return f32(hash3_u32(ix, iy, iz, seed)) * (1.0 / 4294967295.0);
+}
+
+fn grad3_dot(h: u32, d: vec3<f32>) -> f32 {
+    let g = h & 15u;
+    let u = select(d.y, d.x, g < 8u);
+    let dx_or_dz = select(d.z, d.x, g == 12u || g == 14u);
+    let v = select(dx_or_dz, d.y, g < 4u);
+    let a = select(-u, u, (g & 1u) == 0u);
+    let b = select(-v, v, (g & 2u) == 0u);
+    return a + b;
 }
 
 fn value_noise_split(base_cell: vec3<i32>, local_f: vec3<f32>, seed: u32) -> f32 {
     let fl = floor(local_f);
     let ic = base_cell + vec3<i32>(fl);
     let f = local_f - fl;
-    let u = f * f * (3.0 - 2.0 * f);
+    // Quintic C2 fade + Perlin gradient noise eliminates cubic-Hermite lattice waffle lines
+    let u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
 
-    let n000 = hash3(ic.x, ic.y, ic.z, seed);
-    let n100 = hash3(ic.x + 1, ic.y, ic.z, seed);
-    let n010 = hash3(ic.x, ic.y + 1, ic.z, seed);
-    let n110 = hash3(ic.x + 1, ic.y + 1, ic.z, seed);
-    let n001 = hash3(ic.x, ic.y, ic.z + 1, seed);
-    let n101 = hash3(ic.x + 1, ic.y, ic.z + 1, seed);
-    let n011 = hash3(ic.x, ic.y + 1, ic.z + 1, seed);
-    let n111 = hash3(ic.x + 1, ic.y + 1, ic.z + 1, seed);
+    let n000 = grad3_dot(hash3_u32(ic.x, ic.y, ic.z, seed), f);
+    let n100 = grad3_dot(hash3_u32(ic.x + 1, ic.y, ic.z, seed), f - vec3<f32>(1.0, 0.0, 0.0));
+    let n010 = grad3_dot(hash3_u32(ic.x, ic.y + 1, ic.z, seed), f - vec3<f32>(0.0, 1.0, 0.0));
+    let n110 = grad3_dot(hash3_u32(ic.x + 1, ic.y + 1, ic.z, seed), f - vec3<f32>(1.0, 1.0, 0.0));
+    let n001 = grad3_dot(hash3_u32(ic.x, ic.y, ic.z + 1, seed), f - vec3<f32>(0.0, 0.0, 1.0));
+    let n101 = grad3_dot(hash3_u32(ic.x + 1, ic.y, ic.z + 1, seed), f - vec3<f32>(1.0, 0.0, 1.0));
+    let n011 = grad3_dot(hash3_u32(ic.x, ic.y + 1, ic.z + 1, seed), f - vec3<f32>(0.0, 1.0, 1.0));
+    let n111 = grad3_dot(hash3_u32(ic.x + 1, ic.y + 1, ic.z + 1, seed), f - vec3<f32>(1.0, 1.0, 1.0));
 
     let nx00 = mix(n000, n100, u.x);
     let nx10 = mix(n010, n110, u.x);
@@ -80,7 +94,7 @@ fn value_noise_split(base_cell: vec3<i32>, local_f: vec3<f32>, seed: u32) -> f32
 
     let nxy0 = mix(nx00, nx10, u.y);
     let nxy1 = mix(nx01, nx11, u.y);
-    return mix(nxy0, nxy1, u.z) * 2.0 - 1.0;
+    return clamp(mix(nxy0, nxy1, u.z) * 1.15, -1.0, 1.0);
 }
 
 /// Evaluates precision-safe 3D value noise at wavelength wl = 2^p meters using the CPU f64 1m cell split.
@@ -182,7 +196,7 @@ fn evaluate_body_displacement(body: BodyGpu, p: vec3<f32>, d_sphere: f32, voxel_
             break; // Early-stop octave clamping (Spec §3.2)
         }
         // Lipschitz early-out: skip fine octaves whose remaining tail sum cannot reach the surface
-        if (abs(d_sphere - total) > amp * 2.2) {
+        if (abs(d_sphere - total) > amp * 3.6) {
             break;
         }
         let fade = smoothstep(min_wl, fade_upper, wl);
@@ -273,7 +287,7 @@ fn evaluate_body_props(body: BodyGpu, p: vec3<f32>, base_sdf: f32, voxel_spacing
         if (h > 0.84 && abs(base_sdf) < cell * 0.55) {
             let local_off = (frac_in_cell - 0.5) * cell;
             let rock_r = cell * (0.14 + (h - 0.84) * 0.55) * fade;
-            let rock_d = max(length(local_off) - rock_r, base_sdf - rock_r * 0.65);
+            let rock_d = length(local_off) - rock_r;
             let k = rock_r * 0.35 + 1e-5;
             let t = clamp(0.5 + 0.5 * (d - rock_d) / k, 0.0, 1.0);
             d = mix(d, rock_d, t) - k * t * (1.0 - t);

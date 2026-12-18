@@ -545,15 +545,35 @@ pub fn smoothstep(edge0: f64, edge1: f64, x: f64) -> f64 {
 }
 
 #[inline]
-fn hash3(ix: i32, iy: i32, iz: i32, seed: u32) -> f64 {
+fn hash3_u32(ix: i32, iy: i32, iz: i32, seed: u32) -> u32 {
     let mut h = (ix as u32)
         .wrapping_mul(374_761_393)
         .wrapping_add((iy as u32).wrapping_mul(668_265_263))
         .wrapping_add((iz as u32).wrapping_mul(2_147_483_647))
         .wrapping_add(seed.wrapping_mul(1_274_126_177));
     h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
-    h ^= h >> 16;
-    (h as f64) * (1.0 / 4_294_967_295.0)
+    h ^ (h >> 16)
+}
+
+#[inline]
+fn hash3(ix: i32, iy: i32, iz: i32, seed: u32) -> f64 {
+    (hash3_u32(ix, iy, iz, seed) as f64) * (1.0 / 4_294_967_295.0)
+}
+
+#[inline]
+fn grad3_dot(h: u32, dx: f64, dy: f64, dz: f64) -> f64 {
+    let g = h & 15;
+    let u = if g < 8 { dx } else { dy };
+    let v = if g < 4 {
+        dy
+    } else if g == 12 || g == 14 {
+        dx
+    } else {
+        dz
+    };
+    let a = if (g & 1) == 0 { u } else { -u };
+    let b = if (g & 2) == 0 { v } else { -v };
+    a + b
 }
 
 pub fn value_noise_3d(x: f64, y: f64, z: f64, seed: u32) -> f64 {
@@ -568,18 +588,39 @@ pub fn value_noise_3d(x: f64, y: f64, z: f64, seed: u32) -> f64 {
     let fy = y - fy_fl;
     let fz = z - fz_fl;
 
-    let ux = fx * fx * (3.0 - 2.0 * fx);
-    let uy = fy * fy * (3.0 - 2.0 * fy);
-    let uz = fz * fz * (3.0 - 2.0 * fz);
+    // Quintic C2 fade eliminates axis-aligned normal creases at integer cell boundaries
+    let ux = fx * fx * fx * (fx * (fx * 6.0 - 15.0) + 10.0);
+    let uy = fy * fy * fy * (fy * (fy * 6.0 - 15.0) + 10.0);
+    let uz = fz * fz * fz * (fz * (fz * 6.0 - 15.0) + 10.0);
 
-    let n000 = hash3(ix, iy, iz, seed);
-    let n100 = hash3(ix.wrapping_add(1), iy, iz, seed);
-    let n010 = hash3(ix, iy.wrapping_add(1), iz, seed);
-    let n110 = hash3(ix.wrapping_add(1), iy.wrapping_add(1), iz, seed);
-    let n001 = hash3(ix, iy, iz.wrapping_add(1), seed);
-    let n101 = hash3(ix.wrapping_add(1), iy, iz.wrapping_add(1), seed);
-    let n011 = hash3(ix, iy.wrapping_add(1), iz.wrapping_add(1), seed);
-    let n111 = hash3(ix.wrapping_add(1), iy.wrapping_add(1), iz.wrapping_add(1), seed);
+    let n000 = grad3_dot(hash3_u32(ix, iy, iz, seed), fx, fy, fz);
+    let n100 = grad3_dot(hash3_u32(ix.wrapping_add(1), iy, iz, seed), fx - 1.0, fy, fz);
+    let n010 = grad3_dot(hash3_u32(ix, iy.wrapping_add(1), iz, seed), fx, fy - 1.0, fz);
+    let n110 = grad3_dot(
+        hash3_u32(ix.wrapping_add(1), iy.wrapping_add(1), iz, seed),
+        fx - 1.0,
+        fy - 1.0,
+        fz,
+    );
+    let n001 = grad3_dot(hash3_u32(ix, iy, iz.wrapping_add(1), seed), fx, fy, fz - 1.0);
+    let n101 = grad3_dot(
+        hash3_u32(ix.wrapping_add(1), iy, iz.wrapping_add(1), seed),
+        fx - 1.0,
+        fy,
+        fz - 1.0,
+    );
+    let n011 = grad3_dot(
+        hash3_u32(ix, iy.wrapping_add(1), iz.wrapping_add(1), seed),
+        fx,
+        fy - 1.0,
+        fz - 1.0,
+    );
+    let n111 = grad3_dot(
+        hash3_u32(ix.wrapping_add(1), iy.wrapping_add(1), iz.wrapping_add(1), seed),
+        fx - 1.0,
+        fy - 1.0,
+        fz - 1.0,
+    );
 
     let nx00 = n000 + (n100 - n000) * ux;
     let nx10 = n010 + (n110 - n010) * ux;
@@ -589,7 +630,7 @@ pub fn value_noise_3d(x: f64, y: f64, z: f64, seed: u32) -> f64 {
     let nxy0 = nx00 + (nx10 - nx00) * uy;
     let nxy1 = nx01 + (nx11 - nx01) * uy;
 
-    (nxy0 + (nxy1 - nxy0) * uz) * 2.0 - 1.0
+    ((nxy0 + (nxy1 - nxy0) * uz) * 1.15).clamp(-1.0, 1.0)
 }
 
 /// Early-stop octave-clamped multi-scale terrain displacement in meters (Spec §3.2).
@@ -695,8 +736,7 @@ pub fn evaluate_surface_props_sdf(
             let fy = (local_pos[1] * inv_cell - cy_f - 0.5) * cell;
             let fz = (local_pos[2] * inv_cell - cz_f - 0.5) * cell;
             let rock_r = cell * (0.14 + (h - 0.84) * 0.55) * fade;
-            let rock_d = ((fx * fx + fy * fy + fz * fz).sqrt() - rock_r)
-                .max(base_terrain_sdf - rock_r * 0.65);
+            let rock_d = (fx * fx + fy * fy + fz * fz).sqrt() - rock_r;
             let k = rock_r * 0.35 + 1e-5;
             let t = (0.5 + 0.5 * (d - rock_d) / k).clamp(0.0, 1.0);
             d = d * (1.0 - t) + rock_d * t - k * t * (1.0 - t);

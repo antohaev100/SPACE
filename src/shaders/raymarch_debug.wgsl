@@ -248,7 +248,7 @@ fn eval_displacement_dbg(body: BodyGpu, p: vec3<f32>, d_sphere: f32, voxel_spaci
         if ((f_oct + 4u) >= max_octs || wl < min_wl) {
             break;
         }
-        if (abs(d_sphere - total) > amp * 2.2) {
+        if (abs(d_sphere - total) > amp * 3.6) {
             break;
         }
         let fade = select(smoothstep(min_wl, fade_upper, wl), 1.0, disable_fade);
@@ -721,12 +721,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let max_shell = max_h * 1.35;
         var t = t_enter;
         var cost: u32 = 0u;
-        var last_d: f32 = 1e30;
-        var last_eps: f32 = 1.0;
-        var last_t: f32 = t_enter;
-        var last_brick_idx: u32 = 0xFFFFFFFFu;
-        var last_level: u32 = CLIPMAP_LEVELS;
-        var last_tier: u32 = 2u;
+        var min_d: f32 = 1e30;
+        var min_eps: f32 = 1.0;
+        var min_t: f32 = t_enter;
+        var min_brick_idx: u32 = 0xFFFFFFFFu;
+        var min_level: u32 = CLIPMAP_LEVELS;
+        var min_tier: u32 = 2u;
 
         for (var iter: u32 = 0u; iter < 320u; iter = iter + 1u) {
             if (cost >= 760u || t > t_exit || t > nearest_star_t) { break; }
@@ -824,12 +824,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                             handled_by_clipmap = true;
                             break;
                         }
-                        last_d = d;
-                        last_eps = brick_eps;
-                        last_t = t;
-                        last_brick_idx = brick_idx;
-                        last_level = k;
-                        last_tier = 1u;
+                        if (d < min_d) {
+                            min_d = d;
+                            min_eps = brick_eps;
+                            min_t = t;
+                            min_brick_idx = brick_idx;
+                            min_level = k;
+                            min_tier = 1u;
+                        }
                         let local_in_cell = local_frac * b_l;
                         let max_cell_step = cell_exit_distance(local_in_cell, rd, b_l) + max(s_l * 0.05, 1e-4);
                         let relax = select(0.62, 0.85, d > s_l * 1.1);
@@ -862,24 +864,26 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                         t_hit = max(0.0, t + min(d, 0.0) * 0.55);
                         break;
                     }
-                    last_d = d;
-                    last_eps = eps;
-                    last_t = t;
-                    last_brick_idx = 0xFFFFFFFFu;
-                    last_level = CLIPMAP_LEVELS;
-                    last_tier = 2u;
+                    if (d < min_d) {
+                        min_d = d;
+                        min_eps = eps;
+                        min_t = t;
+                        min_brick_idx = 0xFFFFFFFFu;
+                        min_level = CLIPMAP_LEVELS;
+                        min_tier = 2u;
+                    }
                     let relax = select(0.62, 0.88, d > eps * 8.0);
                     t = t + max(d * relax, eps * 0.65);
                 }
             }
         }
 
-        if (!hit_surface && cost >= 760u && last_d < last_eps * 5.0) {
+        if (!hit_surface && min_d < min_eps * 3.5) {
             hit_surface = true;
-            hit_tier = last_tier;
-            t_hit = last_t;
-            hit_brick_idx = last_brick_idx;
-            hit_level = last_level;
+            hit_tier = min_tier;
+            t_hit = min_t;
+            hit_brick_idx = min_brick_idx;
+            hit_level = min_level;
         }
     }
 

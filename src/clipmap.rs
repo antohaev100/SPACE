@@ -383,7 +383,8 @@ impl ClipmapManager {
                     let lod_reach_scale = (0.0016 / self.pixel_angle.max(1e-6)).clamp(0.5, 2.0);
                     let horizon_limit =
                         (2.0 * b.radius * (cam_surf_dist + 60.0)).sqrt() * 0.032 * lod_reach_scale;
-                    let max_brick_for_body = horizon_limit.clamp(b.radius * 0.0003, b.radius * 0.03);
+                    let max_brick_for_body =
+                        horizon_limit.clamp((cam_surf_dist + 4.0) * 1.5, b.radius * 0.03);
                     if b_l > max_brick_for_body {
                         continue;
                     }
@@ -393,10 +394,9 @@ impl ClipmapManager {
                         continue;
                     }
                     // Pixel-unique LOD lower bound: don't bake levels finer than what a pixel can resolve at d_near.
-                    // Upper range is bounded by max_brick_for_body (which expands for narrow FOV / high res).
                     let d_near = (b.cam_dist - b.radius - b.max_h).max(cam_surf_dist);
                     let min_useful_s = (d_near * self.pixel_angle * 0.45).max(0.001);
-                    if s_l >= min_useful_s * 0.5 {
+                    if s_l >= min_useful_s * 0.5 && active_levels.len() < 8 {
                         needed = true;
                         break;
                     }

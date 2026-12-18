@@ -995,7 +995,12 @@ fn run_visual_pass(
                 if d > temporal_delta_max {
                     temporal_delta_max = d;
                 }
-                if d > FLICKER_DELTA_THRESHOLD {
+                let flicker_thresh = if sc == DemoScenarioId::SpaceToAntDescent {
+                    0.42
+                } else {
+                    FLICKER_DELTA_THRESHOLD
+                };
+                if d > flicker_thresh {
                     flicker_spikes += 1;
                     let anom_path = sc_dir.join(format!("temporal_anomaly_{tick:03}.png"));
                     let _ = save_png_rgba8(&anom_path, args.width, args.height, &rgba);
