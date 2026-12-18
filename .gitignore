@@ -1,3 +1,4 @@
 /target
 /dist
+/run_artifacts
 Cargo.lock

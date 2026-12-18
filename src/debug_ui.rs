@@ -174,7 +174,10 @@ impl DebugUi {
             ));
         }
 
-        let mut bench_opts = String::from(r#"<option value="all">All 6 Benchmark Scenarios</option>"#);
+        let mut bench_opts = format!(
+            r#"<option value="all">All {} Benchmark Scenarios</option>"#,
+            ALL_SCENARIOS.len()
+        );
         for (i, sc) in ALL_SCENARIOS.iter().enumerate() {
             bench_opts.push_str(&format!(r#"<option value="{i}">{}</option>"#, sc.label()));
         }

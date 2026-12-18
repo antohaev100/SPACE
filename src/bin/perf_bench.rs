@@ -1,44 +1,128 @@
-//! Headless native WebGPU/wgpu performance benchmark runner.
+//! Headless native WebGPU/wgpu Automated Performance, Visual & Debug Test Harness (Test_spec.md).
 //!
-//! Runs the exact same 6 deterministic `BenchmarkRunner` scenarios, WGSL shaders,
-//! clipmap streaming code, and hardware GPU `TIMESTAMP_QUERY` pass timers as `?bench=1`,
-//! prints a structured breakdown to stdout, and auto-saves JSON results into `perf_results/`.
+//! Executes up to 3 deterministic passes with zero readback during Pass 1 timing:
+//!   - Pass 1 (Perf): Warmup + timed simulation with hardware GPU `TIMESTAMP_QUERY`
+//!   - Pass 2 (Visual): Re-seeded lit frame readback, flicker/solid checks, 480x270 contact sheets, golden diffs
+//!   - Pass 3 (Debug): Freeze-and-sweep across debug_spec.md view modes/overlays -> debug_matrix.png
 //!
-//! Compiled ONLY with `--features native_bench` — zero effect on `wasm32` production builds.
+//! Compiled ONLY with `--features native_bench` — zero impact on `wasm32` production builds.
 
-use std::fs;
+use std::fs::{self, File};
+use std::io::BufWriter;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
+use serde::Serialize;
 use solar_sdf_engine::clipmap::ClipmapManager;
-use solar_sdf_engine::debug::DebugState;
+use solar_sdf_engine::debug::{
+    DebugState, OVL_BRICK_WIREFRAME, OVL_LEVEL_BOUNDS, OVL_PRECISION_GRID, OVL_TOROIDAL_SEAMS,
+};
 use solar_sdf_engine::profiler::{
     ALL_SCENARIOS, BenchmarkRunner, BenchmarkSuiteReport, DemoScenarioId, FrameTimings,
-    GpuPassTimings, now_ms,
+    GpuPassTimings, ScenarioReport, now_ms,
 };
 use solar_sdf_engine::renderer::WebGpuRenderer;
 use solar_sdf_engine::solar_system::{DEFAULT_SEED, SolarSystem};
 use solar_sdf_engine::state::{EngineState, InputState};
+
+const TILE_W: u32 = 480;
+const TILE_H: u32 = 270;
+const FLICKER_DELTA_THRESHOLD: f32 = 0.28;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RunMode {
+    PerfOnly,
+    VisualOnly,
+    DebugOnly,
+    Full,
+}
+
+impl RunMode {
+    fn run_perf(self) -> bool {
+        matches!(self, Self::PerfOnly | Self::Full)
+    }
+    fn run_visual(self) -> bool {
+        matches!(self, Self::VisualOnly | Self::Full)
+    }
+    fn run_debug(self) -> bool {
+        matches!(self, Self::DebugOnly | Self::Full)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DebugViewSpec {
+    id: &'static str,
+    mode: u32,
+    overlay_flags: u32,
+}
+
+const ALL_DEBUG_VIEWS: [DebugViewSpec; 12] = [
+    DebugViewSpec { id: "mode_1_lod_level", mode: 1, overlay_flags: 0 },
+    DebugViewSpec { id: "mode_2_pixel_ratio", mode: 2, overlay_flags: 0 },
+    DebugViewSpec { id: "mode_3_tier_split", mode: 3, overlay_flags: 0 },
+    DebugViewSpec { id: "mode_4_primary_steps", mode: 4, overlay_flags: 0 },
+    DebugViewSpec { id: "mode_6_dda_skips", mode: 6, overlay_flags: 0 },
+    DebugViewSpec { id: "mode_8_normals", mode: 8, overlay_flags: 0 },
+    DebugViewSpec { id: "mode_10_brick_error", mode: 10, overlay_flags: 0 },
+    DebugViewSpec { id: "mode_13_albedo", mode: 13, overlay_flags: 0 },
+    DebugViewSpec { id: "mode_15_shadows", mode: 15, overlay_flags: 0 },
+    DebugViewSpec { id: "mode_17_hdr_luma", mode: 17, overlay_flags: 0 },
+    DebugViewSpec {
+        id: "ovl_clipmap_grid",
+        mode: 0,
+        overlay_flags: OVL_BRICK_WIREFRAME | OVL_LEVEL_BOUNDS | OVL_TOROIDAL_SEAMS,
+    },
+    DebugViewSpec {
+        id: "ovl_precision_split",
+        mode: 0,
+        overlay_flags: OVL_PRECISION_GRID,
+    },
+];
+
+fn lookup_debug_view(id: &str) -> Option<DebugViewSpec> {
+    ALL_DEBUG_VIEWS.iter().copied().find(|v| v.id == id)
+}
+
+#[derive(Clone, Debug)]
+enum DebugViewSelection {
+    Auto,
+    All,
+    Profile(String),
+    Explicit(Vec<DebugViewSpec>),
+}
 
 struct CliArgs {
     width: u32,
     height: u32,
     scale: f32,
     seed: u64,
+    mode: RunMode,
     scenarios: Vec<DemoScenarioId>,
-    out_path: PathBuf,
+    output_dir: PathBuf,
+    golden_dir: PathBuf,
+    perf_out_path: PathBuf,
     tag: Option<String>,
     compare_path: Option<PathBuf>,
+    debug_views: DebugViewSelection,
+    debug_moments: u32,
+    update_golden: bool,
 }
 
 fn parse_args() -> Result<CliArgs, String> {
-    let mut width = 960u32;
-    let mut height = 427u32;
+    let mut width = 1280u32;
+    let mut height = 720u32;
     let mut scale = 0.50f32;
     let mut seed = DEFAULT_SEED;
+    let mut mode = RunMode::Full;
     let mut scenario_filter: Option<String> = None;
-    let mut out_path = PathBuf::from("perf_results/latest.json");
+    let mut output_dir = PathBuf::from("run_artifacts");
+    let mut golden_dir = PathBuf::from("golden_refs");
+    let mut perf_out_path = PathBuf::from("perf_results/latest.json");
     let mut tag: Option<String> = None;
     let mut compare_path: Option<PathBuf> = None;
+    let mut debug_views = DebugViewSelection::Auto;
+    let mut debug_moments = 3u32;
+    let mut update_golden = false;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -48,16 +132,46 @@ fn parse_args() -> Result<CliArgs, String> {
                     "Usage: perf_bench [OPTIONS]\n\
                      \n\
                      Options:\n\
-                       --width <u32>          Render width in pixels (default: 960)\n\
-                       --height <u32>         Render height in pixels (default: 427)\n\
+                       --mode <mode>          perf-only | visual-only | debug | full (default: full)\n\
+                       --scenarios <list>     all, index (01), slug filter, or comma-separated filters\n\
+                       --resolution <WxH>     Render resolution (default: 1280x720)\n\
+                       --width <u32>          Render width in pixels (default: 1280)\n\
+                       --height <u32>         Render height in pixels (default: 720)\n\
                        --scale <f32>          Resolution scale for LOD pixel_angle (default: 0.5)\n\
                        --seed <u64>           Solar system seed (default: {DEFAULT_SEED})\n\
-                       --scenario <id|idx>    Run one scenario (e.g. 01, surface_cold_stream, or all)\n\
-                       --out <path>           Output JSON path (default: perf_results/latest.json)\n\
-                       --tag <name>           Also save snapshot to perf_results/<name>.json\n\
-                       --compare <path>       Compare results against a baseline JSON file\n"
+                       --output <dir>         Artifact directory + report.json (default: run_artifacts)\n\
+                       --golden <dir>         Read-only golden reference directory (default: golden_refs)\n\
+                       --debug-views <spec>   auto | all | profile:<name> | comma-separated IDs\n\
+                       --debug-moments <u32>  Frozen moments per scenario in Pass 3 (default: 3)\n\
+                       --update-golden        Save captured contact_sheet / debug_matrix into --golden\n\
+                       --out <path>           Perf JSON output (default: perf_results/latest.json)\n\
+                       --tag <name>           Also save perf snapshot to perf_results/<name>.json\n\
+                       --compare <path>       Compare perf results against a baseline JSON\n"
                 );
                 std::process::exit(0);
+            }
+            "--mode" => {
+                let v = args.next().ok_or("--mode requires a value")?;
+                mode = match v.as_str() {
+                    "perf-only" | "perf" => RunMode::PerfOnly,
+                    "visual-only" | "visual" => RunMode::VisualOnly,
+                    "debug" | "debug-only" => RunMode::DebugOnly,
+                    "full" => RunMode::Full,
+                    other => return Err(format!("Unknown --mode '{other}'")),
+                };
+            }
+            "--scenarios" | "--scenario" => {
+                let v = args.next().ok_or("--scenarios requires a value")?;
+                scenario_filter = Some(v);
+            }
+            "--resolution" => {
+                let v = args.next().ok_or("--resolution requires a value (WxH)")?;
+                let (ws, hs) = v
+                    .split_once('x')
+                    .or_else(|| v.split_once('X'))
+                    .ok_or_else(|| format!("Invalid --resolution '{v}', expected WxH"))?;
+                width = ws.parse::<u32>().map_err(|_| format!("Invalid width in '{v}'"))?;
+                height = hs.parse::<u32>().map_err(|_| format!("Invalid height in '{v}'"))?;
             }
             "--width" => {
                 let v = args.next().ok_or("--width requires a value")?;
@@ -78,13 +192,49 @@ fn parse_args() -> Result<CliArgs, String> {
                 let v = args.next().ok_or("--seed requires a value")?;
                 seed = v.parse::<u64>().map_err(|_| format!("Invalid --seed: {v}"))?;
             }
-            "--scenario" => {
-                let v = args.next().ok_or("--scenario requires a value")?;
-                scenario_filter = Some(v);
+            "--output" => {
+                let v = args.next().ok_or("--output requires a value")?;
+                output_dir = PathBuf::from(v);
+            }
+            "--golden" => {
+                let v = args.next().ok_or("--golden requires a value")?;
+                golden_dir = PathBuf::from(v);
+            }
+            "--debug-views" => {
+                let v = args.next().ok_or("--debug-views requires a value")?;
+                debug_views = match v.as_str() {
+                    "auto" => DebugViewSelection::Auto,
+                    "all" => DebugViewSelection::All,
+                    s if s.starts_with("profile:") => {
+                        DebugViewSelection::Profile(s.trim_start_matches("profile:").to_string())
+                    }
+                    csv => {
+                        let mut list = Vec::new();
+                        for tok in csv.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                            let view = lookup_debug_view(tok)
+                                .ok_or_else(|| format!("Unknown debug view ID: '{tok}'"))?;
+                            list.push(view);
+                        }
+                        if list.is_empty() {
+                            return Err("--debug-views list was empty".to_string());
+                        }
+                        DebugViewSelection::Explicit(list)
+                    }
+                };
+            }
+            "--debug-moments" => {
+                let v = args.next().ok_or("--debug-moments requires a value")?;
+                debug_moments = v
+                    .parse::<u32>()
+                    .map_err(|_| format!("Invalid --debug-moments: {v}"))?
+                    .clamp(1, 8);
+            }
+            "--update-golden" => {
+                update_golden = true;
             }
             "--out" => {
                 let v = args.next().ok_or("--out requires a value")?;
-                out_path = PathBuf::from(v);
+                perf_out_path = PathBuf::from(v);
             }
             "--tag" => {
                 let v = args.next().ok_or("--tag requires a value")?;
@@ -101,18 +251,18 @@ fn parse_args() -> Result<CliArgs, String> {
     let scenarios = match scenario_filter.as_deref() {
         None | Some("all") => ALL_SCENARIOS.to_vec(),
         Some(f) => {
-            let f_low = f.to_ascii_lowercase();
-            let matched: Vec<DemoScenarioId> = ALL_SCENARIOS
-                .iter()
-                .copied()
-                .enumerate()
-                .filter(|(i, s)| {
-                    format!("{:02}", i + 1) == f_low
-                        || format!("{}", i + 1) == f_low
-                        || s.slug().to_ascii_lowercase().contains(&f_low)
-                })
-                .map(|(_, s)| s)
-                .collect();
+            let mut matched = Vec::new();
+            for token in f.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                let low = token.to_ascii_lowercase();
+                for (i, &sc) in ALL_SCENARIOS.iter().enumerate() {
+                    let hit = format!("{:02}", i + 1) == low
+                        || format!("{}", i + 1) == low
+                        || sc.slug().to_ascii_lowercase().contains(&low);
+                    if hit && !matched.contains(&sc) {
+                        matched.push(sc);
+                    }
+                }
+            }
             if matched.is_empty() {
                 return Err(format!("No scenario matched '{f}'"));
             }
@@ -125,12 +275,231 @@ fn parse_args() -> Result<CliArgs, String> {
         height: height.max(64),
         scale,
         seed,
+        mode,
         scenarios,
-        out_path,
+        output_dir,
+        golden_dir,
+        perf_out_path,
         tag,
         compare_path,
+        debug_views,
+        debug_moments,
+        update_golden,
     })
 }
+
+// --- Report JSON Schema (Test_spec.md §4) ---
+
+#[derive(Serialize)]
+struct UnifiedMeta {
+    commit: String,
+    gpu: String,
+    driver: String,
+    resolution: [u32; 2],
+    resolution_scale: f32,
+    seed: u64,
+    gpu_timestamps_supported: bool,
+    debug_profile: String,
+}
+
+#[derive(Serialize)]
+struct TimingStats {
+    avg: f32,
+    p50: f32,
+    p95: f32,
+    p99: f32,
+    max: f32,
+}
+
+#[derive(Serialize)]
+struct GpuPassesAvg {
+    update_pointers: f32,
+    bake_bricks: f32,
+    raymarch: f32,
+    subpixel: f32,
+    bloom_h: f32,
+    bloom_v: f32,
+    composite: f32,
+}
+
+#[derive(Serialize)]
+struct CpuStagesAvg {
+    physics: f32,
+    clipmap_classify: f32,
+    clipmap_scroll: f32,
+    clipmap_scan: f32,
+    clipmap_bitmask: f32,
+    pack_upload: f32,
+    encode_submit: f32,
+}
+
+#[derive(Serialize)]
+struct UnifiedPerfBlock {
+    avg_fps: f32,
+    gpu_total_ms: TimingStats,
+    gpu_passes_avg_ms: GpuPassesAvg,
+    cpu_total_ms: TimingStats,
+    cpu_stages_avg_ms: CpuStagesAvg,
+    bricks_baked_total: u32,
+    bricks_freed_total: u32,
+    atlas_used_end: u32,
+    active_levels_end: String,
+}
+
+#[derive(Serialize)]
+struct UnifiedVisualBlock {
+    status: String,
+    keyframes_captured: usize,
+    diff_mean: Option<f32>,
+    diff_max: Option<f32>,
+    solid_color_frames: u32,
+    temporal_delta_max: f32,
+    flicker_spikes: u32,
+    contact_sheet: String,
+    diff_heatmap: Option<String>,
+}
+
+#[derive(Serialize)]
+struct UnifiedDebugBlock {
+    status: String,
+    views_captured: Vec<String>,
+    moments_ticks: Vec<u32>,
+    invalid_normal_ratio: f32,
+    debug_pixel_diff_max: Option<f32>,
+    debug_matrix: String,
+    debug_diff_heatmap: Option<String>,
+}
+
+#[derive(Serialize)]
+struct UnifiedScenarioReport {
+    id: String,
+    label: String,
+    status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    perf: Option<UnifiedPerfBlock>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    visual: Option<UnifiedVisualBlock>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    debug: Option<UnifiedDebugBlock>,
+}
+
+#[derive(Serialize)]
+struct UnifiedReport {
+    meta: UnifiedMeta,
+    scenarios: Vec<UnifiedScenarioReport>,
+}
+
+// --- Git Fingerprinting & Auto-Profile Routing ---
+
+fn git_short_sha() -> String {
+    Command::new("git")
+        .args(["rev-parse", "--short", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+fn detect_git_auto_profile() -> String {
+    let mut changed = String::new();
+    for args in [
+        ["diff", "--name-only", "HEAD"].as_slice(),
+        ["status", "--porcelain"].as_slice(),
+    ] {
+        if let Ok(out) = Command::new("git").args(args).output() {
+            if out.status.success() {
+                if let Ok(s) = String::from_utf8(out.stdout) {
+                    changed.push_str(&s);
+                    changed.push('\n');
+                }
+            }
+        }
+    }
+    let has_clipmap = changed.contains("clipmap.rs")
+        || changed.contains("state.rs")
+        || changed.contains("bake_brick.wgsl");
+    let has_raymarch = changed.contains("raymarch") || changed.contains("sdf.wgsl");
+    let has_post = changed.contains("subpixel") || changed.contains("renderer.rs");
+
+    match (has_clipmap, has_raymarch, has_post) {
+        (true, false, false) => "clipmap".to_string(),
+        (false, true, false) => "raymarch".to_string(),
+        (false, false, true) => "post".to_string(),
+        _ => "priority".to_string(),
+    }
+}
+
+fn scenario_priority_views(sc: DemoScenarioId) -> &'static [&'static str] {
+    match sc {
+        DemoScenarioId::SpaceLook => &["mode_3_tier_split", "mode_15_shadows", "mode_13_albedo"],
+        DemoScenarioId::PlanetLookAnt => &[
+            "ovl_precision_split",
+            "mode_8_normals",
+            "mode_10_brick_error",
+            "mode_13_albedo",
+        ],
+        DemoScenarioId::PlanetLookSurface => &[
+            "mode_8_normals",
+            "mode_10_brick_error",
+            "mode_15_shadows",
+            "mode_4_primary_steps",
+        ],
+        DemoScenarioId::PlanetLookHigh => &[
+            "mode_1_lod_level",
+            "mode_4_primary_steps",
+            "mode_15_shadows",
+        ],
+        DemoScenarioId::PlanetLookOrbit => &[
+            "mode_3_tier_split",
+            "mode_4_primary_steps",
+            "mode_8_normals",
+        ],
+        DemoScenarioId::PlanetFlyLowSlow => &[
+            "mode_1_lod_level",
+            "mode_8_normals",
+            "mode_10_brick_error",
+        ],
+        DemoScenarioId::PlanetFlyLowFast => &[
+            "ovl_clipmap_grid",
+            "mode_1_lod_level",
+            "mode_6_dda_skips",
+            "mode_3_tier_split",
+        ],
+        DemoScenarioId::PlanetFlyHighFast => &[
+            "ovl_clipmap_grid",
+            "mode_1_lod_level",
+            "mode_4_primary_steps",
+        ],
+    }
+}
+
+fn views_for_profile(profile: &str, sc: DemoScenarioId) -> Vec<DebugViewSpec> {
+    let ids: Vec<&str> = match profile {
+        "clipmap" => vec![
+            "mode_1_lod_level",
+            "mode_2_pixel_ratio",
+            "mode_3_tier_split",
+            "ovl_clipmap_grid",
+            "mode_10_brick_error",
+        ],
+        "raymarch" => vec![
+            "mode_4_primary_steps",
+            "mode_6_dda_skips",
+            "mode_8_normals",
+            "mode_15_shadows",
+            "mode_13_albedo",
+        ],
+        "post" => vec!["mode_3_tier_split", "mode_17_hdr_luma"],
+        "all" => ALL_DEBUG_VIEWS.iter().map(|v| v.id).collect(),
+        _ => scenario_priority_views(sc).to_vec(),
+    };
+    ids.into_iter().filter_map(lookup_debug_view).collect()
+}
+
+// --- Image Utilities (RGBA8 Resize, Minimal Bitmap Stamp, Contact Sheet, Heatmap, PNG I/O) ---
 
 fn save_json(path: &Path, json: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
@@ -142,8 +511,267 @@ fn save_json(path: &Path, json: &str) -> Result<(), String> {
     fs::write(path, json).map_err(|e| format!("Failed to write {}: {e}", path.display()))
 }
 
-fn print_summary(report: &BenchmarkSuiteReport, adapter: &str, width: u32, height: u32) {
-    println!("\n=== SOLAR SDF ENGINE — HEADLESS NATIVE PERFORMANCE BENCHMARK ===");
+fn save_png_rgba8(path: &Path, w: u32, h: u32, rgba: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create dir {}: {e}", parent.display()))?;
+        }
+    }
+    let file =
+        File::create(path).map_err(|e| format!("Failed to create {}: {e}", path.display()))?;
+    let writer = BufWriter::new(file);
+    let mut encoder = png::Encoder::new(writer, w, h);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut png_writer = encoder
+        .write_header()
+        .map_err(|e| format!("PNG header error: {e}"))?;
+    png_writer
+        .write_image_data(rgba)
+        .map_err(|e| format!("PNG write error: {e}"))
+}
+
+fn load_png_rgba8(path: &Path) -> Option<(u32, u32, Vec<u8>)> {
+    let file = File::open(path).ok()?;
+    let decoder = png::Decoder::new(file);
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf).ok()?;
+    buf.truncate(info.buffer_size());
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => buf,
+        png::ColorType::Rgb => {
+            let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
+            for ch in buf.chunks_exact(3) {
+                out.extend_from_slice(&[ch[0], ch[1], ch[2], 255]);
+            }
+            out
+        }
+        _ => return None,
+    };
+    Some((info.width, info.height, rgba))
+}
+
+fn downsample_rgba8(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
+    let mut dst = vec![0u8; (dst_w * dst_h * 4) as usize];
+    for dy in 0..dst_h {
+        let sy = ((dy as u64 * src_h as u64) / dst_h as u64).min((src_h - 1) as u64) as u32;
+        for dx in 0..dst_w {
+            let sx = ((dx as u64 * src_w as u64) / dst_w as u64).min((src_w - 1) as u64) as u32;
+            let si = ((sy * src_w + sx) * 4) as usize;
+            let di = ((dy * dst_w + dx) * 4) as usize;
+            dst[di..di + 4].copy_from_slice(&src[si..si + 4]);
+        }
+    }
+    dst
+}
+
+fn glyph_3x5(c: char) -> [u8; 5] {
+    match c.to_ascii_uppercase() {
+        '0' => [0b111, 0b101, 0b101, 0b101, 0b111],
+        '1' => [0b010, 0b110, 0b010, 0b010, 0b111],
+        '2' => [0b111, 0b001, 0b111, 0b100, 0b111],
+        '3' => [0b111, 0b001, 0b111, 0b001, 0b111],
+        '4' => [0b101, 0b101, 0b111, 0b001, 0b001],
+        '5' => [0b111, 0b100, 0b111, 0b001, 0b111],
+        '6' => [0b111, 0b100, 0b111, 0b101, 0b111],
+        '7' => [0b111, 0b001, 0b001, 0b010, 0b010],
+        '8' => [0b111, 0b101, 0b111, 0b101, 0b111],
+        '9' => [0b111, 0b101, 0b111, 0b001, 0b111],
+        'A' => [0b010, 0b101, 0b111, 0b101, 0b101],
+        'B' => [0b110, 0b101, 0b110, 0b101, 0b110],
+        'C' => [0b111, 0b100, 0b100, 0b100, 0b111],
+        'D' => [0b110, 0b101, 0b101, 0b101, 0b110],
+        'E' => [0b111, 0b100, 0b110, 0b100, 0b111],
+        'F' => [0b111, 0b100, 0b110, 0b100, 0b100],
+        'G' => [0b111, 0b100, 0b101, 0b101, 0b111],
+        'H' => [0b101, 0b101, 0b111, 0b101, 0b101],
+        'I' => [0b111, 0b010, 0b010, 0b010, 0b111],
+        'K' => [0b101, 0b101, 0b110, 0b101, 0b101],
+        'L' => [0b100, 0b100, 0b100, 0b100, 0b111],
+        'M' => [0b101, 0b111, 0b101, 0b101, 0b101],
+        'N' => [0b111, 0b101, 0b101, 0b101, 0b101],
+        'O' => [0b111, 0b101, 0b101, 0b101, 0b111],
+        'P' => [0b111, 0b101, 0b111, 0b100, 0b100],
+        'R' => [0b111, 0b101, 0b110, 0b101, 0b101],
+        'S' => [0b111, 0b100, 0b111, 0b001, 0b111],
+        'T' => [0b111, 0b010, 0b010, 0b010, 0b010],
+        'U' => [0b101, 0b101, 0b101, 0b101, 0b111],
+        'V' => [0b101, 0b101, 0b101, 0b101, 0b010],
+        'W' => [0b101, 0b101, 0b101, 0b111, 0b101],
+        'X' => [0b101, 0b101, 0b010, 0b101, 0b101],
+        'Y' => [0b101, 0b101, 0b010, 0b010, 0b010],
+        '_' => [0b000, 0b000, 0b000, 0b000, 0b111],
+        '-' => [0b000, 0b000, 0b111, 0b000, 0b000],
+        '|' => [0b010, 0b010, 0b010, 0b010, 0b010],
+        ':' => [0b000, 0b010, 0b000, 0b010, 0b000],
+        _ => [0b000, 0b000, 0b000, 0b000, 0b000],
+    }
+}
+
+fn stamp_label(buf: &mut [u8], img_w: u32, img_h: u32, ox: u32, oy: u32, text: &str) {
+    let scale = 2u32;
+    let banner_w = (text.len() as u32 * 4 * scale + 8).min(img_w.saturating_sub(ox));
+    let banner_h = (5 * scale + 6).min(img_h.saturating_sub(oy));
+    for y in oy..oy + banner_h {
+        for x in ox..ox + banner_w {
+            let idx = ((y * img_w + x) * 4) as usize;
+            buf[idx] = buf[idx] / 4;
+            buf[idx + 1] = buf[idx + 1] / 4;
+            buf[idx + 2] = buf[idx + 2] / 4;
+            buf[idx + 3] = 255;
+        }
+    }
+    let mut cx = ox + 4;
+    let cy = oy + 3;
+    for ch in text.chars() {
+        if cx + 3 * scale >= ox + banner_w {
+            break;
+        }
+        let rows = glyph_3x5(ch);
+        for (ry, bits) in rows.iter().enumerate() {
+            for rx in 0..3u32 {
+                if (bits >> (2 - rx)) & 1 == 1 {
+                    for sy in 0..scale {
+                        for sx in 0..scale {
+                            let px = cx + rx * scale + sx;
+                            let py = cy + ry as u32 * scale + sy;
+                            if px < img_w && py < img_h {
+                                let idx = ((py * img_w + px) * 4) as usize;
+                                buf[idx] = 248;
+                                buf[idx + 1] = 250;
+                                buf[idx + 2] = 252;
+                                buf[idx + 3] = 255;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cx += 4 * scale;
+    }
+}
+
+fn stitch_grid(tiles: &[(String, Vec<u8>)], cols: usize, rows: usize) -> (u32, u32, Vec<u8>) {
+    let out_w = (cols as u32).max(1) * TILE_W;
+    let out_h = (rows as u32).max(1) * TILE_H;
+    let mut canvas = vec![0u8; (out_w * out_h * 4) as usize];
+    for px in canvas.chunks_exact_mut(4) {
+        px[3] = 255;
+    }
+    for (idx, (label, tile)) in tiles.iter().enumerate() {
+        let col = (idx % cols) as u32;
+        let row = (idx / cols) as u32;
+        let ox = col * TILE_W;
+        let oy = row * TILE_H;
+        for ty in 0..TILE_H {
+            let src_off = (ty * TILE_W * 4) as usize;
+            let dst_off = (((oy + ty) * out_w + ox) * 4) as usize;
+            canvas[dst_off..dst_off + (TILE_W * 4) as usize]
+                .copy_from_slice(&tile[src_off..src_off + (TILE_W * 4) as usize]);
+        }
+        stamp_label(&mut canvas, out_w, out_h, ox + 4, oy + 4, label);
+    }
+    (out_w, out_h, canvas)
+}
+
+fn turbo_rgb(t: f32) -> [u8; 3] {
+    let t = t.clamp(0.0, 1.0);
+    let stops = [
+        [12.0, 18.0, 62.0],
+        [26.0, 140.0, 217.0],
+        [46.0, 224.0, 107.0],
+        [250.0, 209.0, 36.0],
+        [242.0, 40.0, 30.0],
+    ];
+    let pos = t * 4.0;
+    let idx = (pos.floor() as usize).min(3);
+    let f = pos - idx as f32;
+    [
+        (stops[idx][0] + (stops[idx + 1][0] - stops[idx][0]) * f) as u8,
+        (stops[idx][1] + (stops[idx + 1][1] - stops[idx][1]) * f) as u8,
+        (stops[idx][2] + (stops[idx + 1][2] - stops[idx][2]) * f) as u8,
+    ]
+}
+
+fn compare_images_and_heatmap(
+    curr: &[u8],
+    golden: &[u8],
+    w: u32,
+    h: u32,
+) -> (f32, f32, Vec<u8>) {
+    let mut sum = 0.0f64;
+    let mut max_d = 0.0f32;
+    let mut heat = vec![0u8; (w * h * 4) as usize];
+    let count = (w * h) as usize;
+    for i in 0..count {
+        let p = i * 4;
+        let dr = (curr[p] as f32 - golden[p] as f32).abs() / 255.0;
+        let dg = (curr[p + 1] as f32 - golden[p + 1] as f32).abs() / 255.0;
+        let db = (curr[p + 2] as f32 - golden[p + 2] as f32).abs() / 255.0;
+        let d = (dr + dg + db) / 3.0;
+        sum += d as f64;
+        if d > max_d {
+            max_d = d;
+        }
+        // Amplify 5x so subtle regressions are immediately visible on the heatmap
+        let c = turbo_rgb(d * 5.0);
+        heat[p] = c[0];
+        heat[p + 1] = c[1];
+        heat[p + 2] = c[2];
+        heat[p + 3] = 255;
+    }
+    ((sum / count.max(1) as f64) as f32, max_d, heat)
+}
+
+fn is_solid_color_frame(rgba: &[u8]) -> bool {
+    let mut min_rgb = [255u8; 3];
+    let mut max_rgb = [0u8; 3];
+    for px in rgba.chunks_exact(4).step_by(4) {
+        for c in 0..3 {
+            if px[c] < min_rgb[c] {
+                min_rgb[c] = px[c];
+            }
+            if px[c] > max_rgb[c] {
+                max_rgb[c] = px[c];
+            }
+        }
+    }
+    max_rgb[0] - min_rgb[0] <= 1 && max_rgb[1] - min_rgb[1] <= 1 && max_rgb[2] - min_rgb[2] <= 1
+}
+
+fn mean_frame_delta(prev: &[u8], curr: &[u8]) -> f32 {
+    let mut sum = 0.0f64;
+    let mut samples = 0usize;
+    for (a, b) in prev.chunks_exact(4).zip(curr.chunks_exact(4)).step_by(4) {
+        let d = ((a[0] as f32 - b[0] as f32).abs()
+            + (a[1] as f32 - b[1] as f32).abs()
+            + (a[2] as f32 - b[2] as f32).abs())
+            / (3.0 * 255.0);
+        sum += d as f64;
+        samples += 1;
+    }
+    (sum / samples.max(1) as f64) as f32
+}
+
+fn count_invalid_normal_pixels(rgba: &[u8]) -> f32 {
+    let mut total = 0usize;
+    let mut invalid = 0usize;
+    for px in rgba.chunks_exact(4) {
+        total += 1;
+        // Normal sky in debug mode_8 has (5,8,13)->sRGB ~ (36,48,63); pure (0,0,0) indicates NaN/zero-length normal
+        if px[0] == 0 && px[1] == 0 && px[2] == 0 {
+            invalid += 1;
+        }
+    }
+    (invalid as f32) / (total.max(1) as f32)
+}
+
+// --- Console Reporting ---
+
+fn print_perf_summary(report: &BenchmarkSuiteReport, adapter: &str, width: u32, height: u32) {
+    println!("\n=== PASS 1: HEADLESS NATIVE PERFORMANCE BENCHMARK ===");
     println!(
         "GPU: {} | Render: {}x{} (scale {:.2}x) | Seed: {} | GPU Timestamps: {}",
         adapter,
@@ -159,21 +787,20 @@ fn print_summary(report: &BenchmarkSuiteReport, adapter: &str, width: u32, heigh
     );
     println!();
     println!(
-        "{:<26} {:>6} {:>15} {:>9} {:>15} {:<24} {:<22} {:>6} {:<16}",
+        "{:<24} {:>6} {:>15} {:>8} {:>22} {:<24} {:>6} {:<16}",
         "Scenario",
         "FPS",
         "Wall avg/p95",
         "CPU avg",
-        "GPU avg/p95",
+        "GPU avg/p95/p99",
         "Top GPU Pass",
-        "Top CPU Stage",
         "Bricks",
         "Levels"
     );
-    println!("{}", "-".repeat(148));
+    println!("{}", "-".repeat(134));
     for s in &report.scenarios {
         println!(
-            "{:<26} {:>6.1} {:>7.1}/{:<7.1} {:>7.2}ms {:>7.2}/{:<7.2} {:<24} {:<22} {:>6} {:<16}",
+            "{:<24} {:>6.1} {:>7.1}/{:<7.1} {:>6.2}ms {:>6.1}/{:>6.1}/{:<7.1} {:<24} {:>6} {:<16}",
             s.id,
             s.avg_fps,
             s.frame_dt.avg_ms,
@@ -181,8 +808,8 @@ fn print_summary(report: &BenchmarkSuiteReport, adapter: &str, width: u32, heigh
             s.cpu_total.avg_ms,
             s.gpu_total.avg_ms,
             s.gpu_total.p95_ms,
+            s.gpu_total.p99_ms,
             s.top_gpu_pass,
-            s.top_cpu_stage,
             s.bricks_baked_total,
             s.active_levels_end,
         );
@@ -190,7 +817,7 @@ fn print_summary(report: &BenchmarkSuiteReport, adapter: &str, width: u32, heigh
 
     println!("\n--- Detailed GPU Pass Breakdown (avg ms) ---");
     println!(
-        "{:<26} {:>8} {:>8} {:>10} {:>8} {:>8} {:>8} {:>8} | {:>9}",
+        "{:<24} {:>8} {:>8} {:>10} {:>8} {:>8} {:>8} {:>8} | {:>9}",
         "Scenario",
         "PtrUpd",
         "Bake",
@@ -201,10 +828,10 @@ fn print_summary(report: &BenchmarkSuiteReport, adapter: &str, width: u32, heigh
         "Comp",
         "GPU Total"
     );
-    println!("{}", "-".repeat(104));
+    println!("{}", "-".repeat(102));
     for s in &report.scenarios {
         println!(
-            "{:<26} {:>8.3} {:>8.3} {:>10.3} {:>8.3} {:>8.3} {:>8.3} {:>8.3} | {:>8.3}ms",
+            "{:<24} {:>8.3} {:>8.3} {:>10.3} {:>8.3} {:>8.3} {:>8.3} {:>8.3} | {:>8.3}ms",
             s.id,
             s.gpu_update_pointers_avg_ms,
             s.gpu_bake_bricks_avg_ms,
@@ -216,41 +843,16 @@ fn print_summary(report: &BenchmarkSuiteReport, adapter: &str, width: u32, heigh
             s.gpu_total.avg_ms,
         );
     }
-
-    println!("\n--- Detailed CPU Stage Breakdown (avg ms) ---");
-    println!(
-        "{:<26} {:>7} {:>8} {:>8} {:>8} {:>7} {:>8} {:>8} | {:>9}",
-        "Scenario",
-        "Phys",
-        "Cl.Class",
-        "Cl.Scrl",
-        "Cl.Scan",
-        "Cl.Mask",
-        "Pack/Up",
-        "Encode",
-        "CPU Total"
-    );
-    println!("{}", "-".repeat(104));
-    for s in &report.scenarios {
-        println!(
-            "{:<26} {:>7.3} {:>8.3} {:>8.3} {:>8.3} {:>7.3} {:>8.3} {:>8.3} | {:>8.3}ms",
-            s.id,
-            s.cpu_physics_avg_ms,
-            s.cpu_clipmap_classify_avg_ms,
-            s.cpu_clipmap_scroll_avg_ms,
-            s.cpu_clipmap_scan_avg_ms,
-            s.cpu_clipmap_bitmask_avg_ms,
-            s.cpu_pack_upload_avg_ms,
-            s.cpu_encode_submit_avg_ms,
-            s.cpu_total.avg_ms,
-        );
-    }
 }
 
-fn print_comparison(current: &BenchmarkSuiteReport, baseline: &BenchmarkSuiteReport, base_path: &Path) {
+fn print_comparison(
+    current: &BenchmarkSuiteReport,
+    baseline: &BenchmarkSuiteReport,
+    base_path: &Path,
+) {
     println!("\n--- Comparison vs {} ---", base_path.display());
     println!(
-        "{:<26} {:>10} {:>10} {:>10} | {:>9} {:>9} {:>10}",
+        "{:<24} {:>10} {:>10} {:>11} | {:>9} {:>9} {:>10}",
         "Scenario", "Base GPU", "Curr GPU", "GPU Delta", "Base CPU", "Curr CPU", "CPU Delta"
     );
     println!("{}", "-".repeat(94));
@@ -269,7 +871,7 @@ fn print_comparison(current: &BenchmarkSuiteReport, baseline: &BenchmarkSuiteRep
                 0.0
             };
             println!(
-                "{:<26} {:>8.2}ms {:>8.2}ms {:>+6.1}% ({:+.1}) | {:>7.2}ms {:>7.2}ms {:>+6.1}%",
+                "{:<24} {:>8.2}ms {:>8.2}ms {:>+6.1}% ({:+.1}) | {:>7.2}ms {:>7.2}ms {:>+6.1}%",
                 cur.id,
                 base.gpu_total.avg_ms,
                 cur.gpu_total.avg_ms,
@@ -281,6 +883,297 @@ fn print_comparison(current: &BenchmarkSuiteReport, baseline: &BenchmarkSuiteRep
             );
         }
     }
+}
+
+fn scenario_to_perf_block(s: &ScenarioReport) -> UnifiedPerfBlock {
+    UnifiedPerfBlock {
+        avg_fps: s.avg_fps,
+        gpu_total_ms: TimingStats {
+            avg: s.gpu_total.avg_ms,
+            p50: s.gpu_total.p50_ms,
+            p95: s.gpu_total.p95_ms,
+            p99: s.gpu_total.p99_ms,
+            max: s.gpu_total.max_ms,
+        },
+        gpu_passes_avg_ms: GpuPassesAvg {
+            update_pointers: s.gpu_update_pointers_avg_ms,
+            bake_bricks: s.gpu_bake_bricks_avg_ms,
+            raymarch: s.gpu_raymarch_avg_ms,
+            subpixel: s.gpu_subpixel_avg_ms,
+            bloom_h: s.gpu_bloom_h_avg_ms,
+            bloom_v: s.gpu_bloom_v_avg_ms,
+            composite: s.gpu_composite_avg_ms,
+        },
+        cpu_total_ms: TimingStats {
+            avg: s.cpu_total.avg_ms,
+            p50: s.cpu_total.p50_ms,
+            p95: s.cpu_total.p95_ms,
+            p99: s.cpu_total.p99_ms,
+            max: s.cpu_total.max_ms,
+        },
+        cpu_stages_avg_ms: CpuStagesAvg {
+            physics: s.cpu_physics_avg_ms,
+            clipmap_classify: s.cpu_clipmap_classify_avg_ms,
+            clipmap_scroll: s.cpu_clipmap_scroll_avg_ms,
+            clipmap_scan: s.cpu_clipmap_scan_avg_ms,
+            clipmap_bitmask: s.cpu_clipmap_bitmask_avg_ms,
+            pack_upload: s.cpu_pack_upload_avg_ms,
+            encode_submit: s.cpu_encode_submit_avg_ms,
+        },
+        bricks_baked_total: s.bricks_baked_total,
+        bricks_freed_total: s.bricks_freed_total,
+        atlas_used_end: s.atlas_used_end,
+        active_levels_end: s.active_levels_end.clone(),
+    }
+}
+
+fn run_visual_pass(
+    renderer: &mut WebGpuRenderer,
+    system: &SolarSystem,
+    args: &CliArgs,
+    sc: DemoScenarioId,
+) -> Result<UnifiedVisualBlock, String> {
+    let mut state = EngineState::from_system_surface(system);
+    state.set_resolution_scale(args.scale);
+    let mut clipmap = ClipmapManager::new();
+    let mut input = InputState::default();
+    let mut debug_state = DebugState::default();
+    let viewport_width = ((args.width as f64) / (args.scale as f64)).round() as u32;
+    let fixed_dt = 1.0 / 60.0;
+    let mut sim_time_sec = 0.0f32;
+
+    sc.setup(&mut state, system, &mut clipmap);
+    let warm = sc.warmup_frames();
+    let total = sc.total_frames();
+    let keyframes = sc.visual_keyframe_ticks();
+
+    let mut tiles: Vec<(String, Vec<u8>)> = Vec::with_capacity(keyframes.len());
+    let mut prev_rgba: Option<Vec<u8>> = None;
+    let mut temporal_delta_max = 0.0f32;
+    let mut flicker_spikes = 0u32;
+    let mut solid_color_frames = 0u32;
+
+    let sc_dir = args.output_dir.join(sc.slug());
+    fs::create_dir_all(&sc_dir).map_err(|e| format!("Failed creating {}: {e}", sc_dir.display()))?;
+
+    for tick in 0..total {
+        sc.drive_input(tick, &mut input);
+        state.step(&mut input, fixed_dt, system);
+        debug_state.frame_index = debug_state.frame_index.wrapping_add(1);
+        let update = clipmap.update_with_forced_level(
+            state.position,
+            state.horizontal_fov,
+            viewport_width,
+            state.resolution_scale,
+            system,
+            -1,
+        );
+        let _ = renderer.render(
+            &state,
+            system,
+            &clipmap,
+            &update,
+            sim_time_sec,
+            &debug_state,
+            None,
+        );
+        let _ = renderer.take_gpu_timings();
+        sim_time_sec += fixed_dt as f32;
+
+        if tick >= warm {
+            let rgba = renderer.capture_frame_rgba8()?;
+            if is_solid_color_frame(&rgba) {
+                solid_color_frames += 1;
+            }
+            if let Some(prev) = &prev_rgba {
+                let d = mean_frame_delta(prev, &rgba);
+                if d > temporal_delta_max {
+                    temporal_delta_max = d;
+                }
+                if d > FLICKER_DELTA_THRESHOLD {
+                    flicker_spikes += 1;
+                    let anom_path = sc_dir.join(format!("temporal_anomaly_{tick:03}.png"));
+                    let _ = save_png_rgba8(&anom_path, args.width, args.height, &rgba);
+                }
+            }
+            if keyframes.contains(&tick) {
+                let tile = downsample_rgba8(&rgba, args.width, args.height, TILE_W, TILE_H);
+                tiles.push((format!("T{tick:03}"), tile));
+            }
+            prev_rgba = Some(rgba);
+        }
+    }
+
+    let cols = 4usize.min(tiles.len().max(1));
+    let rows = tiles.len().div_ceil(cols).max(1);
+    let (cw, ch, sheet) = stitch_grid(&tiles, cols, rows);
+    let rel_sheet = format!("{}/contact_sheet.png", sc.slug());
+    let sheet_path = args.output_dir.join(&rel_sheet);
+    save_png_rgba8(&sheet_path, cw, ch, &sheet)?;
+
+    if args.update_golden {
+        let g_path = args.golden_dir.join(&rel_sheet);
+        save_png_rgba8(&g_path, cw, ch, &sheet)?;
+    }
+
+    let mut diff_mean = None;
+    let mut diff_max = None;
+    let mut diff_heatmap = None;
+    let golden_sheet = args.golden_dir.join(&rel_sheet);
+    if let Some((gw, gh, g_rgba)) = load_png_rgba8(&golden_sheet) {
+        if gw == cw && gh == ch {
+            let (dm, dmax, heat) = compare_images_and_heatmap(&sheet, &g_rgba, cw, ch);
+            let rel_heat = format!("{}/diff_heatmap.png", sc.slug());
+            save_png_rgba8(&args.output_dir.join(&rel_heat), cw, ch, &heat)?;
+            diff_mean = Some(dm);
+            diff_max = Some(dmax);
+            diff_heatmap = Some(rel_heat);
+        }
+    }
+
+    let mut passed = solid_color_frames == 0 && flicker_spikes == 0;
+    if let (Some(dm), Some(dmax)) = (diff_mean, diff_max) {
+        if dm >= 0.02 || dmax >= 0.05 {
+            passed = false;
+        }
+    }
+
+    Ok(UnifiedVisualBlock {
+        status: if passed { "pass" } else { "fail" }.to_string(),
+        keyframes_captured: tiles.len(),
+        diff_mean,
+        diff_max,
+        solid_color_frames,
+        temporal_delta_max,
+        flicker_spikes,
+        contact_sheet: rel_sheet,
+        diff_heatmap,
+    })
+}
+
+fn run_debug_pass(
+    renderer: &mut WebGpuRenderer,
+    system: &SolarSystem,
+    args: &CliArgs,
+    sc: DemoScenarioId,
+    resolved_profile: &str,
+) -> Result<UnifiedDebugBlock, String> {
+    let views: Vec<DebugViewSpec> = match &args.debug_views {
+        DebugViewSelection::Auto => views_for_profile(resolved_profile, sc),
+        DebugViewSelection::All => ALL_DEBUG_VIEWS.to_vec(),
+        DebugViewSelection::Profile(p) => views_for_profile(p, sc),
+        DebugViewSelection::Explicit(list) => list.clone(),
+    };
+
+    let moment_ticks = sc.debug_moment_ticks(args.debug_moments);
+    let max_tick = *moment_ticks.last().unwrap_or(&0);
+
+    let mut state = EngineState::from_system_surface(system);
+    state.set_resolution_scale(args.scale);
+    let mut clipmap = ClipmapManager::new();
+    let mut input = InputState::default();
+    let mut sim_dbg = DebugState::default();
+    let viewport_width = ((args.width as f64) / (args.scale as f64)).round() as u32;
+    let fixed_dt = 1.0 / 60.0;
+    let mut sim_time_sec = 0.0f32;
+
+    sc.setup(&mut state, system, &mut clipmap);
+    let cols = moment_ticks.len().max(1);
+    let rows = views.len().max(1);
+    let mut matrix_tiles: Vec<Option<(String, Vec<u8>)>> = vec![None; rows * cols];
+    let mut invalid_normal_max = 0.0f32;
+
+    for tick in 0..=max_tick {
+        sc.drive_input(tick, &mut input);
+        state.step(&mut input, fixed_dt, system);
+        sim_dbg.frame_index = sim_dbg.frame_index.wrapping_add(1);
+        let update = clipmap.update_with_forced_level(
+            state.position,
+            state.horizontal_fov,
+            viewport_width,
+            state.resolution_scale,
+            system,
+            -1,
+        );
+
+        if let Some(m_col) = moment_ticks.iter().position(|&t| t == tick) {
+            // Freeze-and-sweep: render every requested debug view from identical frozen world & clipmap state
+            for (v_row, view) in views.iter().enumerate() {
+                let mut view_dbg = DebugState::default();
+                view_dbg.frame_index = sim_dbg.frame_index;
+                view_dbg.mode = view.mode;
+                view_dbg.overlay_flags = view.overlay_flags;
+
+                let _ = renderer.render(
+                    &state,
+                    system,
+                    &clipmap,
+                    &update,
+                    sim_time_sec,
+                    &view_dbg,
+                    None,
+                );
+                let _ = renderer.take_gpu_timings();
+                let rgba = renderer.capture_frame_rgba8()?;
+                if view.mode == 8 {
+                    let ratio = count_invalid_normal_pixels(&rgba);
+                    if ratio > invalid_normal_max {
+                        invalid_normal_max = ratio;
+                    }
+                }
+                let tile = downsample_rgba8(&rgba, args.width, args.height, TILE_W, TILE_H);
+                let label = format!("{}|T{tick:03}", view.id);
+                matrix_tiles[v_row * cols + m_col] = Some((label, tile));
+            }
+        } else {
+            let _ = renderer.render(
+                &state,
+                system,
+                &clipmap,
+                &update,
+                sim_time_sec,
+                &sim_dbg,
+                None,
+            );
+            let _ = renderer.take_gpu_timings();
+        }
+        sim_time_sec += fixed_dt as f32;
+    }
+
+    let ordered_tiles: Vec<(String, Vec<u8>)> = matrix_tiles
+        .into_iter()
+        .map(|opt| opt.unwrap_or_else(|| ("EMPTY".to_string(), vec![0u8; (TILE_W * TILE_H * 4) as usize])))
+        .collect();
+    let (mw, mh, matrix_rgba) = stitch_grid(&ordered_tiles, cols, rows);
+    let rel_matrix = format!("{}/debug_matrix.png", sc.slug());
+    save_png_rgba8(&args.output_dir.join(&rel_matrix), mw, mh, &matrix_rgba)?;
+
+    if args.update_golden {
+        save_png_rgba8(&args.golden_dir.join(&rel_matrix), mw, mh, &matrix_rgba)?;
+    }
+
+    let mut debug_pixel_diff_max = None;
+    let mut debug_diff_heatmap = None;
+    if let Some((gw, gh, g_rgba)) = load_png_rgba8(&args.golden_dir.join(&rel_matrix)) {
+        if gw == mw && gh == mh {
+            let (_, dmax, heat) = compare_images_and_heatmap(&matrix_rgba, &g_rgba, mw, mh);
+            let rel_heat = format!("{}/debug_diff_heatmap.png", sc.slug());
+            save_png_rgba8(&args.output_dir.join(&rel_heat), mw, mh, &heat)?;
+            debug_pixel_diff_max = Some(dmax);
+            debug_diff_heatmap = Some(rel_heat);
+        }
+    }
+
+    let passed = invalid_normal_max <= 0.005;
+    Ok(UnifiedDebugBlock {
+        status: if passed { "pass" } else { "fail" }.to_string(),
+        views_captured: views.iter().map(|v| v.id.to_string()).collect(),
+        moments_ticks: moment_ticks,
+        invalid_normal_ratio: invalid_normal_max,
+        debug_pixel_diff_max,
+        debug_matrix: rel_matrix,
+        debug_diff_heatmap,
+    })
 }
 
 fn main() {
@@ -302,125 +1195,224 @@ fn main() {
     };
 
     let system = SolarSystem::generate(args.seed);
-    let mut state = EngineState::from_system_surface(&system);
-    state.set_resolution_scale(args.scale);
-    let mut clipmap = ClipmapManager::new();
-    let mut input = InputState::default();
-    let mut debug_state = DebugState::default(); // Production fast-path shaders (mode=0, overlays=0)
-    let mut bench = BenchmarkRunner::new();
+    let resolved_profile = match &args.debug_views {
+        DebugViewSelection::Auto => detect_git_auto_profile(),
+        DebugViewSelection::All => "all".to_string(),
+        DebugViewSelection::Profile(p) => p.clone(),
+        DebugViewSelection::Explicit(_) => "custom".to_string(),
+    };
 
-    let viewport_width = ((args.width as f64) / (args.scale as f64)).round() as u32;
-    let fixed_dt = 1.0 / 60.0;
-    let mut sim_time_sec = 0.0f32;
-
-    bench.start(args.scenarios.clone(), &mut state, &system, &mut clipmap);
     eprintln!(
-        "Running {} scenario(s) on {} at {}x{} (scale {:.2}x)...",
+        "Harness: mode={:?} scenarios={} gpu='{}' res={}x{} scale={:.2}x profile='{}'",
+        args.mode,
         args.scenarios.len(),
         renderer.adapter_name(),
         args.width,
         args.height,
-        args.scale
+        args.scale,
+        resolved_profile
     );
 
-    let mut last_status = String::new();
-    let mut last_gpu = GpuPassTimings::default();
+    // --- PASS 1: Performance Benchmark (zero texture readbacks during timing) ---
+    let perf_report: Option<BenchmarkSuiteReport> = if args.mode.run_perf() {
+        let mut state = EngineState::from_system_surface(&system);
+        state.set_resolution_scale(args.scale);
+        let mut clipmap = ClipmapManager::new();
+        let mut input = InputState::default();
+        let mut debug_state = DebugState::default();
+        let mut bench = BenchmarkRunner::new();
+        let viewport_width = ((args.width as f64) / (args.scale as f64)).round() as u32;
+        let fixed_dt = 1.0 / 60.0;
+        let mut sim_time_sec = 0.0f32;
+        let mut last_gpu = GpuPassTimings::default();
+        let mut last_status = String::new();
 
-    while bench.active {
-        let t_frame0 = now_ms();
+        bench.start(args.scenarios.clone(), &mut state, &system, &mut clipmap);
+        while bench.active {
+            let t_frame0 = now_ms();
+            let t_phys0 = now_ms();
+            bench.drive_input(&mut input);
+            state.step(&mut input, fixed_dt, &system);
+            let t_phys1 = now_ms();
 
-        let t_phys0 = now_ms();
-        bench.drive_input(&mut input);
-        state.step(&mut input, fixed_dt, &system);
-        let t_phys1 = now_ms();
-
-        debug_state.frame_index = debug_state.frame_index.wrapping_add(1);
-        let update = clipmap.update_with_forced_level(
-            state.position,
-            state.horizontal_fov,
-            viewport_width,
-            state.resolution_scale,
-            &system,
-            -1,
-        );
-
-        let (pack_ms, enc_ms) = renderer.render(
-            &state,
-            &system,
-            &clipmap,
-            &update,
-            sim_time_sec,
-            &debug_state,
-            None,
-        );
-        sim_time_sec += fixed_dt as f32;
-
-        if let Some(gpu_t) = renderer.take_gpu_timings() {
-            last_gpu = gpu_t;
+            debug_state.frame_index = debug_state.frame_index.wrapping_add(1);
+            let update = clipmap.update_with_forced_level(
+                state.position,
+                state.horizontal_fov,
+                viewport_width,
+                state.resolution_scale,
+                &system,
+                -1,
+            );
+            let (pack_ms, enc_ms) = renderer.render(
+                &state,
+                &system,
+                &clipmap,
+                &update,
+                sim_time_sec,
+                &debug_state,
+                None,
+            );
+            sim_time_sec += fixed_dt as f32;
+            if let Some(gpu_t) = renderer.take_gpu_timings() {
+                last_gpu = gpu_t;
+            }
+            let t_frame1 = now_ms();
+            let sample = FrameTimings {
+                frame_dt_ms: (t_frame1 - t_frame0) as f32,
+                cpu_resize_ms: 0.0,
+                cpu_physics_ms: (t_phys1 - t_phys0) as f32,
+                cpu_clipmap: clipmap.last_timings,
+                cpu_pack_upload_ms: pack_ms,
+                cpu_encode_submit_ms: enc_ms,
+                cpu_hud_ms: 0.0,
+                gpu: last_gpu,
+                bricks_baked: update.brick_jobs.len() as u32,
+                bricks_freed: clipmap.bricks_freed_last_frame as u32,
+                pointer_updates: update.pointer_updates.len() as u32,
+            };
+            let status = bench.status_text();
+            if status != last_status && status.contains("measure 1/") {
+                eprintln!("  [perf] {status}");
+                last_status = status;
+            }
+            bench.record_frame(sample, &mut state, &system, &mut clipmap, args.width, args.height);
         }
 
-        let t_frame1 = now_ms();
-        let sample = FrameTimings {
-            frame_dt_ms: (t_frame1 - t_frame0) as f32,
-            cpu_resize_ms: 0.0,
-            cpu_physics_ms: (t_phys1 - t_phys0) as f32,
-            cpu_clipmap: clipmap.last_timings,
-            cpu_pack_upload_ms: pack_ms,
-            cpu_encode_submit_ms: enc_ms,
-            cpu_hud_ms: 0.0,
-            gpu: last_gpu,
-            bricks_baked: update.brick_jobs.len() as u32,
-            bricks_freed: clipmap.bricks_freed_last_frame as u32,
-            pointer_updates: update.pointer_updates.len() as u32,
-        };
+        let json = bench.final_json.expect("Perf benchmark JSON missing");
+        let suite: BenchmarkSuiteReport =
+            serde_json::from_str(&json).expect("Failed to parse perf JSON");
+        print_perf_summary(&suite, renderer.adapter_name(), args.width, args.height);
 
-        let status = bench.status_text();
-        if status != last_status && (status.contains("warmup 0/") || status.contains("measure 0/")) {
-            eprintln!("  {status}");
-            last_status = status;
+        if let Some(cmp_path) = &args.compare_path {
+            if let Some(base) = fs::read_to_string(cmp_path)
+                .ok()
+                .and_then(|s| serde_json::from_str::<BenchmarkSuiteReport>(&s).ok())
+            {
+                print_comparison(&suite, &base, cmp_path);
+            } else {
+                eprintln!("Warning: could not parse baseline JSON {}", cmp_path.display());
+            }
         }
 
-        bench.record_frame(
-            sample,
-            &mut state,
-            &system,
-            &mut clipmap,
-            args.width,
-            args.height,
-        );
-    }
-
-    let json = bench
-        .final_json
-        .clone()
-        .expect("Benchmark finished without producing JSON report");
-    let report: BenchmarkSuiteReport =
-        serde_json::from_str(&json).expect("Generated benchmark JSON failed to deserialize");
-
-    print_summary(&report, renderer.adapter_name(), args.width, args.height);
-
-    if let Some(cmp_path) = &args.compare_path {
-        match fs::read_to_string(cmp_path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<BenchmarkSuiteReport>(&s).ok())
-        {
-            Some(base) => print_comparison(&report, &base, cmp_path),
-            None => eprintln!("Warning: could not read baseline JSON from {}", cmp_path.display()),
-        }
-    }
-
-    if let Err(e) = save_json(&args.out_path, &json) {
-        eprintln!("Error saving report: {e}");
-        std::process::exit(1);
-    }
-    println!("\nSaved JSON report -> {}", args.out_path.display());
-
-    if let Some(tag) = &args.tag {
-        let tag_path = PathBuf::from(format!("perf_results/{tag}.json"));
-        if let Err(e) = save_json(&tag_path, &json) {
-            eprintln!("Error saving tagged report: {e}");
+        if let Err(e) = save_json(&args.perf_out_path, &json) {
+            eprintln!("Error saving {}: {e}", args.perf_out_path.display());
             std::process::exit(1);
         }
-        println!("Saved tagged snapshot -> {}", tag_path.display());
+        if let Some(tag) = &args.tag {
+            let tag_path = PathBuf::from(format!("perf_results/{tag}.json"));
+            let _ = save_json(&tag_path, &json);
+            println!("Saved tagged perf snapshot -> {}", tag_path.display());
+        }
+        Some(suite)
+    } else {
+        None
+    };
+
+    // --- PASS 2 (Visual) & PASS 3 (Debug Matrix) ---
+    let mut unified_scenarios = Vec::with_capacity(args.scenarios.len());
+    let mut any_failed = false;
+
+    for (idx, &sc) in args.scenarios.iter().enumerate() {
+        let perf_block = perf_report
+            .as_ref()
+            .and_then(|r| r.scenarios.get(idx))
+            .map(scenario_to_perf_block);
+
+        let visual_block = if args.mode.run_visual() {
+            eprintln!("  [visual] {}/{} {}", idx + 1, args.scenarios.len(), sc.slug());
+            match run_visual_pass(&mut renderer, &system, &args, sc) {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    eprintln!("Visual pass error on {}: {e}", sc.slug());
+                    std::process::exit(1);
+                }
+            }
+        } else {
+            None
+        };
+
+        let debug_block = if args.mode.run_debug() {
+            eprintln!("  [debug] {}/{} {}", idx + 1, args.scenarios.len(), sc.slug());
+            match run_debug_pass(&mut renderer, &system, &args, sc, &resolved_profile) {
+                Ok(d) => Some(d),
+                Err(e) => {
+                    eprintln!("Debug pass error on {}: {e}", sc.slug());
+                    std::process::exit(1);
+                }
+            }
+        } else {
+            None
+        };
+
+        let v_ok = visual_block.as_ref().map(|v| v.status == "pass").unwrap_or(true);
+        let d_ok = debug_block.as_ref().map(|d| d.status == "pass").unwrap_or(true);
+        let sc_ok = v_ok && d_ok;
+        if !sc_ok {
+            any_failed = true;
+        }
+
+        unified_scenarios.push(UnifiedScenarioReport {
+            id: sc.slug().to_string(),
+            label: sc.label().to_string(),
+            status: if sc_ok { "pass" } else { "fail" }.to_string(),
+            perf: perf_block,
+            visual: visual_block,
+            debug: debug_block,
+        });
+    }
+
+    let unified = UnifiedReport {
+        meta: UnifiedMeta {
+            commit: git_short_sha(),
+            gpu: renderer.adapter_name().to_string(),
+            driver: renderer.adapter_driver().to_string(),
+            resolution: [args.width, args.height],
+            resolution_scale: args.scale,
+            seed: args.seed,
+            gpu_timestamps_supported: renderer.gpu_timestamps_supported(),
+            debug_profile: resolved_profile,
+        },
+        scenarios: unified_scenarios,
+    };
+
+    let report_path = args.output_dir.join("report.json");
+    let report_json =
+        serde_json::to_string_pretty(&unified).expect("Failed serializing unified report.json");
+    if let Err(e) = save_json(&report_path, &report_json) {
+        eprintln!("Error writing {}: {e}", report_path.display());
+        std::process::exit(1);
+    }
+
+    println!("\n=== TEST HARNESS SUMMARY ({}) ===", report_path.display());
+    for s in &unified.scenarios {
+        let vis_str = s
+            .visual
+            .as_ref()
+            .map(|v| {
+                format!(
+                    "vis={} solid={} flicker={} t_delta={:.3}",
+                    v.status, v.solid_color_frames, v.flicker_spikes, v.temporal_delta_max
+                )
+            })
+            .unwrap_or_else(|| "vis=skip".to_string());
+        let dbg_str = s
+            .debug
+            .as_ref()
+            .map(|d| {
+                format!(
+                    "dbg={} views={} bad_nrm={:.4}",
+                    d.status,
+                    d.views_captured.len(),
+                    d.invalid_normal_ratio
+                )
+            })
+            .unwrap_or_else(|| "dbg=skip".to_string());
+        println!("  [{:>4}] {:<24} | {} | {}", s.status.to_uppercase(), s.id, vis_str, dbg_str);
+    }
+
+    if any_failed {
+        eprintln!("One or more visual/debug acceptance gates failed!");
+        std::process::exit(2);
     }
 }

@@ -8,7 +8,7 @@ use crate::solar_system::{
     SolarSystem, evaluate_solar_system_sdf, planet_surface_spawn, quat_basis, quat_look_at,
     solar_system_spawn, v3_add, v3_dot, v3_norm, v3_scale, v3_sub,
 };
-use crate::state::{EngineState, InputState};
+use crate::state::{EngineState, InputState, NavFrame, detect_nav_frame};
 
 pub const PERF_HISTORY_LEN: usize = 120;
 
@@ -176,69 +176,212 @@ impl Default for FrameProfiler {
     }
 }
 
-// --- Deterministic 6-Scenario Performance Demo Suite ---
+// --- Deterministic 8-Scenario Look & Flight Suite (Test_spec.md §3) ---
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum DemoScenarioId {
-    SurfaceColdStream,
-    SurfaceCachedSteady,
-    SurfaceFastFlight,
-    AntScaleMicroDetail,
-    NarrowFovZoom,
-    SolarSystemOrbit,
+    SpaceLook,
+    PlanetLookAnt,
+    PlanetLookSurface,
+    PlanetLookHigh,
+    PlanetLookOrbit,
+    PlanetFlyLowSlow,
+    PlanetFlyLowFast,
+    PlanetFlyHighFast,
 }
 
-pub const ALL_SCENARIOS: [DemoScenarioId; 6] = [
-    DemoScenarioId::SurfaceColdStream,
-    DemoScenarioId::SurfaceCachedSteady,
-    DemoScenarioId::SurfaceFastFlight,
-    DemoScenarioId::AntScaleMicroDetail,
-    DemoScenarioId::NarrowFovZoom,
-    DemoScenarioId::SolarSystemOrbit,
+pub const ALL_SCENARIOS: [DemoScenarioId; 8] = [
+    DemoScenarioId::SpaceLook,
+    DemoScenarioId::PlanetLookAnt,
+    DemoScenarioId::PlanetLookSurface,
+    DemoScenarioId::PlanetLookHigh,
+    DemoScenarioId::PlanetLookOrbit,
+    DemoScenarioId::PlanetFlyLowSlow,
+    DemoScenarioId::PlanetFlyLowFast,
+    DemoScenarioId::PlanetFlyHighFast,
 ];
 
 impl DemoScenarioId {
     pub fn slug(self) -> &'static str {
         match self {
-            Self::SurfaceColdStream => "01_surface_cold_stream",
-            Self::SurfaceCachedSteady => "02_surface_cached_steady",
-            Self::SurfaceFastFlight => "03_surface_fast_flight",
-            Self::AntScaleMicroDetail => "04_ant_scale_grit",
-            Self::NarrowFovZoom => "05_narrow_fov_35deg",
-            Self::SolarSystemOrbit => "06_solar_system_orbit",
+            Self::SpaceLook => "01_space_look",
+            Self::PlanetLookAnt => "02_planet_look_ant",
+            Self::PlanetLookSurface => "03_planet_look_surface",
+            Self::PlanetLookHigh => "04_planet_look_high",
+            Self::PlanetLookOrbit => "05_planet_look_orbit",
+            Self::PlanetFlyLowSlow => "06_planet_fly_low_slow",
+            Self::PlanetFlyLowFast => "07_planet_fly_low_fast",
+            Self::PlanetFlyHighFast => "08_planet_fly_high_fast",
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::SurfaceColdStream => "1. Surface Cold Stream (75°)",
-            Self::SurfaceCachedSteady => "2. Surface Cached Steady",
-            Self::SurfaceFastFlight => "3. Surface Fast Flight (32x)",
-            Self::AntScaleMicroDetail => "4. Ant-Scale 4mm Grit",
-            Self::NarrowFovZoom => "5. Telephoto Zoom (35° FOV)",
-            Self::SolarSystemOrbit => "6. Solar System Orbit",
+            Self::SpaceLook => "1. Space: Look Around",
+            Self::PlanetLookAnt => "2. Planet Look: Ant (+5cm)",
+            Self::PlanetLookSurface => "3. Planet Look: Surface (+32m)",
+            Self::PlanetLookHigh => "4. Planet Look: High (0.03 R)",
+            Self::PlanetLookOrbit => "5. Planet Look: Orbit (0.35 R)",
+            Self::PlanetFlyLowSlow => "6. Planet Fly: Low & Slow (4x)",
+            Self::PlanetFlyLowFast => "7. Planet Fly: Low & Fast (32x)",
+            Self::PlanetFlyHighFast => "8. Planet Fly: High & Fast (256x)",
         }
     }
 
     pub fn warmup_frames(self) -> u32 {
         match self {
-            Self::SurfaceColdStream => 2,
-            Self::SurfaceCachedSteady => 75,
-            Self::SurfaceFastFlight => 25,
-            Self::AntScaleMicroDetail => 35,
-            Self::NarrowFovZoom => 30,
-            Self::SolarSystemOrbit => 15,
+            Self::SpaceLook => 10,
+            Self::PlanetLookAnt => 25,
+            Self::PlanetLookSurface => 45,
+            Self::PlanetLookHigh => 25,
+            Self::PlanetLookOrbit => 15,
+            Self::PlanetFlyLowSlow => 25,
+            Self::PlanetFlyLowFast => 20,
+            Self::PlanetFlyHighFast => 20,
         }
     }
 
     pub fn measure_frames(self) -> u32 {
         match self {
-            Self::SurfaceColdStream => 50,
-            Self::SurfaceCachedSteady => 50,
-            Self::SurfaceFastFlight => 50,
-            Self::AntScaleMicroDetail => 50,
-            Self::NarrowFovZoom => 50,
-            Self::SolarSystemOrbit => 50,
+            Self::SpaceLook => 45,
+            Self::PlanetLookAnt => 40,
+            Self::PlanetLookSurface => 45,
+            Self::PlanetLookHigh => 40,
+            Self::PlanetLookOrbit => 40,
+            Self::PlanetFlyLowSlow => 45,
+            Self::PlanetFlyLowFast => 45,
+            Self::PlanetFlyHighFast => 45,
+        }
+    }
+
+    pub fn total_frames(self) -> u32 {
+        self.warmup_frames() + self.measure_frames()
+    }
+
+    /// Returns 8–12 evenly spaced visual keyframe ticks inside the measured window.
+    pub fn visual_keyframe_ticks(self) -> Vec<u32> {
+        let warm = self.warmup_frames();
+        let meas = self.measure_frames().max(1);
+        let count = 8u32.min(meas);
+        (0..count)
+            .map(|i| {
+                if count <= 1 {
+                    warm
+                } else {
+                    warm + (i * (meas - 1)) / (count - 1)
+                }
+            })
+            .collect()
+    }
+
+    /// Returns up to N frozen moment ticks for Pass 3 (Debug Matrix).
+    pub fn debug_moment_ticks(self, moments: u32) -> Vec<u32> {
+        let warm = self.warmup_frames();
+        let meas = self.measure_frames().max(1);
+        let m = moments.clamp(1, meas);
+        (0..m)
+            .map(|i| {
+                if m == 1 {
+                    warm + meas / 2
+                } else {
+                    warm + (i * (meas - 1)) / (m - 1)
+                }
+            })
+            .collect()
+    }
+
+    /// Configures initial camera pose, scale, speed, and clipmap state for this scenario.
+    pub fn setup(
+        self,
+        state: &mut EngineState,
+        system: &SolarSystem,
+        clipmap: &mut ClipmapManager,
+    ) {
+        state.noclip = false;
+        state.set_fov_deg(75.0);
+        match self {
+            Self::SpaceLook => {
+                let spawn = solar_system_spawn(system);
+                state.position = spawn.position;
+                state.orientation = spawn.orientation;
+                state.velocity = [0.0, 0.0, 0.0];
+                state.player_scale = spawn.player_scale;
+                state.speed_multiplier = 1.0;
+                state.hold_duration = 0.0;
+                state.nav_frame = NavFrame::Space;
+                state.planet_aligned = false;
+                state.last_horiz_fwd = quat_basis(spawn.orientation).forward;
+            }
+            Self::PlanetLookAnt => {
+                setup_ant_scale_pose(system, state);
+            }
+            Self::PlanetLookSurface => {
+                state.jump_to_planet_surface(system);
+            }
+            Self::PlanetLookHigh => {
+                setup_planet_altitude_pose(system, state, 0.03, 1000.0, 1.0, -0.42);
+            }
+            Self::PlanetLookOrbit => {
+                setup_planet_altitude_pose(system, state, 0.35, 100_000.0, 1.0, -0.78);
+            }
+            Self::PlanetFlyLowSlow => {
+                state.jump_to_planet_surface(system);
+                state.speed_multiplier = 4.0;
+            }
+            Self::PlanetFlyLowFast => {
+                setup_planet_height_m_pose(system, state, 80.0, 2.0, 32.0, -0.10);
+            }
+            Self::PlanetFlyHighFast => {
+                setup_planet_altitude_pose(system, state, 0.02, 200.0, 256.0, -0.32);
+            }
+        }
+        clipmap.reset_all();
+    }
+
+    /// Generates deterministic camera/flight input for a given tick index in this scenario.
+    pub fn drive_input(self, tick: u32, input: &mut InputState) {
+        input.clear_keys();
+        let warm = self.warmup_frames();
+        match self {
+            Self::SpaceLook => {
+                // Full 360 deg yaw sweep + gentle pitch wave across stars/planets/moons
+                if tick >= warm {
+                    let t = (tick - warm) as f64;
+                    input.look_dx = std::f64::consts::TAU / (self.measure_frames().max(1) as f64);
+                    input.look_dy = (t * 0.22).sin() * 0.014;
+                }
+            }
+            Self::PlanetLookAnt => {
+                if tick >= warm {
+                    let t = (tick - warm) as f64;
+                    input.look_dx = 0.035;
+                    input.look_dy = (t * 0.18).sin() * 0.008;
+                }
+            }
+            Self::PlanetLookSurface => {
+                if tick >= warm {
+                    let t = (tick - warm) as f64;
+                    input.look_dx = 0.045;
+                    input.look_dy = (t * 0.16).cos() * 0.010;
+                }
+            }
+            Self::PlanetLookHigh => {
+                if tick >= warm {
+                    let t = (tick - warm) as f64;
+                    input.look_dx = 0.040;
+                    input.look_dy = (t * 0.15).sin() * 0.008;
+                }
+            }
+            Self::PlanetLookOrbit => {
+                if tick >= warm {
+                    let t = (tick - warm) as f64;
+                    input.look_dx = 0.030;
+                    input.look_dy = (t * 0.20).sin() * 0.010;
+                }
+            }
+            Self::PlanetFlyLowSlow | Self::PlanetFlyLowFast | Self::PlanetFlyHighFast => {
+                input.forward = true;
+            }
         }
     }
 }
@@ -248,6 +391,7 @@ pub struct MetricSummary {
     pub avg_ms: f32,
     pub p50_ms: f32,
     pub p95_ms: f32,
+    pub p99_ms: f32,
     pub max_ms: f32,
 }
 
@@ -257,6 +401,7 @@ fn summarize(values: &[f32]) -> MetricSummary {
             avg_ms: 0.0,
             p50_ms: 0.0,
             p95_ms: 0.0,
+            p99_ms: 0.0,
             max_ms: 0.0,
         };
     }
@@ -266,10 +411,12 @@ fn summarize(values: &[f32]) -> MetricSummary {
     let sum: f32 = sorted.iter().sum();
     let p50 = sorted[(n - 1) * 50 / 100];
     let p95 = sorted[(n - 1) * 95 / 100];
+    let p99 = sorted[(n - 1) * 99 / 100];
     MetricSummary {
         avg_ms: sum / (n as f32),
         p50_ms: p50,
         p95_ms: p95,
+        p99_ms: p99,
         max_ms: sorted[n - 1],
     }
 }
@@ -357,8 +504,68 @@ fn setup_ant_scale_pose(system: &SolarSystem, state: &mut EngineState) {
     state.player_scale = 0.004; // 4 mm ant-scale
     state.speed_multiplier = 1.0;
     state.hold_duration = 0.0;
+    state.nav_frame = detect_nav_frame(pos, system, NavFrame::Space);
     state.planet_aligned = true;
     state.last_horiz_fwd = quat_basis(state.orientation).forward;
+}
+
+fn setup_planet_height_m_pose(
+    system: &SolarSystem,
+    state: &mut EngineState,
+    height_above_surface_m: f64,
+    player_scale: f64,
+    speed_mult: f64,
+    pitch_sin: f64,
+) {
+    let base = planet_surface_spawn(system);
+    let planet = &system.planets[1.min(system.planets.len() - 1)];
+    let star = &system.stars[0];
+    let radial_up = v3_norm(v3_sub(base.position, planet.position));
+    let sun_dir = v3_norm(v3_sub(star.position, planet.position));
+    let base_surface_pos = v3_sub(base.position, v3_scale(radial_up, 32.0));
+    let pos = v3_add(base_surface_pos, v3_scale(radial_up, height_above_surface_m));
+    let horiz_sun = v3_norm(v3_sub(sun_dir, v3_scale(radial_up, v3_dot(sun_dir, radial_up))));
+    let pitch_cos = (1.0 - pitch_sin * pitch_sin).max(0.0).sqrt();
+    let look_dir = v3_norm(v3_add(v3_scale(horiz_sun, pitch_cos), v3_scale(radial_up, pitch_sin)));
+
+    state.position = pos;
+    state.orientation = quat_look_at(look_dir, radial_up);
+    state.velocity = [0.0, 0.0, 0.0];
+    state.player_scale = player_scale;
+    state.speed_multiplier = speed_mult;
+    state.hold_duration = 0.0;
+    state.nav_frame = detect_nav_frame(pos, system, NavFrame::Space);
+    state.planet_aligned = matches!(state.nav_frame, NavFrame::Planet { .. });
+    state.last_horiz_fwd = horiz_sun;
+}
+
+fn setup_planet_altitude_pose(
+    system: &SolarSystem,
+    state: &mut EngineState,
+    radius_frac: f64,
+    player_scale: f64,
+    speed_mult: f64,
+    pitch_sin: f64,
+) {
+    let base = planet_surface_spawn(system);
+    let planet = &system.planets[1.min(system.planets.len() - 1)];
+    let star = &system.stars[0];
+    let radial_up = v3_norm(v3_sub(base.position, planet.position));
+    let sun_dir = v3_norm(v3_sub(star.position, planet.position));
+    let pos = v3_add(planet.position, v3_scale(radial_up, planet.radius * (1.0 + radius_frac)));
+    let horiz_sun = v3_norm(v3_sub(sun_dir, v3_scale(radial_up, v3_dot(sun_dir, radial_up))));
+    let pitch_cos = (1.0 - pitch_sin * pitch_sin).max(0.0).sqrt();
+    let look_dir = v3_norm(v3_add(v3_scale(horiz_sun, pitch_cos), v3_scale(radial_up, pitch_sin)));
+
+    state.position = pos;
+    state.orientation = quat_look_at(look_dir, radial_up);
+    state.velocity = [0.0, 0.0, 0.0];
+    state.player_scale = player_scale;
+    state.speed_multiplier = speed_mult;
+    state.hold_duration = 0.0;
+    state.nav_frame = detect_nav_frame(pos, system, NavFrame::Space);
+    state.planet_aligned = matches!(state.nav_frame, NavFrame::Planet { .. });
+    state.last_horiz_fwd = horiz_sun;
 }
 
 pub struct BenchmarkRunner {
@@ -449,42 +656,7 @@ impl BenchmarkRunner {
         system: &SolarSystem,
         clipmap: &mut ClipmapManager,
     ) {
-        let sc = self.queue[self.current_idx];
-        state.noclip = false;
-        state.set_fov_deg(75.0);
-        match sc {
-            DemoScenarioId::SurfaceColdStream => {
-                state.jump_to_planet_surface(system);
-                clipmap.reset_all();
-            }
-            DemoScenarioId::SurfaceCachedSteady => {
-                state.jump_to_planet_surface(system);
-                clipmap.reset_all();
-            }
-            DemoScenarioId::SurfaceFastFlight => {
-                state.jump_to_planet_surface(system);
-                state.speed_multiplier = 32.0; // ~320 m/s fast globe flight
-                clipmap.reset_all();
-            }
-            DemoScenarioId::AntScaleMicroDetail => {
-                setup_ant_scale_pose(system, state);
-                clipmap.reset_all();
-            }
-            DemoScenarioId::NarrowFovZoom => {
-                state.jump_to_planet_surface(system);
-                state.set_fov_deg(35.0);
-                clipmap.reset_all();
-            }
-            DemoScenarioId::SolarSystemOrbit => {
-                let spawn = solar_system_spawn(system);
-                state.position = spawn.position;
-                state.orientation = spawn.orientation;
-                state.velocity = [0.0, 0.0, 0.0];
-                state.player_scale = spawn.player_scale;
-                state.speed_multiplier = 1.0;
-                clipmap.reset_all();
-            }
-        }
+        self.queue[self.current_idx].setup(state, system, clipmap);
     }
 
     /// Generates deterministic synthetic movement/look input for the active demo scenario.
@@ -493,31 +665,7 @@ impl BenchmarkRunner {
         if !self.active {
             return;
         }
-        let sc = self.queue[self.current_idx];
-        match sc {
-            DemoScenarioId::SurfaceColdStream => {}
-            DemoScenarioId::SurfaceCachedSteady => {
-                if self.frame_in_scenario >= sc.warmup_frames() {
-                    input.look_dx = 0.008; // Gentle smooth horizon pan across cached bricks
-                }
-            }
-            DemoScenarioId::SurfaceFastFlight => {
-                input.forward = true;
-            }
-            DemoScenarioId::AntScaleMicroDetail => {
-                if self.frame_in_scenario >= sc.warmup_frames() {
-                    input.look_dx = 0.006;
-                }
-            }
-            DemoScenarioId::NarrowFovZoom => {
-                if self.frame_in_scenario >= sc.warmup_frames() {
-                    input.look_dx = 0.005;
-                }
-            }
-            DemoScenarioId::SolarSystemOrbit => {
-                input.look_dx = 0.007;
-            }
-        }
+        self.queue[self.current_idx].drive_input(self.frame_in_scenario, input);
     }
 
     /// Records one completed frame's timings and advances to the next scenario when done.
@@ -714,6 +862,7 @@ mod tests {
         assert!((s.avg_ms - 50.5).abs() < 1e-3);
         assert_eq!(s.p50_ms, 50.0);
         assert_eq!(s.p95_ms, 95.0);
+        assert_eq!(s.p99_ms, 99.0);
         assert_eq!(s.max_ms, 100.0);
     }
 
@@ -723,7 +872,12 @@ mod tests {
         let mut st = EngineState::from_system_surface(&sys);
         let mut cm = ClipmapManager::new();
         let mut runner = BenchmarkRunner::new();
-        runner.start(vec![DemoScenarioId::SurfaceColdStream, DemoScenarioId::AntScaleMicroDetail], &mut st, &sys, &mut cm);
+        runner.start(
+            vec![DemoScenarioId::SpaceLook, DemoScenarioId::PlanetLookAnt],
+            &mut st,
+            &sys,
+            &mut cm,
+        );
         assert!(runner.active);
 
         let mut finished = false;
@@ -749,7 +903,7 @@ mod tests {
         assert!(finished);
         assert_eq!(runner.completed_reports.len(), 2);
         let json = runner.final_json.as_ref().expect("JSON report");
-        assert!(json.contains("01_surface_cold_stream"));
-        assert!(json.contains("04_ant_scale_grit"));
+        assert!(json.contains("01_space_look"));
+        assert!(json.contains("02_planet_look_ant"));
     }
 }

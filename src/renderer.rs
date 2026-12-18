@@ -366,11 +366,17 @@ mod gpu {
         #[cfg(target_arch = "wasm32")]
         config: wgpu::SurfaceConfiguration,
         #[cfg(not(target_arch = "wasm32"))]
-        _headless_tex: wgpu::Texture,
+        headless_tex: wgpu::Texture,
         #[cfg(not(target_arch = "wasm32"))]
         headless_view: wgpu::TextureView,
         #[cfg(not(target_arch = "wasm32"))]
+        headless_readback_buf: wgpu::Buffer,
+        #[cfg(not(target_arch = "wasm32"))]
+        headless_padded_bpr: u32,
+        #[cfg(not(target_arch = "wasm32"))]
         adapter_name: String,
+        #[cfg(not(target_arch = "wasm32"))]
+        adapter_driver: String,
         device: wgpu::Device,
         queue: wgpu::Queue,
         width: u32,
@@ -519,6 +525,11 @@ mod gpu {
 
             let info = adapter.get_info();
             let adapter_name = format!("{} ({:?})", info.name, info.backend);
+            let adapter_driver = if info.driver_info.is_empty() {
+                info.driver.clone()
+            } else {
+                format!("{} ({})", info.driver, info.driver_info)
+            };
 
             #[cfg(feature = "debug_vis")]
             let req_features = if adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
@@ -552,11 +563,20 @@ mod gpu {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
                 texture_binding_view_dimension: None,
             });
             let headless_view = headless_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let unpadded_bpr = width * 4;
+            let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+            let headless_padded_bpr = unpadded_bpr.div_ceil(align) * align;
+            let headless_readback_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("HeadlessFrameReadbackBuf"),
+                size: (headless_padded_bpr as u64) * (height as u64),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
 
             Self::init_common(
                 device,
@@ -567,7 +587,10 @@ mod gpu {
                 height,
                 headless_tex,
                 headless_view,
+                headless_readback_buf,
+                headless_padded_bpr,
                 adapter_name,
+                adapter_driver,
             )
         }
 
@@ -581,9 +604,12 @@ mod gpu {
             height: u32,
             #[cfg(target_arch = "wasm32")] surface: wgpu::Surface<'static>,
             #[cfg(target_arch = "wasm32")] config: wgpu::SurfaceConfiguration,
-            #[cfg(not(target_arch = "wasm32"))] _headless_tex: wgpu::Texture,
+            #[cfg(not(target_arch = "wasm32"))] headless_tex: wgpu::Texture,
             #[cfg(not(target_arch = "wasm32"))] headless_view: wgpu::TextureView,
+            #[cfg(not(target_arch = "wasm32"))] headless_readback_buf: wgpu::Buffer,
+            #[cfg(not(target_arch = "wasm32"))] headless_padded_bpr: u32,
             #[cfg(not(target_arch = "wasm32"))] adapter_name: String,
+            #[cfg(not(target_arch = "wasm32"))] adapter_driver: String,
         ) -> Result<Self, String> {
 
             // --- Allocate GPU Buffers (Spec §4) ---
@@ -1275,11 +1301,17 @@ mod gpu {
                 #[cfg(target_arch = "wasm32")]
                 config,
                 #[cfg(not(target_arch = "wasm32"))]
-                _headless_tex,
+                headless_tex,
                 #[cfg(not(target_arch = "wasm32"))]
                 headless_view,
                 #[cfg(not(target_arch = "wasm32"))]
+                headless_readback_buf,
+                #[cfg(not(target_arch = "wasm32"))]
+                headless_padded_bpr,
+                #[cfg(not(target_arch = "wasm32"))]
                 adapter_name,
+                #[cfg(not(target_arch = "wasm32"))]
+                adapter_driver,
                 device,
                 queue,
                 width,
@@ -1467,6 +1499,88 @@ mod gpu {
         #[cfg(not(target_arch = "wasm32"))]
         pub fn adapter_name(&self) -> &str {
             &self.adapter_name
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn adapter_driver(&self) -> &str {
+            &self.adapter_driver
+        }
+
+        /// Reads back the headless rendered frame into tightly packed RGBA8 bytes (`width * height * 4`).
+        /// Must ONLY be called during Visual / Debug capture passes (never during Pass 1 timing).
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn capture_frame_rgba8(&self) -> Result<Vec<u8>, String> {
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("HeadlessReadbackEncoder"),
+                });
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.headless_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &self.headless_readback_buf,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(self.headless_padded_bpr),
+                        rows_per_image: Some(self.height),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: self.width,
+                    height: self.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+            self.queue.submit(std::iter::once(encoder.finish()));
+
+            let status = Arc::new(Mutex::new(None::<Result<(), wgpu::BufferAsyncError>>));
+            let st_cb = Arc::clone(&status);
+            self.headless_readback_buf
+                .slice(..)
+                .map_async(wgpu::MapMode::Read, move |res| {
+                    if let Ok(mut g) = st_cb.lock() {
+                        *g = Some(res);
+                    }
+                });
+            let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+
+            match status.lock().ok().and_then(|mut g| g.take()) {
+                Some(Ok(())) => {}
+                Some(Err(e)) => return Err(format!("Readback map_async error: {e:?}")),
+                None => return Err("Readback map_async did not complete".to_string()),
+            }
+
+            let out = {
+                let mapped = self
+                    .headless_readback_buf
+                    .slice(..)
+                    .get_mapped_range()
+                    .map_err(|e| format!("Failed to map readback range: {e:?}"))?;
+                let w = self.width as usize;
+                let h = self.height as usize;
+                let bpr = self.headless_padded_bpr as usize;
+                let mut rgba = vec![0u8; w * h * 4];
+                for y in 0..h {
+                    let src_row = &mapped[y * bpr..y * bpr + w * 4];
+                    let dst_row = &mut rgba[y * w * 4..(y + 1) * w * 4];
+                    for x in 0..w {
+                        let i = x * 4;
+                        // Headless target format is Bgra8Unorm -> swizzle B & R into RGBA8
+                        dst_row[i] = src_row[i + 2];
+                        dst_row[i + 1] = src_row[i + 1];
+                        dst_row[i + 2] = src_row[i];
+                        dst_row[i + 3] = src_row[i + 3];
+                    }
+                }
+                rgba
+            };
+            self.headless_readback_buf.unmap();
+            Ok(out)
         }
 
         #[cfg(target_arch = "wasm32")]

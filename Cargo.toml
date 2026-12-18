@@ -52,6 +52,7 @@ console_error_panic_hook = "0.1"
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 wgpu = { version = "31.0.1", default-features = false, features = ["std", "dx12", "vulkan", "wgsl"] }
 pollster = "0.4"
+png = "0.17"
 
 [dev-dependencies]
 naga = { version = "31.0.1", features = ["wgsl-in"] }
