@@ -135,7 +135,19 @@ fn eval_target_sphere_sdf(kind: u32, idx: u32, p: vec3<f32>) -> f32 {
     return precise_sphere_sdf(moons[idx], p);
 }
 
-/// 4-tap tetrahedron normal on active brick atlas (fast interior path + seamless cross-brick fallback).
+fn safe_normalize_or(g: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
+    let l2 = dot(g, g);
+    if (l2 > 1e-18) {
+        return g * inverseSqrt(l2);
+    }
+    let f2 = dot(fallback, fallback);
+    if (f2 > 1e-18) {
+        return fallback * inverseSqrt(f2);
+    }
+    return vec3<f32>(0.0, 1.0, 0.0);
+}
+
+/// 4-tap tetrahedron normal on active brick atlas (fast interior path + NaN-proof fallback).
 fn estimate_normal(
     kind: u32,
     idx: u32,
@@ -148,6 +160,8 @@ fn estimate_normal(
     let k2 = vec3<f32>(-1.0, -1.0, 1.0);
     let k3 = vec3<f32>(-1.0, 1.0, -1.0);
     let k4 = vec3<f32>(1.0, 1.0, 1.0);
+    let body_center = select(moons[idx].rel_pos_radius.xyz, planets[idx].rel_pos_radius.xyz, kind == 1u);
+    let radial_fb = p - body_center;
 
     if (hit_brick_idx < ATLAS_MAX_BRICKS && hit_level < CLIPMAP_LEVELS) {
         let lmeta = level_metas[hit_level];
@@ -184,7 +198,7 @@ fn estimate_normal(
     let d2 = eval_target_body(kind, idx, p + k2 * eps, voxel_spacing);
     let d3 = eval_target_body(kind, idx, p + k3 * eps, voxel_spacing);
     let d4 = eval_target_body(kind, idx, p + k4 * eps, voxel_spacing);
-    return normalize(k1 * d1 + k2 * d2 + k3 * d3 + k4 * d4);
+    return safe_normalize_or(k1 * d1 + k2 * d2 + k3 * d3 + k4 * d4, radial_fb);
 }
 
 /// Secondary shadow ray toward dominant star through clipmap hierarchy + analytical fallback (Spec §3.3 & §5).
@@ -442,11 +456,17 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let t_limit = min(t_exit, nearest_star_t);
         var t = t_enter;
 
-        // Cost-weighted traversal budget: cheap empty-cell DDA skips cost 1, brick trilinear costs 2,
-        // analytical SDF costs 5 — prevents rays from dying in mid-air across nested 32^3 clipmaps.
+        // Cost-weighted traversal budget: empty skips = 1, bricks = 2, analytical = 6.
+        // Tracks closest silhouette sample so grazing ridge crests never tear into black sky.
         var cost: u32 = 0u;
-        for (var iter: u32 = 0u; iter < 280u; iter = iter + 1u) {
-            if (cost >= 560u || t > t_limit) {
+        var last_d: f32 = 1e30;
+        var last_eps: f32 = 1.0;
+        var last_t: f32 = t_enter;
+        var last_brick_idx: u32 = 0xFFFFFFFFu;
+        var last_level: u32 = CLIPMAP_LEVELS;
+
+        for (var iter: u32 = 0u; iter < 320u; iter = iter + 1u) {
+            if (cost >= 760u || t > t_limit) {
                 break;
             }
             let p = rd * t;
@@ -460,13 +480,16 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let min_l = u32(clamp(floor(log2(target_voxel * 1000.0)), 0.0, 53.0));
             let eps = max(0.0005, target_voxel * 0.55);
 
-            // Find innermost populated clipmap level containing p using the u64 occupancy bitmask
+            // Find innermost populated clipmap level containing p without jumping to overly coarse bricks
             var k = next_populated_level(occ_lo, occ_hi, min_l);
             var handled_by_clipmap = false;
 
             while (k < CLIPMAP_LEVELS) {
                 let lmeta = level_metas[k];
                 let s_l = lmeta.rel_origin_voxel.w;
+                if (s_l > target_voxel * 1.65) {
+                    break; // Never let overly coarse bricks blur or band finer analytical/brick detail
+                }
                 let b_l = s_l * 8.0;
                 let grid_span = b_l * 32.0;
                 let rel = p - lmeta.rel_origin_voxel.xyz;
@@ -493,7 +516,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                             let local_in_cell = rel_c - vec3<f32>(cell_c) * b_l;
                             t_cur = t_cur + cell_exit_distance(local_in_cell, rd, b_l) + max(s_l * 0.05, 1e-4);
                             cost = cost + 1u;
-                            if (t_cur > t_limit || cost >= 560u) {
+                            if (t_cur > t_limit || cost >= 760u) {
                                 break;
                             }
                         }
@@ -524,6 +547,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                             handled_by_clipmap = true;
                             break;
                         }
+                        last_d = d;
+                        last_eps = brick_eps;
+                        last_t = t;
+                        last_brick_idx = brick_idx;
+                        last_level = k;
                         let local_in_cell = local_frac * b_l;
                         let max_cell_step = cell_exit_distance(local_in_cell, rd, b_l) + max(s_l * 0.05, 1e-4);
                         let relax = select(0.62, 0.85, d > s_l * 1.1);
@@ -543,11 +571,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             // Analytical + octave-clamped SDF fallback beyond populated clipmaps (Spec §2.3 & §5)
             if (!handled_by_clipmap) {
                 // Fast bounding-shell skip: well above max terrain height, advance via exact sphere SDF (0 noise octaves!)
-                if (d_sph > max_h * 1.06) {
+                if (d_sph > max_h * 1.04) {
                     cost = cost + 1u;
-                    t = t + max((d_sph - max_h) * 0.92, eps);
+                    t = t + max((d_sph - max_h) * 0.94, eps);
                 } else {
-                    cost = cost + 9u;
+                    cost = cost + 6u;
                     let d = eval_target_body(best_kind, best_idx, p, target_voxel);
                     if (d < eps) {
                         hit_surface = true;
@@ -556,11 +584,26 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                         target_idx = best_idx;
                         break;
                     }
+                    last_d = d;
+                    last_eps = eps;
+                    last_t = t;
+                    last_brick_idx = 0xFFFFFFFFu;
+                    last_level = CLIPMAP_LEVELS;
                     // Adaptive Lipschitz relaxation: fast across open valleys, safe over steep ridges
-                    let relax = select(0.60, 0.84, d > eps * 10.0);
-                    t = t + max(d * relax, eps * 0.70);
+                    let relax = select(0.62, 0.88, d > eps * 8.0);
+                    t = t + max(d * relax, eps * 0.65);
                 }
             }
+        }
+
+        // Grazing silhouette recovery: if budget ran out right along a ridge crest, snap hit instead of black sky
+        if (!hit_surface && cost >= 760u && last_d < last_eps * 5.0) {
+            hit_surface = true;
+            t_hit = last_t;
+            hit_brick_idx = last_brick_idx;
+            hit_level = last_level;
+            target_kind = best_kind;
+            target_idx = best_idx;
         }
 
         if (hit_surface) {
@@ -608,7 +651,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             var shadow: f32 = 1.0;
             if (ndotl > 0.015) {
                 shadow = trace_shadow(
-                    hit_p + normal * max(hit_voxel * 3.5, 0.01),
+                    hit_p + normal * max(hit_voxel * 4.0, 0.0015),
                     light_dir,
                     star_dist,
                     target_kind,

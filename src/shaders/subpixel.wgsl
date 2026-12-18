@@ -85,10 +85,12 @@ fn fs_subpixel_dots(in: VsOut) -> @location(0) vec4<f32> {
         if (cos_a <= 0.0) {
             continue;
         }
-        let ang = acos(clamp(cos_a, -1.0, 1.0));
-        if (ang > pixel_angle * 12.0) {
+        let max_ang = pixel_angle * 12.0;
+        let chord2 = 2.0 * max(0.0, 1.0 - min(cos_a, 1.0));
+        if (chord2 > max_ang * max_ang) {
             continue;
         }
+        let ang = sqrt(chord2);
         if (is_occluded_by_closer_body(rd, dist, 0u, i)) {
             continue;
         }
@@ -123,10 +125,12 @@ fn fs_subpixel_dots(in: VsOut) -> @location(0) vec4<f32> {
         if (cos_a <= 0.0) {
             continue;
         }
-        let ang = acos(clamp(cos_a, -1.0, 1.0));
-        if (ang > pixel_angle * 6.0) {
+        let max_ang = pixel_angle * 6.0;
+        let chord2 = 2.0 * max(0.0, 1.0 - min(cos_a, 1.0));
+        if (chord2 > max_ang * max_ang) {
             continue;
         }
+        let ang = sqrt(chord2);
         if (is_occluded_by_closer_body(rd, dist, 1u, i)) {
             continue;
         }
@@ -166,10 +170,12 @@ fn fs_subpixel_dots(in: VsOut) -> @location(0) vec4<f32> {
         if (cos_a <= 0.0) {
             continue;
         }
-        let ang = acos(clamp(cos_a, -1.0, 1.0));
-        if (ang > pixel_angle * 5.0) {
+        let max_ang = pixel_angle * 5.0;
+        let chord2 = 2.0 * max(0.0, 1.0 - min(cos_a, 1.0));
+        if (chord2 > max_ang * max_ang) {
             continue;
         }
+        let ang = sqrt(chord2);
         if (is_occluded_by_closer_body(rd, dist, 2u, i)) {
             continue;
         }

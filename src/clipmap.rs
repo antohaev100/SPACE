@@ -21,9 +21,9 @@ pub const GPU_CELL_EMPTY: u32 = 1;
 pub const GPU_CELL_SOLID: u32 = 2;
 pub const GPU_CELL_BRICK_OFFSET: u32 = 3;
 
-pub const MAX_BRICKS_PER_FRAME: usize = 24;
+pub const MAX_BRICKS_PER_FRAME: usize = 64;
 pub const MAX_POINTER_UPDATES_PER_FRAME: usize = 16_384;
-const MAX_CELL_CHECKS_PER_FRAME: usize = 3_072;
+const MAX_CELL_CHECKS_PER_FRAME: usize = 6_144;
 
 /// Voxel spacing s(L) = 0.001 * 2^L meters (Spec §2.2).
 #[inline]
@@ -508,141 +508,152 @@ impl ClipmapManager {
         #[cfg(feature = "debug_vis")]
         let t2_scan = now_ms();
 
-        // 3. Budgeted surface-cell scanning & brick allocation (fair budget per active level so none starves)
+        // 3. Budgeted surface-cell scanning & brick allocation (fair initial slice per active level so mid-levels never starve)
         let mut checks_done = 0usize;
-        let per_level_checks =
-            (MAX_CELL_CHECKS_PER_FRAME / active_levels.len().max(1)).max(512);
-        for &l in &active_levels {
-            if brick_jobs.len() >= MAX_BRICKS_PER_FRAME || checks_done >= MAX_CELL_CHECKS_PER_FRAME
-            {
-                break;
-            }
-            let s_l = self.levels[l].voxel_spacing;
-            let b_l = self.levels[l].brick_size;
-            let half_diag = half_brick_diagonal_at_level(l);
-            let origin = self.levels[l].origin_brick;
-            let base_slot = (l * GRID_SLOTS_PER_LEVEL) as u32;
-
-            let mut cursor = self.levels[l].scan_cursor;
-            let mut lvl_checks = 0usize;
-            while cursor < GRID_SLOTS_PER_LEVEL
-                && lvl_checks < per_level_checks
-                && brick_jobs.len() < MAX_BRICKS_PER_FRAME
-                && checks_done < MAX_CELL_CHECKS_PER_FRAME
-                && pointer_updates.len() < MAX_POINTER_UPDATES_PER_FRAME
-            {
-                let [lx, ly, lz] = self.center_order[cursor];
-                cursor += 1;
-
-                let wx = origin[0] + lx as i64;
-                let wy = origin[1] + ly as i64;
-                let wz = origin[2] + lz as i64;
-                let tx = toroidal_mod(wx);
-                let ty = toroidal_mod(wy);
-                let tz = toroidal_mod(wz);
-                let slot = tz * GRID_DIM * GRID_DIM + ty * GRID_DIM + tx;
-
-                let current_val = self.levels[l].grid.as_ref().unwrap()[slot];
-                if current_val != GPU_CELL_UNINIT {
-                    continue;
+        let active_cnt = active_levels.len().max(1);
+        let per_level_checks = (MAX_CELL_CHECKS_PER_FRAME / active_cnt).max(512);
+        let per_level_bricks = (MAX_BRICKS_PER_FRAME / active_cnt).max(4);
+        for pass in 0..2 {
+            let brick_cap_this_pass = if pass == 0 {
+                per_level_bricks
+            } else {
+                MAX_BRICKS_PER_FRAME
+            };
+            for &l in &active_levels {
+                if brick_jobs.len() >= MAX_BRICKS_PER_FRAME || checks_done >= MAX_CELL_CHECKS_PER_FRAME
+                {
+                    break;
                 }
+                let s_l = self.levels[l].voxel_spacing;
+                let b_l = self.levels[l].brick_size;
+                let half_diag = half_brick_diagonal_at_level(l);
+                let origin = self.levels[l].origin_brick;
+                let base_slot = (l * GRID_SLOTS_PER_LEVEL) as u32;
 
-                checks_done += 1;
-                lvl_checks += 1;
-                let cell_min = [
-                    (wx as f64) * b_l,
-                    (wy as f64) * b_l,
-                    (wz as f64) * b_l,
-                ];
-                let center = [
-                    cell_min[0] + 0.5 * b_l,
-                    cell_min[1] + 0.5 * b_l,
-                    cell_min[2] + 0.5 * b_l,
-                ];
+                let mut cursor = self.levels[l].scan_cursor;
+                let mut lvl_checks = 0usize;
+                let mut lvl_bricks = 0usize;
+                while cursor < GRID_SLOTS_PER_LEVEL
+                    && (pass == 1 || lvl_checks < per_level_checks)
+                    && lvl_bricks < brick_cap_this_pass
+                    && brick_jobs.len() < MAX_BRICKS_PER_FRAME
+                    && checks_done < MAX_CELL_CHECKS_PER_FRAME
+                    && pointer_updates.len() < MAX_POINTER_UPDATES_PER_FRAME
+                {
+                    let [lx, ly, lz] = self.center_order[cursor];
+                    cursor += 1;
 
-                // Fast coarse bounding-shell rejection before evaluating noise SDF
-                let mut near_any_shell = false;
-                let mut deep_solid = false;
-                for b in &bodies {
-                    let d_sph = v3_len(v3_sub(center, b.pos)) - b.radius;
-                    let shell_margin = half_diag + b.max_h * 1.35;
-                    if d_sph < -shell_margin {
-                        deep_solid = true;
-                        break;
+                    let wx = origin[0] + lx as i64;
+                    let wy = origin[1] + ly as i64;
+                    let wz = origin[2] + lz as i64;
+                    let tx = toroidal_mod(wx);
+                    let ty = toroidal_mod(wy);
+                    let tz = toroidal_mod(wz);
+                    let slot = tz * GRID_DIM * GRID_DIM + ty * GRID_DIM + tx;
+
+                    let current_val = self.levels[l].grid.as_ref().unwrap()[slot];
+                    if current_val != GPU_CELL_UNINIT {
+                        continue;
                     }
-                    if d_sph.abs() <= shell_margin {
-                        near_any_shell = true;
-                    }
-                }
 
-                if deep_solid {
-                    self.levels[l].grid.as_mut().unwrap()[slot] = GPU_CELL_SOLID;
-                    self.levels[l].solid_cells += 1;
-                    pointer_updates.push(DirtyPointerUpdate {
-                        global_slot: base_slot + slot as u32,
-                        value: GPU_CELL_SOLID,
-                    });
-                    continue;
-                }
-                if !near_any_shell {
-                    self.levels[l].grid.as_mut().unwrap()[slot] = GPU_CELL_EMPTY;
-                    pointer_updates.push(DirtyPointerUpdate {
-                        global_slot: base_slot + slot as u32,
-                        value: GPU_CELL_EMPTY,
-                    });
-                    continue;
-                }
+                    checks_done += 1;
+                    lvl_checks += 1;
+                    let cell_min = [
+                        (wx as f64) * b_l,
+                        (wy as f64) * b_l,
+                        (wz as f64) * b_l,
+                    ];
+                    let center = [
+                        cell_min[0] + 0.5 * b_l,
+                        cell_min[1] + 0.5 * b_l,
+                        cell_min[2] + 0.5 * b_l,
+                    ];
 
-                // Exact f64 SDF evaluation at brick center (conservative margin for steep terrain ridges)
-                let sample = evaluate_solar_system_sdf(center, system, s_l);
-                let thresh = half_diag * 1.45;
-                if sample.distance > thresh {
-                    self.levels[l].grid.as_mut().unwrap()[slot] = GPU_CELL_EMPTY;
-                    pointer_updates.push(DirtyPointerUpdate {
-                        global_slot: base_slot + slot as u32,
-                        value: GPU_CELL_EMPTY,
-                    });
-                } else if sample.distance < -thresh {
-                    self.levels[l].grid.as_mut().unwrap()[slot] = GPU_CELL_SOLID;
-                    self.levels[l].solid_cells += 1;
-                    pointer_updates.push(DirtyPointerUpdate {
-                        global_slot: base_slot + slot as u32,
-                        value: GPU_CELL_SOLID,
-                    });
-                } else {
-                    // If atlas is full, evict the coarsest populated level > l so near-camera detail never starves
-                    if self.free_list.is_empty() {
-                        if let Some(evict_l) = (l + 1..CLIPMAP_LEVELS)
-                            .rev()
-                            .find(|&cl| self.levels[cl].allocated_bricks > 0)
-                        {
-                            self.clear_level(evict_l, &mut pointer_updates);
+                    // Fast coarse bounding-shell rejection before evaluating noise SDF
+                    let mut near_any_shell = false;
+                    let mut deep_solid = false;
+                    for b in &bodies {
+                        let d_sph = v3_len(v3_sub(center, b.pos)) - b.radius;
+                        let shell_margin = half_diag + b.max_h * 1.35;
+                        if d_sph < -shell_margin {
+                            deep_solid = true;
+                            break;
+                        }
+                        if d_sph.abs() <= shell_margin {
+                            near_any_shell = true;
                         }
                     }
-                    if let Some(brick_idx) = self.allocate_brick() {
-                        let encoded = brick_idx + GPU_CELL_BRICK_OFFSET;
-                        self.levels[l].grid.as_mut().unwrap()[slot] = encoded;
-                        self.levels[l].allocated_bricks += 1;
+
+                    if deep_solid {
+                        self.levels[l].grid.as_mut().unwrap()[slot] = GPU_CELL_SOLID;
+                        self.levels[l].solid_cells += 1;
                         pointer_updates.push(DirtyPointerUpdate {
                             global_slot: base_slot + slot as u32,
-                            value: encoded,
+                            value: GPU_CELL_SOLID,
                         });
-                        brick_jobs.push(DirtyBrickJob {
-                            level: l as u32,
-                            brick_index: brick_idx,
-                            cell_min_world: cell_min,
-                            voxel_spacing: s_l,
-                            brick_size: b_l,
-                            body_kind: sample.body_kind,
-                            body_index: sample.body_index,
+                        continue;
+                    }
+                    if !near_any_shell {
+                        self.levels[l].grid.as_mut().unwrap()[slot] = GPU_CELL_EMPTY;
+                        pointer_updates.push(DirtyPointerUpdate {
+                            global_slot: base_slot + slot as u32,
+                            value: GPU_CELL_EMPTY,
+                        });
+                        continue;
+                    }
+
+                    // Exact f64 SDF evaluation at brick center (conservative margin for steep terrain ridges)
+                    let sample = evaluate_solar_system_sdf(center, system, s_l);
+                    let thresh = half_diag * 1.45;
+                    if sample.distance > thresh {
+                        self.levels[l].grid.as_mut().unwrap()[slot] = GPU_CELL_EMPTY;
+                        pointer_updates.push(DirtyPointerUpdate {
+                            global_slot: base_slot + slot as u32,
+                            value: GPU_CELL_EMPTY,
+                        });
+                    } else if sample.distance < -thresh {
+                        self.levels[l].grid.as_mut().unwrap()[slot] = GPU_CELL_SOLID;
+                        self.levels[l].solid_cells += 1;
+                        pointer_updates.push(DirtyPointerUpdate {
+                            global_slot: base_slot + slot as u32,
+                            value: GPU_CELL_SOLID,
                         });
                     } else {
-                        break;
+                        // If atlas is full, evict the coarsest populated level > l so near-camera detail never starves
+                        if self.free_list.is_empty() {
+                            if let Some(evict_l) = (l + 1..CLIPMAP_LEVELS)
+                                .rev()
+                                .find(|&cl| self.levels[cl].allocated_bricks > 0)
+                            {
+                                self.clear_level(evict_l, &mut pointer_updates);
+                            }
+                        }
+                        if let Some(brick_idx) = self.allocate_brick() {
+                            let encoded = brick_idx + GPU_CELL_BRICK_OFFSET;
+                            self.levels[l].grid.as_mut().unwrap()[slot] = encoded;
+                            self.levels[l].allocated_bricks += 1;
+                            pointer_updates.push(DirtyPointerUpdate {
+                                global_slot: base_slot + slot as u32,
+                                value: encoded,
+                            });
+                            brick_jobs.push(DirtyBrickJob {
+                                level: l as u32,
+                                brick_index: brick_idx,
+                                cell_min_world: cell_min,
+                                voxel_spacing: s_l,
+                                brick_size: b_l,
+                                body_kind: sample.body_kind,
+                                body_index: sample.body_index,
+                            });
+                            lvl_bricks += 1;
+                        } else {
+                            break;
+                        }
                     }
                 }
-            }
 
-            self.levels[l].scan_cursor = cursor;
+                self.levels[l].scan_cursor = cursor;
+            }
         }
 
         #[cfg(feature = "debug_vis")]

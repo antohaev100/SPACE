@@ -209,7 +209,7 @@ fn eval_displacement_dbg(body: BodyGpu, p: vec3<f32>, d_sphere: f32, voxel_spaci
         return vec3<f32>(0.0, 0.0, 1.0);
     }
 
-    let min_wl = max(0.002, 2.0 * voxel_spacing);
+    let min_wl = max(0.002, 2.8 * voxel_spacing);
     let fade_upper = min_wl * 2.0;
     let radius = body.rel_pos_radius.w;
     let seed = body.meta_u32.x;
@@ -248,7 +248,7 @@ fn eval_displacement_dbg(body: BodyGpu, p: vec3<f32>, d_sphere: f32, voxel_spaci
         if ((f_oct + 4u) >= max_octs || wl < min_wl) {
             break;
         }
-        if (abs(d_sphere - total) > amp * 4.5) {
+        if (abs(d_sphere - total) > amp * 2.2) {
             break;
         }
         let fade = select(smoothstep(min_wl, fade_upper, wl), 1.0, disable_fade);
@@ -302,6 +302,18 @@ fn eval_target_body_dbg(kind: u32, idx: u32, p: vec3<f32>, voxel_spacing: f32) -
     return eval_body_sdf_dbg(body, p, voxel_spacing).x;
 }
 
+fn safe_normalize_or_dbg(g: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
+    let l2 = dot(g, g);
+    if (l2 > 1e-18) {
+        return g * inverseSqrt(l2);
+    }
+    let f2 = dot(fallback, fallback);
+    if (f2 > 1e-18) {
+        return fallback * inverseSqrt(f2);
+    }
+    return vec3<f32>(0.0, 1.0, 0.0);
+}
+
 fn estimate_normal_dbg(
     kind: u32,
     idx: u32,
@@ -314,16 +326,31 @@ fn estimate_normal_dbg(
     let k2 = vec3<f32>(-1.0, -1.0, 1.0);
     let k3 = vec3<f32>(-1.0, 1.0, -1.0);
     let k4 = vec3<f32>(1.0, 1.0, 1.0);
+    let body_center = select(moons[idx].rel_pos_radius.xyz, planets[idx].rel_pos_radius.xyz, kind == 1u);
+    let radial_fb = p - body_center;
 
     if (hit_brick_idx < ATLAS_MAX_BRICKS && hit_level < CLIPMAP_LEVELS) {
-        let s_l = level_metas[hit_level].rel_origin_voxel.w;
-        let h = s_l * 0.65;
-        let d1 = sample_level_or_exact_dbg(kind, idx, hit_level, p + k1 * h, s_l);
-        let d2 = sample_level_or_exact_dbg(kind, idx, hit_level, p + k2 * h, s_l);
-        let d3 = sample_level_or_exact_dbg(kind, idx, hit_level, p + k3 * h, s_l);
-        let d4 = sample_level_or_exact_dbg(kind, idx, hit_level, p + k4 * h, s_l);
-        let g = k1 * d1 + k2 * d2 + k3 * d3 + k4 * d4;
-        if (dot(g, g) > 1e-12) { return normalize(g); }
+        let lmeta = level_metas[hit_level];
+        let s_l = lmeta.rel_origin_voxel.w;
+        let b_l = s_l * 8.0;
+        let local_frac = fract((p - lmeta.rel_origin_voxel.xyz) / b_l);
+        let h_frac = 0.65 / 8.0;
+        if (all(local_frac > vec3<f32>(0.085)) && all(local_frac < vec3<f32>(0.915))) {
+            let d1 = sample_brick_sdf(hit_brick_idx, local_frac + k1 * h_frac, s_l);
+            let d2 = sample_brick_sdf(hit_brick_idx, local_frac + k2 * h_frac, s_l);
+            let d3 = sample_brick_sdf(hit_brick_idx, local_frac + k3 * h_frac, s_l);
+            let d4 = sample_brick_sdf(hit_brick_idx, local_frac + k4 * h_frac, s_l);
+            let g = k1 * d1 + k2 * d2 + k3 * d3 + k4 * d4;
+            if (dot(g, g) > 1e-12) { return normalize(g); }
+        } else {
+            let h = s_l * 0.65;
+            let d1 = sample_level_or_exact_dbg(kind, idx, hit_level, p + k1 * h, s_l);
+            let d2 = sample_level_or_exact_dbg(kind, idx, hit_level, p + k2 * h, s_l);
+            let d3 = sample_level_or_exact_dbg(kind, idx, hit_level, p + k3 * h, s_l);
+            let d4 = sample_level_or_exact_dbg(kind, idx, hit_level, p + k4 * h, s_l);
+            let g = k1 * d1 + k2 * d2 + k3 * d3 + k4 * d4;
+            if (dot(g, g) > 1e-12) { return normalize(g); }
+        }
     }
 
     let eps = max(0.0005, voxel_spacing * 0.45);
@@ -331,7 +358,7 @@ fn estimate_normal_dbg(
     let d2 = eval_target_body_dbg(kind, idx, p + k2 * eps, voxel_spacing);
     let d3 = eval_target_body_dbg(kind, idx, p + k3 * eps, voxel_spacing);
     let d4 = eval_target_body_dbg(kind, idx, p + k4 * eps, voxel_spacing);
-    return normalize(k1 * d1 + k2 * d2 + k3 * d3 + k4 * d4);
+    return safe_normalize_or_dbg(k1 * d1 + k2 * d2 + k3 * d3 + k4 * d4, radial_fb);
 }
 
 /// Returns vec2(shadow_factor, steps_taken).
@@ -690,17 +717,24 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (target_kind != 0u && t_enter < nearest_star_t && (allow_bricks || allow_analytical)) {
         var target_body: BodyGpu;
         if (target_kind == 1u) { target_body = planets[target_idx]; } else { target_body = moons[target_idx]; }
-        let max_shell = target_body.cam_frac_1m.w * 1.35;
+        let max_h = target_body.cam_frac_1m.w;
+        let max_shell = max_h * 1.35;
         var t = t_enter;
         var cost: u32 = 0u;
+        var last_d: f32 = 1e30;
+        var last_eps: f32 = 1.0;
+        var last_t: f32 = t_enter;
+        var last_brick_idx: u32 = 0xFFFFFFFFu;
+        var last_level: u32 = CLIPMAP_LEVELS;
+        var last_tier: u32 = 2u;
 
-        for (var iter: u32 = 0u; iter < 280u; iter = iter + 1u) {
-            if (cost >= 560u || t > t_exit || t > nearest_star_t) { break; }
+        for (var iter: u32 = 0u; iter < 320u; iter = iter + 1u) {
+            if (cost >= 760u || t > t_exit || t > nearest_star_t) { break; }
             primary_steps = primary_steps + 1u;
 
             let p = rd * t;
             let d_sph = precise_sphere_sdf(target_body, p);
-            if (d_sph > max_shell && dot(rd, normalize(p - target_body.rel_pos_radius.xyz)) > 0.0) {
+            if (d_sph > max_shell && dot(rd, p - target_body.rel_pos_radius.xyz) > 0.0) {
                 break;
             }
 
@@ -718,6 +752,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             while (k < CLIPMAP_LEVELS) {
                 let lmeta = level_metas[k];
                 let s_l = lmeta.rel_origin_voxel.w;
+                if (debug.forced_level < 0 && s_l > target_voxel * 1.65) {
+                    break;
+                }
                 let b_l = s_l * 8.0;
                 let grid_span = b_l * 32.0;
                 let rel = p - lmeta.rel_origin_voxel.xyz;
@@ -752,7 +789,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                             t_cur = t_cur + cell_exit_distance(local_in_cell, rd, b_l) + max(s_l * 0.05, 1e-4);
                             dda_skips = dda_skips + 1u;
                             cost = cost + 1u;
-                            if (t_cur > t_exit || cost >= 560u) {
+                            if (t_cur > t_exit || cost >= 760u) {
                                 break;
                             }
                         }
@@ -787,9 +824,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                             handled_by_clipmap = true;
                             break;
                         }
+                        last_d = d;
+                        last_eps = brick_eps;
+                        last_t = t;
+                        last_brick_idx = brick_idx;
+                        last_level = k;
+                        last_tier = 1u;
                         let local_in_cell = local_frac * b_l;
                         let max_cell_step = cell_exit_distance(local_in_cell, rd, b_l) + max(s_l * 0.05, 1e-4);
-                        let relax = select(0.58, 0.72, d > s_l * 1.2);
+                        let relax = select(0.62, 0.85, d > s_l * 1.1);
                         t = t + min(max(d * relax, brick_eps * 0.6), max_cell_step);
                         handled_by_clipmap = true;
                         break;
@@ -807,17 +850,36 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                     t = t + max(target_voxel * 4.0, 0.05);
                     continue;
                 }
-                cost = cost + 5u;
-                let d = eval_body_sdf_dbg(target_body, p, target_voxel).x;
-                if (d < eps) {
-                    hit_surface = true;
-                    hit_tier = 2u;
-                    t_hit = max(0.0, t + min(d, 0.0) * 0.55);
-                    break;
+                if (d_sph > max_h * 1.04) {
+                    cost = cost + 1u;
+                    t = t + max((d_sph - max_h) * 0.94, eps);
+                } else {
+                    cost = cost + 6u;
+                    let d = eval_body_sdf_dbg(target_body, p, target_voxel).x;
+                    if (d < eps) {
+                        hit_surface = true;
+                        hit_tier = 2u;
+                        t_hit = max(0.0, t + min(d, 0.0) * 0.55);
+                        break;
+                    }
+                    last_d = d;
+                    last_eps = eps;
+                    last_t = t;
+                    last_brick_idx = 0xFFFFFFFFu;
+                    last_level = CLIPMAP_LEVELS;
+                    last_tier = 2u;
+                    let relax = select(0.62, 0.88, d > eps * 8.0);
+                    t = t + max(d * relax, eps * 0.65);
                 }
-                let relax = select(0.55, 0.72, d > eps * 18.0);
-                t = t + max(d * relax, eps * 0.65);
             }
+        }
+
+        if (!hit_surface && cost >= 760u && last_d < last_eps * 5.0) {
+            hit_surface = true;
+            hit_tier = last_tier;
+            t_hit = last_t;
+            hit_brick_idx = last_brick_idx;
+            hit_level = last_level;
         }
     }
 
@@ -897,9 +959,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 let ndotl = max(dot(normal, light_dir), 0.0);
 
                 var sh_res = vec2<f32>(1.0, 0.0);
-                if (ndotl > 0.001) {
+                if (ndotl > 0.015) {
                     sh_res = trace_shadow_dbg(
-                        hit_p + normal * max(hit_voxel * 3.5, 0.01),
+                        hit_p + normal * max(hit_voxel * 4.0, 0.0015),
                         light_dir,
                         star_dist,
                         target_kind,

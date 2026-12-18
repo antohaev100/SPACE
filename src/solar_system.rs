@@ -606,7 +606,7 @@ pub fn evaluate_terrain_displacement(
         return 0.0;
     }
 
-    let min_wavelength = (2.0 * voxel_spacing).max(0.002);
+    let min_wavelength = (2.8 * voxel_spacing).max(0.002);
     let fade_upper = min_wavelength * 2.0;
 
     let mut total: f64 = 0.0;

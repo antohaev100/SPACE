@@ -146,7 +146,7 @@ fn evaluate_body_displacement(body: BodyGpu, p: vec3<f32>, d_sphere: f32, voxel_
         return 0.0;
     }
 
-    let min_wl = max(0.002, 2.0 * voxel_spacing);
+    let min_wl = max(0.002, 2.8 * voxel_spacing);
     let fade_upper = min_wl * 2.0;
     let radius = body.rel_pos_radius.w;
     let seed = body.meta_u32.x;
@@ -182,7 +182,7 @@ fn evaluate_body_displacement(body: BodyGpu, p: vec3<f32>, d_sphere: f32, voxel_
             break; // Early-stop octave clamping (Spec §3.2)
         }
         // Lipschitz early-out: skip fine octaves whose remaining tail sum cannot reach the surface
-        if (abs(d_sphere - total) > amp * 4.5) {
+        if (abs(d_sphere - total) > amp * 2.2) {
             break;
         }
         let fade = smoothstep(min_wl, fade_upper, wl);
