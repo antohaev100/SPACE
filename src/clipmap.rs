@@ -23,7 +23,7 @@ pub const GPU_CELL_BRICK_OFFSET: u32 = 3;
 
 pub const MAX_BRICKS_PER_FRAME: usize = 64;
 pub const MAX_POINTER_UPDATES_PER_FRAME: usize = 16_384;
-const MAX_CELL_CHECKS_PER_FRAME: usize = 6_144;
+const MAX_CELL_CHECKS_PER_FRAME: usize = 3_072;
 
 /// Voxel spacing s(L) = 0.001 * 2^L meters (Spec §2.2).
 #[inline]
@@ -453,42 +453,74 @@ impl ClipmapManager {
                 continue;
             }
 
-            // Toroidal slice invalidation: only free bricks in the thin slices that moved out of [new_origin..new_origin+32)
+            // Toroidal slice invalidation: only iterate moved slices (huge CPU win during fast flight)
             let base_slot = (l * GRID_SLOTS_PER_LEVEL) as u32;
             let mut freed_bricks = Vec::new();
             let mut freed_solid = 0u32;
 
             if let Some(grid) = self.levels[l].grid.as_mut() {
-                for lz in 0..GRID_DIM as i64 {
-                    let wz = old_origin[2] + lz;
-                    let z_out = wz < new_origin[2] || wz >= new_origin[2] + GRID_DIM as i64;
-                    let tz = toroidal_mod(wz);
-                    for ly in 0..GRID_DIM as i64 {
-                        let wy = old_origin[1] + ly;
-                        let y_out = wy < new_origin[1] || wy >= new_origin[1] + GRID_DIM as i64;
-                        let ty = toroidal_mod(wy);
-                        for lx in 0..GRID_DIM as i64 {
-                            let wx = old_origin[0] + lx;
-                            let x_out = wx < new_origin[0] || wx >= new_origin[0] + GRID_DIM as i64;
-                            if !(x_out || y_out || z_out) {
-                                continue;
+                let mut x_dirty = [false; GRID_DIM];
+                let mut y_dirty = [false; GRID_DIM];
+                let mut z_dirty = [false; GRID_DIM];
+                for i in 0..GRID_DIM as i64 {
+                    let wx = old_origin[0] + i;
+                    if wx < new_origin[0] || wx >= new_origin[0] + GRID_DIM as i64 {
+                        x_dirty[toroidal_mod(wx)] = true;
+                    }
+                    let wy = old_origin[1] + i;
+                    if wy < new_origin[1] || wy >= new_origin[1] + GRID_DIM as i64 {
+                        y_dirty[toroidal_mod(wy)] = true;
+                    }
+                    let wz = old_origin[2] + i;
+                    if wz < new_origin[2] || wz >= new_origin[2] + GRID_DIM as i64 {
+                        z_dirty[toroidal_mod(wz)] = true;
+                    }
+                }
+
+                for (tz, &z_out) in z_dirty.iter().enumerate() {
+                    let z_base = tz * GRID_DIM * GRID_DIM;
+                    for (ty, &y_out) in y_dirty.iter().enumerate() {
+                        let yz_base = z_base + ty * GRID_DIM;
+                        if z_out || y_out {
+                            for tx in 0..GRID_DIM {
+                                let slot = yz_base + tx;
+                                let prev = grid[slot];
+                                if prev != GPU_CELL_UNINIT {
+                                    if prev >= GPU_CELL_BRICK_OFFSET {
+                                        freed_bricks.push(prev - GPU_CELL_BRICK_OFFSET);
+                                    } else if prev == GPU_CELL_SOLID {
+                                        freed_solid += 1;
+                                    }
+                                    if pointer_updates.len() < MAX_POINTER_UPDATES_PER_FRAME {
+                                        pointer_updates.push(DirtyPointerUpdate {
+                                            global_slot: base_slot + slot as u32,
+                                            value: GPU_CELL_UNINIT,
+                                        });
+                                    }
+                                    grid[slot] = GPU_CELL_UNINIT;
+                                }
                             }
-                            let tx = toroidal_mod(wx);
-                            let slot = tz * GRID_DIM * GRID_DIM + ty * GRID_DIM + tx;
-                            let prev = grid[slot];
-                            if prev != GPU_CELL_UNINIT {
-                                if prev >= GPU_CELL_BRICK_OFFSET {
-                                    freed_bricks.push(prev - GPU_CELL_BRICK_OFFSET);
-                                } else if prev == GPU_CELL_SOLID {
-                                    freed_solid += 1;
+                        } else {
+                            for (tx, &x_out) in x_dirty.iter().enumerate() {
+                                if !x_out {
+                                    continue;
                                 }
-                                if pointer_updates.len() < MAX_POINTER_UPDATES_PER_FRAME {
-                                    pointer_updates.push(DirtyPointerUpdate {
-                                        global_slot: base_slot + slot as u32,
-                                        value: GPU_CELL_UNINIT,
-                                    });
+                                let slot = yz_base + tx;
+                                let prev = grid[slot];
+                                if prev != GPU_CELL_UNINIT {
+                                    if prev >= GPU_CELL_BRICK_OFFSET {
+                                        freed_bricks.push(prev - GPU_CELL_BRICK_OFFSET);
+                                    } else if prev == GPU_CELL_SOLID {
+                                        freed_solid += 1;
+                                    }
+                                    if pointer_updates.len() < MAX_POINTER_UPDATES_PER_FRAME {
+                                        pointer_updates.push(DirtyPointerUpdate {
+                                            global_slot: base_slot + slot as u32,
+                                            value: GPU_CELL_UNINIT,
+                                        });
+                                    }
+                                    grid[slot] = GPU_CELL_UNINIT;
                                 }
-                                grid[slot] = GPU_CELL_UNINIT;
                             }
                         }
                     }

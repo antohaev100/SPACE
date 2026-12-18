@@ -174,6 +174,9 @@ fn evaluate_body_displacement(body: BodyGpu, p: vec3<f32>, d_sphere: f32, voxel_
     var total: f32 = 0.0;
 
     // 4 planetary-scale macro octaves (continental basins -> mountain chains)
+    // Uses 4096m split on cam_cell_1m when near body so p never loses precision against 6,371km planet radius!
+    let macro_q = vec3<i32>(cam_cell.x >> 12u, cam_cell.y >> 12u, cam_cell.z >> 12u);
+    let macro_r = vec3<f32>(vec3<i32>(cam_cell.x & 4095, cam_cell.y & 4095, cam_cell.z & 4095)) + cam_frac_p;
     var wl: f32 = max(radius * 0.42, 16384.0);
     var amp: f32 = max_h * 0.55;
     for (var oct: u32 = 0u; oct < 4u; oct = oct + 1u) {
@@ -181,7 +184,16 @@ fn evaluate_body_displacement(body: BodyGpu, p: vec3<f32>, d_sphere: f32, voxel_
             return clamp(total, -max_h, max_h);
         }
         let fade = smoothstep(min_wl, fade_upper, wl);
-        let n = value_noise_split(vec3<i32>(0), local_macro / wl, seed + oct * 97u);
+        var n: f32;
+        if (use_split) {
+            let qf = vec3<f32>(macro_q) * (4096.0 / wl);
+            let q_fl = floor(qf);
+            let base_c = vec3<i32>(q_fl);
+            let local_f = (qf - q_fl) + (macro_r / wl);
+            n = value_noise_split(base_c, local_f, seed + oct * 97u);
+        } else {
+            n = value_noise_split(vec3<i32>(0), local_macro / wl, seed + oct * 97u);
+        }
         let shaped = (0.48 - abs(n)) * 1.75;
         total = total + shaped * amp * fade;
         wl = wl * 0.40;
