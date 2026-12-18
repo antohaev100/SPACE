@@ -473,6 +473,12 @@ fn scenario_priority_views(sc: DemoScenarioId) -> &'static [&'static str] {
             "mode_1_lod_level",
             "mode_4_primary_steps",
         ],
+        DemoScenarioId::SpaceToAntDescent => &[
+            "mode_1_lod_level",
+            "mode_3_tier_split",
+            "mode_4_primary_steps",
+            "mode_8_normals",
+        ],
     }
 }
 
@@ -957,8 +963,7 @@ fn run_visual_pass(
     fs::create_dir_all(&sc_dir).map_err(|e| format!("Failed creating {}: {e}", sc_dir.display()))?;
 
     for tick in 0..total {
-        sc.drive_input(tick, &mut input);
-        state.step(&mut input, fixed_dt, system);
+        sc.step_scenario(tick, fixed_dt, &mut state, &mut input, system);
         debug_state.frame_index = debug_state.frame_index.wrapping_add(1);
         let update = clipmap.update_with_forced_level(
             state.position,
@@ -1084,8 +1089,7 @@ fn run_debug_pass(
     let mut invalid_normal_max = 0.0f32;
 
     for tick in 0..=max_tick {
-        sc.drive_input(tick, &mut input);
-        state.step(&mut input, fixed_dt, system);
+        sc.step_scenario(tick, fixed_dt, &mut state, &mut input, system);
         sim_dbg.frame_index = sim_dbg.frame_index.wrapping_add(1);
         let update = clipmap.update_with_forced_level(
             state.position,
@@ -1231,8 +1235,7 @@ fn main() {
         while bench.active {
             let t_frame0 = now_ms();
             let t_phys0 = now_ms();
-            bench.drive_input(&mut input);
-            state.step(&mut input, fixed_dt, &system);
+            bench.step_active(fixed_dt, &mut state, &mut input, &system);
             let t_phys1 = now_ms();
 
             debug_state.frame_index = debug_state.frame_index.wrapping_add(1);

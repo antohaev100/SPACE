@@ -159,10 +159,9 @@ mod wasm_app {
             let t1_phys = perf_now_ms();
 
             #[cfg(feature = "debug_vis")]
-            if self.bench.active {
-                self.bench.drive_input(&mut self.input);
-            }
-
+            self.bench
+                .step_active(dt, &mut self.state, &mut self.input, &self.system);
+            #[cfg(not(feature = "debug_vis"))]
             self.state.step(&mut self.input, dt, &self.system);
             #[cfg(feature = "debug_vis")]
             let t2_clip = perf_now_ms();

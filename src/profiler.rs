@@ -176,7 +176,7 @@ impl Default for FrameProfiler {
     }
 }
 
-// --- Deterministic 8-Scenario Look & Flight Suite (Test_spec.md §3) ---
+// --- Deterministic 9-Scenario Look, Flight & Descent Suite (Test_spec.md §3) ---
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum DemoScenarioId {
@@ -188,9 +188,10 @@ pub enum DemoScenarioId {
     PlanetFlyLowSlow,
     PlanetFlyLowFast,
     PlanetFlyHighFast,
+    SpaceToAntDescent,
 }
 
-pub const ALL_SCENARIOS: [DemoScenarioId; 8] = [
+pub const ALL_SCENARIOS: [DemoScenarioId; 9] = [
     DemoScenarioId::SpaceLook,
     DemoScenarioId::PlanetLookAnt,
     DemoScenarioId::PlanetLookSurface,
@@ -199,6 +200,7 @@ pub const ALL_SCENARIOS: [DemoScenarioId; 8] = [
     DemoScenarioId::PlanetFlyLowSlow,
     DemoScenarioId::PlanetFlyLowFast,
     DemoScenarioId::PlanetFlyHighFast,
+    DemoScenarioId::SpaceToAntDescent,
 ];
 
 impl DemoScenarioId {
@@ -212,6 +214,7 @@ impl DemoScenarioId {
             Self::PlanetFlyLowSlow => "06_planet_fly_low_slow",
             Self::PlanetFlyLowFast => "07_planet_fly_low_fast",
             Self::PlanetFlyHighFast => "08_planet_fly_high_fast",
+            Self::SpaceToAntDescent => "09_space_to_ant_descent",
         }
     }
 
@@ -225,6 +228,7 @@ impl DemoScenarioId {
             Self::PlanetFlyLowSlow => "6. Planet Fly: Low & Slow (4x)",
             Self::PlanetFlyLowFast => "7. Planet Fly: Low & Fast (32x)",
             Self::PlanetFlyHighFast => "8. Planet Fly: High & Fast (256x)",
+            Self::SpaceToAntDescent => "9. Descent: Space to Ant (4mm)",
         }
     }
 
@@ -238,6 +242,7 @@ impl DemoScenarioId {
             Self::PlanetFlyLowSlow => 25,
             Self::PlanetFlyLowFast => 20,
             Self::PlanetFlyHighFast => 20,
+            Self::SpaceToAntDescent => 4,
         }
     }
 
@@ -251,6 +256,7 @@ impl DemoScenarioId {
             Self::PlanetFlyLowSlow => 45,
             Self::PlanetFlyLowFast => 45,
             Self::PlanetFlyHighFast => 45,
+            Self::SpaceToAntDescent => 76,
         }
     }
 
@@ -262,7 +268,10 @@ impl DemoScenarioId {
     pub fn visual_keyframe_ticks(self) -> Vec<u32> {
         let warm = self.warmup_frames();
         let meas = self.measure_frames().max(1);
-        let count = 8u32.min(meas);
+        let count = match self {
+            Self::SpaceToAntDescent => 12u32.min(meas),
+            _ => 8u32.min(meas),
+        };
         (0..count)
             .map(|i| {
                 if count <= 1 {
@@ -334,6 +343,9 @@ impl DemoScenarioId {
             Self::PlanetFlyHighFast => {
                 setup_planet_altitude_pose(system, state, 0.02, 200.0, 256.0, -0.32);
             }
+            Self::SpaceToAntDescent => {
+                apply_space_to_ant_descent_pose(system, state, 0, self.total_frames());
+            }
         }
         clipmap.reset_all();
     }
@@ -382,6 +394,25 @@ impl DemoScenarioId {
             Self::PlanetFlyLowSlow | Self::PlanetFlyLowFast | Self::PlanetFlyHighFast => {
                 input.forward = true;
             }
+            Self::SpaceToAntDescent => {}
+        }
+    }
+
+    /// Advances simulation for a single tick (uses scripted log-altitude trajectory for SpaceToAntDescent).
+    pub fn step_scenario(
+        self,
+        tick: u32,
+        dt: f64,
+        state: &mut EngineState,
+        input: &mut InputState,
+        system: &SolarSystem,
+    ) {
+        if self == Self::SpaceToAntDescent {
+            input.clear_keys();
+            apply_space_to_ant_descent_pose(system, state, tick, self.total_frames());
+        } else {
+            self.drive_input(tick, input);
+            state.step(input, dt, system);
         }
     }
 }
@@ -468,14 +499,14 @@ pub struct BenchmarkSuiteReport {
     pub scenarios: Vec<ScenarioReport>,
 }
 
-fn setup_ant_scale_pose(system: &SolarSystem, state: &mut EngineState) {
+/// Binary-searches the exact 1mm sunlit terrain point on the habitable planet.
+fn find_ant_surface_target(system: &SolarSystem) -> (crate::solar_system::Vec3, crate::solar_system::Vec3, crate::solar_system::Vec3) {
     let base = planet_surface_spawn(system);
     let planet = &system.planets[1.min(system.planets.len() - 1)];
     let star = &system.stars[0];
     let radial_up = v3_norm(v3_sub(base.position, planet.position));
     let sun_dir = v3_norm(v3_sub(star.position, planet.position));
 
-    // Binary search exact terrain height along radial_up at 1mm voxel spacing
     let mut lo = planet.radius - planet.max_terrain_height * 1.1;
     let mut hi = planet.radius + planet.max_terrain_height * 1.25;
     for _ in 0..42 {
@@ -487,15 +518,21 @@ fn setup_ant_scale_pose(system: &SolarSystem, state: &mut EngineState) {
             lo = mid;
         }
     }
-    let mut pos = v3_add(planet.position, v3_scale(radial_up, hi + 0.05));
+    let mut surface_pos = v3_add(planet.position, v3_scale(radial_up, hi));
     for _ in 0..6 {
-        let d = evaluate_solar_system_sdf(pos, system, 0.001).distance;
-        if (0.03..=0.09).contains(&d) {
+        let d = evaluate_solar_system_sdf(surface_pos, system, 0.001).distance;
+        if d.abs() <= 0.002 {
             break;
         }
-        pos = v3_add(pos, v3_scale(radial_up, 0.045 - d));
+        surface_pos = v3_add(surface_pos, v3_scale(radial_up, -d));
     }
     let horiz_sun = v3_norm(v3_sub(sun_dir, v3_scale(radial_up, v3_dot(sun_dir, radial_up))));
+    (surface_pos, radial_up, horiz_sun)
+}
+
+fn setup_ant_scale_pose(system: &SolarSystem, state: &mut EngineState) {
+    let (surface_pos, radial_up, horiz_sun) = find_ant_surface_target(system);
+    let pos = v3_add(surface_pos, v3_scale(radial_up, 0.05));
     let look_dir = v3_norm(v3_add(v3_scale(horiz_sun, 0.90), v3_scale(radial_up, -0.38)));
 
     state.position = pos;
@@ -507,6 +544,45 @@ fn setup_ant_scale_pose(system: &SolarSystem, state: &mut EngineState) {
     state.nav_frame = detect_nav_frame(pos, system, NavFrame::Space);
     state.planet_aligned = true;
     state.last_horiz_fwd = quat_basis(state.orientation).forward;
+}
+
+/// Exponentially descends from deep space (2.8 * R) all the way down to 4mm ant-scale (+5cm).
+fn apply_space_to_ant_descent_pose(
+    system: &SolarSystem,
+    state: &mut EngineState,
+    tick: u32,
+    total_ticks: u32,
+) {
+    let planet = &system.planets[1.min(system.planets.len() - 1)];
+    let (surface_pos, radial_up, horiz_sun) = find_ant_surface_target(system);
+
+    let h_start = planet.radius * 2.8;
+    let h_end = 0.05;
+    let denom = total_ticks.saturating_sub(1).max(1) as f64;
+    let u = (tick as f64 / denom).clamp(0.0, 1.0);
+    let h = h_start * (h_end / h_start).powf(u);
+    let pos = v3_add(surface_pos, v3_scale(radial_up, h));
+
+    // Smoothly pitch up from looking straight at the planet in space to viewing the ant-scale horizon
+    let t_tilt = ((u - 0.55) / 0.45).clamp(0.0, 1.0);
+    let tilt_smooth = t_tilt * t_tilt * (3.0 - 2.0 * t_tilt);
+    let look_space = v3_norm(v3_add(v3_scale(radial_up, -0.96), v3_scale(horiz_sun, 0.28)));
+    let look_ant = v3_norm(v3_add(v3_scale(horiz_sun, 0.90), v3_scale(radial_up, -0.38)));
+    let look_dir = v3_norm(v3_add(
+        v3_scale(look_space, 1.0 - tilt_smooth),
+        v3_scale(look_ant, tilt_smooth),
+    ));
+
+    state.position = pos;
+    state.orientation = quat_look_at(look_dir, radial_up);
+    state.player_scale = (h * 0.12).clamp(0.004, 1.5e6);
+    state.speed_multiplier = 1.0;
+    state.hold_duration = 0.0;
+    state.velocity = v3_scale(radial_up, -(h * 0.22 * 60.0));
+    state.nav_frame = detect_nav_frame(pos, system, state.nav_frame);
+    state.planet_aligned = matches!(state.nav_frame, NavFrame::Planet { .. });
+    state.last_horiz_fwd = horiz_sun;
+    state.surface_distance = h;
 }
 
 fn setup_planet_height_m_pose(
@@ -659,13 +735,25 @@ impl BenchmarkRunner {
         self.queue[self.current_idx].setup(state, system, clipmap);
     }
 
-    /// Generates deterministic synthetic movement/look input for the active demo scenario.
-    pub fn drive_input(&self, input: &mut InputState) {
-        input.clear_keys();
+    /// Steps the active benchmark scenario (both scripted poses and normal input).
+    pub fn step_active(
+        &self,
+        dt: f64,
+        state: &mut EngineState,
+        input: &mut InputState,
+        system: &SolarSystem,
+    ) {
         if !self.active {
+            state.step(input, dt, system);
             return;
         }
-        self.queue[self.current_idx].drive_input(self.frame_in_scenario, input);
+        self.queue[self.current_idx].step_scenario(
+            self.frame_in_scenario,
+            dt,
+            state,
+            input,
+            system,
+        );
     }
 
     /// Records one completed frame's timings and advances to the next scenario when done.
@@ -883,8 +971,11 @@ mod tests {
         let mut finished = false;
         let mut inp = InputState::default();
         for _ in 0..200 {
-            runner.drive_input(&mut inp);
-            st.step(&mut inp, 0.016, &sys);
+            let (sc, _) = (
+                DemoScenarioId::SpaceToAntDescent,
+                runner.step_active(0.016, &mut st, &mut inp, &sys),
+            );
+            let _ = sc;
             let t = FrameTimings {
                 frame_dt_ms: 16.6,
                 cpu_physics_ms: 0.4,

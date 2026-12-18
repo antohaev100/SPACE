@@ -56,6 +56,7 @@ Organized into three axes covering `16+` orders of magnitude: **looking around i
 | `06_planet_fly_low_slow` | **Planet Flight:** Low & slow | `+20 m` above surface, `1 m` scale, `4×` speed | Straight constant-altitude great-circle flight (`NavFrame::Planet` forward). | Fine `L08–L10` brick streaming, smooth toroidal scrolling, zero shading/LOD pops. | Start, mid-flight ridge crossing, end. |
 | `07_planet_fly_low_fast` | **Planet Flight:** Low & fast | `+80 m` above surface, `2 m` scale, `32×` speed | High-speed great-circle skim across terrain toward horizon. | Aggressive `clipmap_scroll`, LRU eviction (`bricks_freed`), `p99` frame-time spikes. | Pre-wrap, toroidal wrap tick, post-wrap. |
 | `08_planet_fly_high_fast` | **Planet Flight:** High & fast | `0.02 * R`, `200 m` scale, `256×` speed | Fast high-altitude great-circle cruise over continents and canyons. | Coarse-level (`L13–L16`) streaming throughput, horizon LOD transitions, analytical fallback. | `0.02 R` canyon cruise, horizon sweep, wrap tick. |
+| `09_space_to_ant_descent` | **Descent:** Space to Ant | `2.8 * R` → `+5 cm` (`4 mm` scale) | Exponential descent from deep space looking at planet down to `4 mm` ant-scale ground. | Full 54-level cascade (`L24` → `L00`), `Space`→`Planet` frame switch, scale & LOD streaming. | 12 frames (`4×3` grid) across space, orbit, ridges, ground, `4 mm` grit. |
 
 ---
 
@@ -206,6 +207,7 @@ Each scenario captures `2–3` frozen moments across its priority views into `de
 | `06_planet_fly_low_slow` | Start; ridge crossing; settled | `mode_1_lod_level`, `mode_8_normals`, `mode_10_brick_error` | Fine brick streaming stalls, normal/shading pops |
 | `07_planet_fly_low_fast` | Pre-wrap; toroidal wrap; post-wrap | `ovl_clipmap_grid`, `mode_1_lod_level`, `mode_6_dda_skips`, `mode_3_tier_split` | Toroidal wrap seams, evicted-level holes, DDA stalls |
 | `08_planet_fly_high_fast` | Canyon cruise; horizon; wrap tick | `ovl_clipmap_grid`, `mode_1_lod_level`, `mode_4_primary_steps` | High-speed coarse streaming gaps, horizon step cap |
+| `09_space_to_ant_descent` | Space (`2.8 R`); mid-descent; ant (`5 cm`) | `mode_1_lod_level`, `mode_3_tier_split`, `mode_4_primary_steps`, `mode_8_normals` | Continuous multi-scale LOD cascade, `Space`→`Planet` switch, surface approach |
 
 ---
 
