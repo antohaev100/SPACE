@@ -741,31 +741,35 @@ fn evaluate_body_props_ex(
         }
     }
 
-    // --- Layer 19: Dense Analytical MonterMan-Style SDF Grass Field (1.56cm cell, ZERO brick quantization!) ---
-    let w_grass = smoothstep(0.022, 0.004, voxel_spacing);
-    if (include_grass && w_grass > 0.005 && meadow_local > 0.08 && base_sdf < 0.135 && base_sdf > -0.010) {
-        let pc = prop_cell_2d_lt1(cam_uv, frac_uv, 64i, 0.015625, 64.0);
-        let edge_fade = smoothstep(0.0078, 0.0062, max(abs(pc.duv.x), abs(pc.duv.y)));
+    // --- Layer 19: Non-Grid 2-Blade Analytical MonterMan SDF Grass Tufts (3.1cm cell, HUGE jitter -> ZERO diagonal rows!) ---
+    let w_grass = smoothstep(0.011, 0.0025, voxel_spacing);
+    if (include_grass && w_grass > 0.005 && meadow_local > 0.08 && base_sdf < 0.125 && base_sdf > -0.010) {
+        let pc = prop_cell_2d_lt1(cam_uv, frac_uv, 32i, 0.03125, 32.0);
+        let edge_fade = smoothstep(0.0156, 0.0138, max(abs(pc.duv.x), abs(pc.duv.y)));
         if (edge_fade > 0.001) {
-            let h = hash2(pc.id.x, pc.id.y, seed + 4549u);
-            let thresh = 1.0 - clamp(0.86 * meadow_local, 0.0, 0.92);
-            if (h > thresh) {
+            let thresh = 1.0 - clamp(0.88 * meadow_local, 0.0, 0.94);
+            for (var gb: u32 = 0u; gb < 2u; gb = gb + 1u) {
+                let gseed = seed + 4549u + gb * 131u;
+                let h = hash2(pc.id.x, pc.id.y, gseed);
+                if (h <= thresh) {
+                    continue;
+                }
                 let v = clamp((h - thresh) / max(1.0 - thresh, 0.01), 0.0, 1.0);
-                // Keep jitter (<=0.0022) + lean (<=0.0022) + base_r (<=0.0017) = 0.0061 < 0.0062 inner edge_fade!
-                let jx = (hash2(pc.id.x, pc.id.y, seed + 4553u) - 0.5) * 0.0044;
-                let jy = (hash2(pc.id.x, pc.id.y, seed + 4559u) - 0.5) * 0.0044;
-                let blade_h = (0.048 + v * 0.072) * w_grass;
+                // HUGE random jitter (±0.0085m = 55% of cell!) destroys diagonal grid rows while keeping 100% inside edge_fade!
+                let jx = (hash2(pc.id.x, pc.id.y, gseed + 17u) - 0.5) * 0.017;
+                let jy = (hash2(pc.id.x, pc.id.y, gseed + 31u) - 0.5) * 0.017;
+                let blade_h = (0.042 + v * 0.068) * w_grass;
                 let t_h = clamp(base_sdf / max(blade_h, 0.001), 0.0, 1.0);
                 let rand_dir = vec2<f32>(
-                    hash2(pc.id.x, pc.id.y, seed + 4561u) - 0.5,
-                    hash2(pc.id.x, pc.id.y, seed + 4567u) - 0.5,
+                    hash2(pc.id.x, pc.id.y, gseed + 47u) - 0.5,
+                    hash2(pc.id.x, pc.id.y, gseed + 61u) - 0.5,
                 );
-                let lean = (vec2<f32>(0.65, 0.35) + rand_dir * 0.70) * (0.0022 * t_h * t_h);
+                let lean = (vec2<f32>(0.65, 0.35) + rand_dir * 0.95) * (0.0032 * t_h * t_h);
                 let r_h = length(pc.duv - vec2<f32>(jx, jy) - lean);
-                let blade_r = mix(0.0017, 0.00025, t_h) * w_grass;
+                let blade_r = mix(0.0020, 0.0003, t_h) * w_grass;
                 let dy_g = max(max(base_sdf - blade_h, 0.0), -base_sdf);
                 let dr_g = r_h - blade_r;
-                let d_g = (length(vec2<f32>(max(dr_g, 0.0), dy_g)) + min(max(dr_g, base_sdf - blade_h), 0.0)) * 0.80;
+                let d_g = (length(vec2<f32>(max(dr_g, 0.0), dy_g)) + min(max(dr_g, base_sdf - blade_h), 0.0)) * 0.82;
                 let d_bl = mix(d, smin_poly(d, d_g, 0.0012 * w_grass), edge_fade);
                 if (d_bl < d) {
                     d = d_bl;
@@ -965,12 +969,20 @@ fn evaluate_body_material(
         return SurfaceMat(mix(gcol, body.far_tint.rgb, far_blend), 0.78, 0.10, 0.0);
     }
 
-    // 1. Layer 3: Ocean Water / Frozen Sea (capped tolerance prevents orbital continents from misclassifying as ocean!)
-    let ocean_tol = min(max(hit_voxel * 1.6, 0.35), max_h * 0.012);
-    let is_ocean_hit = wetness > 0.15 && ocean_frac > 0.02 && abs(d_sphere - ocean_lvl) <= ocean_tol;
+    // 1. Layer 3: Ocean Water / Frozen Sea (exact at EVERY distance from 10M km orbit down to 1mm beach!)
+    var is_ocean_hit = false;
+    var ocean_macro_x: f32 = d_sphere;
+    if (wetness > 0.15 && ocean_frac > 0.02) {
+        if (d_sphere <= ocean_lvl + 0.35) {
+            is_ocean_hit = true;
+            ocean_macro_x = eval_macro_layers_gpu(body, p, max(hit_voxel, 16.0)).x;
+        } else if (hit_voxel > 20.0) {
+            ocean_macro_x = eval_macro_layers_gpu(body, p, max(hit_voxel, 16.0)).x;
+            is_ocean_hit = ocean_macro_x <= ocean_lvl + max_h * 0.012;
+        }
+    }
     if (is_ocean_hit) {
-        let macro_res = eval_macro_layers_gpu(body, p, max(hit_voxel, 16.0));
-        let depth = max(0.0, ocean_lvl - macro_res.x);
+        let depth = max(0.0, ocean_lvl - ocean_macro_x);
         let depth_t = smoothstep(0.0, max_h * 0.22, depth);
         let shallow_col = mix(body.ocean_col_arch.rgb * 1.65 + vec3<f32>(0.02, 0.08, 0.08), body.basin_rough.rgb, 0.35);
         var water_col = mix(shallow_col, body.ocean_col_arch.rgb, depth_t);

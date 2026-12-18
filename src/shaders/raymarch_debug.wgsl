@@ -875,8 +875,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         var prev_was_analytic = false;
         var air_clearance: f32 = 0.0;
 
-        for (var iter: u32 = 0u; iter < 280u; iter = iter + 1u) {
-            if (cost >= 560u || t > t_exit || t > nearest_star_t) { break; }
+        for (var iter: u32 = 0u; iter < 300u; iter = iter + 1u) {
+            if (cost >= 720u || t > t_exit || t > nearest_star_t) { break; }
             primary_steps = primary_steps + 1u;
 
             let p = rd * t;
@@ -937,7 +937,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                             t_cur = t_cur + cell_exit_distance(local_in_cell, rd, b_l) + max(s_l * 0.05, 1e-4);
                             dda_skips = dda_skips + 1u;
                             cost = cost + 1u;
-                            if (t_cur > t_exit || cost >= 560u) {
+                            if (t_cur > t_exit || cost >= 720u) {
                                 break;
                             }
                         }
@@ -962,7 +962,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                             let brick_idx = ptr - GPU_CELL_BRICK_OFFSET;
                             let local_frac = (rel - vec3<f32>(cell) * b_l) / b_l;
                             let d = sample_brick_sdf(brick_idx, local_frac, s_l);
-                            if (debug.forced_level < 0 && target_voxel < 0.022 && d < 0.145 && target_body.biome_params.y > 0.05 && cost < 420u) {
+                            if (debug.forced_level < 0 && t < 6.0 && target_voxel < 0.011 && d < 0.13 && target_body.biome_params.y > 0.05 && cost < 180u) {
                                 break;
                             }
                             let brick_eps = max(eps * 0.45, s_l * 0.04);
@@ -1020,7 +1020,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                     cost = cost + 6u;
                     let eval_voxel = max(target_voxel, select(0.0, air_clearance * 0.08, air_clearance > 4.0));
                     var d: f32;
-                    if (cost >= 420u) {
+                    if (cost >= 280u) {
                         d = eval_target_terrain_only_dbg(target_kind, target_idx, p, eval_voxel);
                     } else {
                         d = eval_body_sdf_dbg(target_body, p, eval_voxel).x;
@@ -1282,9 +1282,17 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let slope = clamp(1.0 - max(dot(normal, r_up), 0.0), 0.0, 1.0);
             let alt_rel = (d_sph - ocean_lvl) / max_h;
             let lat = abs(r_up.y);
+            var is_oc_dbg = false;
+            if (wetness > 0.15 && ocean_frac > 0.02) {
+                if (d_sph <= ocean_lvl + 0.35) {
+                    is_oc_dbg = true;
+                } else if (hit_voxel > 20.0) {
+                    is_oc_dbg = eval_macro_layers_gpu(body, hit_p, max(hit_voxel, 16.0)).x <= ocean_lvl + max_h * 0.012;
+                }
+            }
             if (body.meta_u32.w == 5u) {
                 out_col = vec3<f32>(0.42, 0.28, 0.88);
-            } else if (wetness > 0.15 && ocean_frac > 0.02 && abs(d_sph - ocean_lvl) <= min(max(hit_voxel * 1.6, 0.35), max_h * 0.012)) {
+            } else if (is_oc_dbg) {
                 out_col = vec3<f32>(0.06, 0.16, 0.42); // Ocean
             } else if (d_sph < ocean_lvl + max_h * 0.008) {
                 out_col = vec3<f32>(0.48, 0.26, 0.18); // Dry Ocean Basin

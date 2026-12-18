@@ -1098,7 +1098,6 @@ fn apply_procgen_trees_rocks_pose(
     // Reconstruct exact world-space position on the planet surface matching sdf.wgsl cube-face coordinates
     let surf_r = crate::solar_system::v3_len(rel_surf);
     let mut tree_rel = rel_surf;
-    let mut tree_base = surf_pos;
     for _ in 0..8 {
         match face {
             0 => {
@@ -1120,8 +1119,8 @@ fn apply_procgen_trees_rocks_pose(
                 tree_rel[2] = if rel_surf[2] >= 0.0 { rem } else { -rem };
             }
         }
-        tree_base = v3_add(planet.position, tree_rel);
-        let d = evaluate_solar_system_sdf(tree_base, system, 0.05).distance;
+        let cand_base = v3_add(planet.position, tree_rel);
+        let d = evaluate_solar_system_sdf(cand_base, system, 0.05).distance;
         if d.abs() < 0.02 {
             break;
         }
@@ -1129,7 +1128,7 @@ fn apply_procgen_trees_rocks_pose(
         tree_rel = v3_add(tree_rel, v3_scale(u_dir, -d));
     }
     let tree_up = v3_norm(tree_rel);
-    tree_base = v3_add(planet.position, tree_rel);
+    let tree_base = v3_add(planet.position, tree_rel);
 
     let u = if tick < warmup {
         0.0
@@ -1139,17 +1138,17 @@ fn apply_procgen_trees_rocks_pose(
     let horiz_sun = v3_norm(v3_sub(sun_dir, v3_scale(tree_up, v3_dot(sun_dir, tree_up))));
     let side = v3_norm(v3_cross(tree_up, horiz_sun));
 
-    // Approach dead-center on the tree from 18 m -> 5.0 m so trunk, radiating branches, foliage & boulders fill the frame!
-    let dist = 18.0 * (5.0 / 18.0_f64).powf(u);
-    let ang = -0.35 + u * 0.90;
+    // Approach dead-center on the tree from 15.5 m -> 7.2 m (never clips trunk!) so branches & canopy shine across all frames!
+    let dist = 15.5 * (7.2 / 15.5_f64).powf(u);
+    let ang = -0.30 + u * 0.75;
     let cam_dir = v3_norm(v3_add(v3_scale(horiz_sun, ang.cos()), v3_scale(side, ang.sin())));
-    let cam_h = 3.8 * (1.0 - u) + 2.0 * u;
+    let cam_h = 3.8 * (1.0 - u) + 2.4 * u;
     let mut pos = v3_add(v3_add(tree_base, v3_scale(cam_dir, dist)), v3_scale(tree_up, cam_h));
     let ground_d = evaluate_solar_system_sdf(pos, system, 0.05).distance;
-    if ground_d < 1.2 {
-        pos = v3_add(pos, v3_scale(tree_up, 1.2 - ground_d));
+    if ground_d < 1.4 {
+        pos = v3_add(pos, v3_scale(tree_up, 1.4 - ground_d));
     }
-    let look_target = v3_add(tree_base, v3_scale(tree_up, 3.3));
+    let look_target = v3_add(tree_base, v3_scale(tree_up, 3.2));
     let look_dir = v3_norm(v3_sub(look_target, pos));
 
     state.position = pos;
@@ -1181,7 +1180,7 @@ fn apply_procgen_micro_ground_pose(
     } else {
         ((tick - warmup) as f64 / measure.saturating_sub(1).max(1) as f64).clamp(0.0, 1.0)
     };
-    let h = 1.80 * (0.11 / 1.80_f64).powf(u);
+    let h = 1.80 * (0.16 / 1.80_f64).powf(u);
     let drift = u * 0.45;
     let base_pt = v3_add(surf_pos, v3_scale(side, drift));
     let d_base = evaluate_solar_system_sdf(base_pt, system, 0.002).distance;

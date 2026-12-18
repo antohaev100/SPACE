@@ -622,8 +622,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         var prev_was_analytic = false;
         var air_clearance: f32 = 0.0;
 
-        for (var iter: u32 = 0u; iter < 280u; iter = iter + 1u) {
-            if (cost >= 560u || t > t_limit) {
+        for (var iter: u32 = 0u; iter < 300u; iter = iter + 1u) {
+            if (cost >= 720u || t > t_limit) {
                 break;
             }
             let p = rd * t;
@@ -675,7 +675,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                             let local_in_cell = rel_c - vec3<f32>(cell_c) * b_l;
                             t_cur = t_cur + cell_exit_distance(local_in_cell, rd, b_l) + max(s_l * 0.05, 1e-4);
                             cost = cost + 1u;
-                            if (t_cur > t_limit || cost >= 560u) {
+                            if (t_cur > t_limit || cost >= 720u) {
                                 break;
                             }
                         }
@@ -698,9 +698,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                             let brick_idx = ptr - GPU_CELL_BRICK_OFFSET;
                             let local_frac = (rel - vec3<f32>(cell) * b_l) / b_l;
                             let d = sample_brick_sdf(brick_idx, local_frac, s_l);
-                            // Inside the 14.5cm grass hull near camera on vegetated worlds, hand off to exact analytical SDF
-                            // so razor-thin curved grass blades are NEVER quantized/chopped by 8-bit bricks!
-                            if (target_voxel < 0.022 && d < 0.145 && body_flora > 0.05 && cost < 420u) {
+                            // Inside the 13cm grass hull within 6m of camera on vegetated worlds, hand off to exact analytical SDF
+                            // (capped at cost < 180 so grazing ridge rays NEVER run out of budget before hitting distant hills!)
+                            if (t < 6.0 && target_voxel < 0.011 && d < 0.13 && body_flora > 0.05 && cost < 180u) {
                                 break;
                             }
                             let brick_eps = max(eps * 0.45, s_l * 0.04);
@@ -751,9 +751,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 } else {
                     cost = cost + 6u;
                     let eval_voxel = max(target_voxel, select(0.0, air_clearance * 0.08, air_clearance > 4.0));
-                    // Drop fine props once >75% of budget is spent so grazing ridge rays NEVER die in mid-air (fixes silhouette blue crack!)
+                    // Drop fine props once >40% of budget is spent so grazing ridge rays NEVER die mid-air before hitting background hills!
                     var d: f32;
-                    if (cost >= 420u) {
+                    if (cost >= 280u) {
                         d = eval_target_terrain_only(best_kind, best_idx, p, eval_voxel);
                     } else {
                         d = eval_target_body_at_sph(best_kind, best_idx, p, sph_pair, eval_voxel);
