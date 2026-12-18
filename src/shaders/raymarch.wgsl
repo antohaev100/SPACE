@@ -420,20 +420,20 @@ fn apply_atmosphere_body(
         sunset_acc = sunset_acc + d_alt * sunset;
     }
 
-    // Scale optical depth smoothly relative to scale height so surface skies & orbital rims both look crisp
-    let norm_opt = (optical * dt / max(h_scale * 2.6, 1.0)) * dens;
+    // Scale optical depth smoothly relative to scale height so foreground stays crisp & distant hills fade into sky
+    let norm_opt = (optical * dt / max(h_scale * 3.4, 1.0)) * dens;
     let sun_frac = sun_acc / max(optical, 1e-5);
     let sunset_frac = sunset_acc / max(optical, 1e-5);
 
     let mu = max(dot(rd, star_dir), 0.0);
-    let mie = pow(mu, 10.0) * 0.55 + pow(mu, 48.0) * 0.85;
+    let mie = pow(mu, 10.0) * 0.48 + pow(mu, 48.0) * 0.80;
     let atmo_rgb = b.atmo_col_dens.rgb;
     let sunset_rgb = vec3<f32>(0.95, 0.44, 0.18);
     let sky_tint = mix(atmo_rgb, sunset_rgb, clamp(sunset_frac * 0.62, 0.0, 0.65));
 
-    let scatter_amt = 1.0 - exp(-norm_opt * 1.05);
-    let transmittance = exp(-norm_opt * select(0.55, 0.38, hit_surface));
-    let inscatter = (sky_tint * (0.78 + 0.25 * mu) + star_col * mie * 0.45) * star_col * (sun_frac * scatter_amt);
+    let scatter_amt = 1.0 - exp(-norm_opt * 0.95);
+    let transmittance = exp(-norm_opt * select(0.55, 0.34, hit_surface));
+    let inscatter = (sky_tint * (0.72 + 0.24 * mu) + star_col * mie * 0.42) * star_col * (sun_frac * scatter_amt);
     // Subtle night-side airglow so dark skies stay rich
     let night_glow = atmo_rgb * (0.015 * scatter_amt * (1.0 - sun_frac));
     return base_col * transmittance + inscatter + night_glow;
@@ -604,6 +604,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let body_center = select(moons[best_idx].rel_pos_radius.xyz, planets[best_idx].rel_pos_radius.xyz, best_kind == 1u);
         let body_radius = select(moons[best_idx].rel_pos_radius.w, planets[best_idx].rel_pos_radius.w, best_kind == 1u);
         let max_h = select(moons[best_idx].cam_frac_1m.w, planets[best_idx].cam_frac_1m.w, best_kind == 1u);
+        let body_flora = select(moons[best_idx].biome_params.y, planets[best_idx].biome_params.y, best_kind == 1u);
         let max_shell = max_h * 1.05 + 16.0;
         let t_limit = min(t_exit, nearest_star_t);
         var t = t_enter;
@@ -697,6 +698,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                             let brick_idx = ptr - GPU_CELL_BRICK_OFFSET;
                             let local_frac = (rel - vec3<f32>(cell) * b_l) / b_l;
                             let d = sample_brick_sdf(brick_idx, local_frac, s_l);
+                            // Inside the 14.5cm grass hull near camera on vegetated worlds, hand off to exact analytical SDF
+                            // so razor-thin curved grass blades are NEVER quantized/chopped by 8-bit bricks!
+                            if (target_voxel < 0.022 && d < 0.145 && body_flora > 0.05 && cost < 420u) {
+                                break;
+                            }
                             let brick_eps = max(eps * 0.45, s_l * 0.04);
                             if (d < brick_eps) {
                                 hit_surface = true;
@@ -745,7 +751,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 } else {
                     cost = cost + 6u;
                     let eval_voxel = max(target_voxel, select(0.0, air_clearance * 0.08, air_clearance > 4.0));
-                    let d = eval_target_body_at_sph(best_kind, best_idx, p, sph_pair, eval_voxel);
+                    // Drop fine props once >75% of budget is spent so grazing ridge rays NEVER die in mid-air (fixes silhouette blue crack!)
+                    var d: f32;
+                    if (cost >= 420u) {
+                        d = eval_target_terrain_only(best_kind, best_idx, p, eval_voxel);
+                    } else {
+                        d = eval_target_body_at_sph(best_kind, best_idx, p, sph_pair, eval_voxel);
+                    }
                     if (d < eps) {
                         var th = max(0.0, t + min(d, 0.0) * 0.55);
                         if (d < -eps * 0.5 && prev_was_analytic && prev_d > 0.0 && t > prev_t) {
@@ -804,7 +816,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
 
         // Grazing silhouette recovery: if budget/iter ran out after skimming right along a ridge crest, snap hit
-        if (!hit_surface && min_d < min_eps * 3.5) {
+        if (!hit_surface && min_d < min_eps * 8.0) {
             hit_surface = true;
             t_hit = min_t;
             hit_brick_idx = min_brick_idx;
@@ -906,11 +918,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         if (max(direct.r, max(direct.g, direct.b)) < 0.22 && mat.is_water < 0.5) {
             ao = compute_sdf_ao(target_kind, target_idx, hit_p, normal, hit_voxel, hit_level);
         }
-        // Atmospheric hemisphere sky fill light + subtle starlight/planetshine bounce on airless moons
+        // Atmospheric hemisphere sky fill light (balanced so shadows keep rich depth without washing out lush greens)
         let day_sky = smoothstep(-0.14, 0.35, dot(r_up, main_sun_dir));
-        let hemi = 0.45 + 0.55 * max(dot(shade_n, r_up), 0.0);
-        let sky_fill = body.atmo_col_dens.rgb * (0.16 * clamp(body.atmo_col_dens.w, 0.0, 1.2) * day_sky * hemi);
-        let ambient = albedo * (vec3<f32>(0.042, 0.046, 0.054) + sky_fill) * ao;
+        let hemi = 0.40 + 0.60 * max(dot(shade_n, r_up), 0.0);
+        let sky_fill = body.atmo_col_dens.rgb * (0.055 * clamp(body.atmo_col_dens.w, 0.0, 1.2) * day_sky * hemi);
+        let ambient = albedo * (vec3<f32>(0.028, 0.032, 0.040) + sky_fill) * ao;
         let lit_col = apply_atmosphere_body(direct + ambient, rd, t_hit, true, body);
         return vec4<f32>(lit_col, 1.0);
     }

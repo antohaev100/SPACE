@@ -312,11 +312,25 @@ fn eval_body_sdf_dbg(body: BodyGpu, p: vec3<f32>, voxel_spacing: f32) -> vec3<f3
     }
     let disp_info = eval_displacement_dbg(body, p, d_sphere, voxel_spacing);
     var d = d_sphere - disp_info.x;
-    d = evaluate_body_props_ex(body, p, d_sphere, d, voxel_spacing).x;
+    d = evaluate_body_props_ex(body, p, d_sphere, d, voxel_spacing, true).x;
     if (body.ocean_params.z > 0.15 && body.ocean_params.y > 0.02) {
         d = min(d, d_sphere - body.ocean_params.x);
     }
     return vec3<f32>(d, disp_info.y, disp_info.z);
+}
+
+fn eval_target_terrain_only_dbg(kind: u32, idx: u32, p: vec3<f32>, voxel_spacing: f32) -> f32 {
+    var body: BodyGpu;
+    if (kind == 1u) { body = planets[idx]; } else { body = moons[idx]; }
+    var sph_delta: f32 = 0.0;
+    var d_sph: f32;
+    if (body.ridge_dist.w < 1.5e9) {
+        sph_delta = precise_sphere_delta(body, p);
+        d_sph = body.radial_up_shell.w + sph_delta;
+    } else {
+        d_sph = length(p - body.rel_pos_radius.xyz) - body.rel_pos_radius.w;
+    }
+    return evaluate_single_body_terrain_only(body, p, d_sph, sph_delta, voxel_spacing);
 }
 
 fn eval_target_body_dbg(kind: u32, idx: u32, p: vec3<f32>, voxel_spacing: f32) -> f32 {
@@ -948,6 +962,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                             let brick_idx = ptr - GPU_CELL_BRICK_OFFSET;
                             let local_frac = (rel - vec3<f32>(cell) * b_l) / b_l;
                             let d = sample_brick_sdf(brick_idx, local_frac, s_l);
+                            if (debug.forced_level < 0 && target_voxel < 0.022 && d < 0.145 && target_body.biome_params.y > 0.05 && cost < 420u) {
+                                break;
+                            }
                             let brick_eps = max(eps * 0.45, s_l * 0.04);
                             if (d < brick_eps) {
                                 hit_surface = true;
@@ -1002,7 +1019,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 } else {
                     cost = cost + 6u;
                     let eval_voxel = max(target_voxel, select(0.0, air_clearance * 0.08, air_clearance > 4.0));
-                    let d = eval_body_sdf_dbg(target_body, p, eval_voxel).x;
+                    var d: f32;
+                    if (cost >= 420u) {
+                        d = eval_target_terrain_only_dbg(target_kind, target_idx, p, eval_voxel);
+                    } else {
+                        d = eval_body_sdf_dbg(target_body, p, eval_voxel).x;
+                    }
                     if (d < eps) {
                         var th = max(0.0, t + min(d, 0.0) * 0.55);
                         if (d < -eps * 0.5 && prev_was_analytic && prev_d > 0.0 && t > prev_t) {
@@ -1262,7 +1284,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let lat = abs(r_up.y);
             if (body.meta_u32.w == 5u) {
                 out_col = vec3<f32>(0.42, 0.28, 0.88);
-            } else if (wetness > 0.15 && ocean_frac > 0.02 && abs(d_sph - ocean_lvl) <= max(hit_voxel * 2.2, 0.35)) {
+            } else if (wetness > 0.15 && ocean_frac > 0.02 && abs(d_sph - ocean_lvl) <= min(max(hit_voxel * 1.6, 0.35), max_h * 0.012)) {
                 out_col = vec3<f32>(0.06, 0.16, 0.42); // Ocean
             } else if (d_sph < ocean_lvl + max_h * 0.008) {
                 out_col = vec3<f32>(0.48, 0.26, 0.18); // Dry Ocean Basin
@@ -1283,14 +1305,21 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 let w_savanna = veg_avail * smoothstep(0.48, 0.85, temp_l2) * (1.0 - smoothstep(0.35, 0.72, moist_l2));
                 let w_arid = clamp((1.0 - moist_l2) * (0.35 + 0.65 * temp_l2) * (0.25 + 0.90 * dune_frac), 0.0, 1.0) * (1.0 - w_glacier);
                 let w_plain = 0.22;
-                let num = vec3<f32>(0.55, 0.52, 0.42) * w_plain
-                    + vec3<f32>(0.20, 0.86, 0.56) * w_meadow * 2.2
-                    + vec3<f32>(0.04, 0.40, 0.22) * w_forest * 2.4
-                    + vec3<f32>(0.92, 0.72, 0.10) * w_savanna * 1.6
-                    + vec3<f32>(0.98, 0.44, 0.08) * w_arid * 1.4
-                    + vec3<f32>(0.54, 0.58, 0.66) * w_alpine * 1.5
-                    + vec3<f32>(0.84, 0.96, 1.00) * w_glacier * 2.6;
-                let den = max(w_plain + w_meadow * 2.2 + w_forest * 2.4 + w_savanna * 1.6 + w_arid * 1.4 + w_alpine * 1.5 + w_glacier * 2.6, 1e-4);
+                let wm = w_meadow * w_meadow * 3.0;
+                let wf = w_forest * w_forest * 3.4;
+                let ws = w_savanna * w_savanna * 2.4;
+                let wa = w_arid * w_arid * 2.0;
+                let wr = w_alpine * w_alpine * 2.2;
+                let wg = w_glacier * w_glacier * 3.6;
+                let wp = w_plain * 0.18;
+                let num = vec3<f32>(0.55, 0.52, 0.42) * wp
+                    + vec3<f32>(0.20, 0.86, 0.56) * wm
+                    + vec3<f32>(0.04, 0.40, 0.22) * wf
+                    + vec3<f32>(0.92, 0.72, 0.10) * ws
+                    + vec3<f32>(0.98, 0.44, 0.08) * wa
+                    + vec3<f32>(0.54, 0.58, 0.66) * wr
+                    + vec3<f32>(0.84, 0.96, 1.00) * wg;
+                let den = max(wp + wm + wf + ws + wa + wr + wg, 1e-4);
                 out_col = num / den;
                 if (hit_voxel < 25000.0 && body.ridge_dist.w < 1.5e9) {
                     let n_lake = value_noise_pow2_ge1(body.cam_cell_1m.xyz, body.cam_frac_1m.xyz + hit_p, 14u, 1.0 / 16384.0, body.meta_u32.x + 388u);

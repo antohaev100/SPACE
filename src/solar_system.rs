@@ -651,118 +651,118 @@ fn generate_climate_and_palette(
         ),
     };
 
-    // Randomize distinct regional color themes per body while keeping parent/child harmony
+    // Rich linear-space regional flora palettes (calibrated for 1.75x sun + ACES + sRGB 2.2 so lush greens never wash out!)
     let flora_themes: [Rgb; 4] = [
-        [0.14, 0.34, 0.12], // temperate lush green
-        [0.10, 0.28, 0.16], // boreal pine emerald
-        [0.24, 0.35, 0.11], // olive / golden savanna
-        [0.12, 0.32, 0.26], // alien teal-jade forest
+        [0.045, 0.135, 0.024], // temperate lush meadow green
+        [0.028, 0.098, 0.036], // boreal deep pine emerald
+        [0.095, 0.132, 0.024], // warm olive / golden savanna
+        [0.032, 0.118, 0.072], // alien jade-emerald forest
     ];
     let flora_base = flora_themes[(rng.next_u32() as usize) % flora_themes.len()];
 
     let mut palette = match archetype {
         BodyArchetype::Habitable => BodyPalette {
-            ocean: jitter_rgb([0.03, 0.14, 0.30], rng, 0.025),
-            basin: jitter_rgb([0.14, 0.22, 0.20], rng, 0.03),
-            plain: jitter_rgb([0.28, 0.27, 0.19], rng, 0.04),
-            ridge: jitter_rgb([0.36, 0.32, 0.28], rng, 0.04),
-            peak: jitter_rgb([0.66, 0.70, 0.74], rng, 0.03),
-            flora: jitter_rgb(flora_base, rng, 0.035),
-            ice: jitter_rgb([0.68, 0.76, 0.84], rng, 0.03),
-            dune: jitter_rgb([0.52, 0.44, 0.30], rng, 0.04),
-            atmo_color: jitter_rgb([0.26, 0.56, 0.96], rng, 0.06),
+            ocean: jitter_rgb([0.008, 0.048, 0.145], rng, 0.012),
+            basin: jitter_rgb([0.055, 0.105, 0.095], rng, 0.018),
+            plain: jitter_rgb([0.125, 0.108, 0.068], rng, 0.022),
+            ridge: jitter_rgb([0.165, 0.142, 0.122], rng, 0.022),
+            peak: jitter_rgb([0.46, 0.49, 0.53], rng, 0.025),
+            flora: jitter_rgb(flora_base, rng, 0.014),
+            ice: jitter_rgb([0.52, 0.60, 0.68], rng, 0.025),
+            dune: jitter_rgb([0.31, 0.22, 0.12], rng, 0.025),
+            atmo_color: jitter_rgb([0.22, 0.52, 0.96], rng, 0.05),
             far_tint: [0.0; 3],
         },
         BodyArchetype::AridDesert => BodyPalette {
-            ocean: jitter_rgb([0.38, 0.30, 0.23], rng, 0.03),
-            basin: jitter_rgb([0.29, 0.18, 0.12], rng, 0.03),
-            plain: jitter_rgb([0.49, 0.28, 0.16], rng, 0.05),
-            ridge: jitter_rgb([0.40, 0.21, 0.13], rng, 0.04),
-            peak: jitter_rgb([0.66, 0.50, 0.37], rng, 0.04),
-            flora: jitter_rgb([0.22, 0.25, 0.13], rng, 0.03),
-            ice: jitter_rgb([0.66, 0.65, 0.64], rng, 0.03),
-            dune: jitter_rgb([0.58, 0.38, 0.21], rng, 0.05),
-            atmo_color: jitter_rgb([0.84, 0.52, 0.32], rng, 0.06),
+            ocean: jitter_rgb([0.22, 0.14, 0.09], rng, 0.02),
+            basin: jitter_rgb([0.16, 0.08, 0.045], rng, 0.02),
+            plain: jitter_rgb([0.32, 0.16, 0.075], rng, 0.03),
+            ridge: jitter_rgb([0.24, 0.105, 0.055], rng, 0.025),
+            peak: jitter_rgb([0.46, 0.30, 0.19], rng, 0.03),
+            flora: jitter_rgb([0.10, 0.11, 0.045], rng, 0.015),
+            ice: jitter_rgb([0.48, 0.46, 0.44], rng, 0.025),
+            dune: jitter_rgb([0.42, 0.24, 0.11], rng, 0.035),
+            atmo_color: jitter_rgb([0.82, 0.48, 0.26], rng, 0.05),
             far_tint: [0.0; 3],
         },
         BodyArchetype::Oceanic => BodyPalette {
-            ocean: jitter_rgb([0.02, 0.17, 0.34], rng, 0.03),
-            basin: jitter_rgb([0.07, 0.26, 0.30], rng, 0.03),
-            plain: jitter_rgb([0.33, 0.32, 0.22], rng, 0.04),
-            ridge: jitter_rgb([0.28, 0.26, 0.25], rng, 0.04),
-            peak: jitter_rgb([0.64, 0.66, 0.69], rng, 0.03),
-            flora: jitter_rgb([0.09, 0.30, 0.13], rng, 0.035),
-            ice: jitter_rgb([0.68, 0.76, 0.84], rng, 0.025),
-            dune: jitter_rgb([0.58, 0.52, 0.38], rng, 0.04),
-            atmo_color: jitter_rgb([0.20, 0.62, 0.96], rng, 0.06),
+            ocean: jitter_rgb([0.006, 0.062, 0.168], rng, 0.015),
+            basin: jitter_rgb([0.022, 0.135, 0.165], rng, 0.02),
+            plain: jitter_rgb([0.15, 0.14, 0.085], rng, 0.022),
+            ridge: jitter_rgb([0.13, 0.12, 0.115], rng, 0.02),
+            peak: jitter_rgb([0.44, 0.46, 0.49], rng, 0.025),
+            flora: jitter_rgb([0.035, 0.128, 0.038], rng, 0.015),
+            ice: jitter_rgb([0.52, 0.60, 0.68], rng, 0.02),
+            dune: jitter_rgb([0.36, 0.29, 0.18], rng, 0.025),
+            atmo_color: jitter_rgb([0.18, 0.58, 0.96], rng, 0.05),
             far_tint: [0.0; 3],
         },
         BodyArchetype::Glacial => BodyPalette {
-            ocean: jitter_rgb([0.11, 0.24, 0.38], rng, 0.03),
-            basin: jitter_rgb([0.18, 0.30, 0.42], rng, 0.03),
-            plain: jitter_rgb([0.42, 0.54, 0.65], rng, 0.04),
-            ridge: jitter_rgb([0.26, 0.33, 0.40], rng, 0.04),
-            peak: jitter_rgb([0.70, 0.77, 0.84], rng, 0.025),
-            flora: jitter_rgb([0.14, 0.22, 0.19], rng, 0.03),
-            ice: jitter_rgb([0.62, 0.73, 0.82], rng, 0.03),
-            dune: jitter_rgb([0.54, 0.64, 0.74], rng, 0.04),
-            atmo_color: jitter_rgb([0.48, 0.72, 0.95], rng, 0.05),
+            ocean: jitter_rgb([0.045, 0.115, 0.21], rng, 0.02),
+            basin: jitter_rgb([0.085, 0.165, 0.26], rng, 0.02),
+            plain: jitter_rgb([0.26, 0.36, 0.46], rng, 0.03),
+            ridge: jitter_rgb([0.13, 0.18, 0.24], rng, 0.025),
+            peak: jitter_rgb([0.54, 0.62, 0.70], rng, 0.025),
+            flora: jitter_rgb([0.06, 0.11, 0.09], rng, 0.015),
+            ice: jitter_rgb([0.46, 0.56, 0.66], rng, 0.025),
+            dune: jitter_rgb([0.36, 0.46, 0.56], rng, 0.03),
+            atmo_color: jitter_rgb([0.44, 0.68, 0.94], rng, 0.05),
             far_tint: [0.0; 3],
         },
         BodyArchetype::RockyVolcanic => {
             let warm_tint = rng.next_f64() < 0.45 && !is_moon;
             if warm_tint {
                 BodyPalette {
-                    ocean: jitter_rgb([0.11, 0.09, 0.09], rng, 0.025),
-                    basin: jitter_rgb([0.16, 0.12, 0.11], rng, 0.025),
-                    plain: jitter_rgb([0.26, 0.20, 0.17], rng, 0.035),
-                    ridge: jitter_rgb([0.39, 0.25, 0.18], rng, 0.04),
-                    peak: jitter_rgb([0.60, 0.36, 0.21], rng, 0.04),
-                    flora: [0.20, 0.18, 0.16],
-                    ice: jitter_rgb([0.54, 0.56, 0.60], rng, 0.03),
-                    dune: jitter_rgb([0.30, 0.23, 0.19], rng, 0.035),
-                    atmo_color: jitter_rgb([0.72, 0.42, 0.26], rng, 0.05),
+                    ocean: jitter_rgb([0.055, 0.042, 0.040], rng, 0.015),
+                    basin: jitter_rgb([0.085, 0.060, 0.052], rng, 0.018),
+                    plain: jitter_rgb([0.14, 0.10, 0.08], rng, 0.022),
+                    ridge: jitter_rgb([0.23, 0.12, 0.08], rng, 0.025),
+                    peak: jitter_rgb([0.38, 0.20, 0.10], rng, 0.03),
+                    flora: [0.10, 0.09, 0.08],
+                    ice: jitter_rgb([0.38, 0.40, 0.44], rng, 0.025),
+                    dune: jitter_rgb([0.17, 0.12, 0.09], rng, 0.02),
+                    atmo_color: jitter_rgb([0.70, 0.38, 0.22], rng, 0.05),
                     far_tint: [0.0; 3],
                 }
             } else {
                 BodyPalette {
-                    ocean: jitter_rgb([0.14, 0.15, 0.17], rng, 0.025),
-                    basin: jitter_rgb([0.19, 0.20, 0.22], rng, 0.025),
-                    plain: jitter_rgb([0.32, 0.33, 0.35], rng, 0.035),
-                    ridge: jitter_rgb([0.46, 0.46, 0.49], rng, 0.035),
-                    peak: jitter_rgb([0.64, 0.66, 0.69], rng, 0.03),
-                    flora: [0.26, 0.27, 0.28],
-                    ice: jitter_rgb([0.62, 0.67, 0.74], rng, 0.03),
-                    dune: jitter_rgb([0.36, 0.36, 0.38], rng, 0.035),
-                    atmo_color: jitter_rgb([0.45, 0.50, 0.58], rng, 0.04),
+                    ocean: jitter_rgb([0.065, 0.070, 0.080], rng, 0.015),
+                    basin: jitter_rgb([0.095, 0.100, 0.110], rng, 0.018),
+                    plain: jitter_rgb([0.18, 0.185, 0.195], rng, 0.025),
+                    ridge: jitter_rgb([0.27, 0.27, 0.29], rng, 0.025),
+                    peak: jitter_rgb([0.42, 0.44, 0.46], rng, 0.025),
+                    flora: [0.14, 0.145, 0.15],
+                    ice: jitter_rgb([0.42, 0.46, 0.52], rng, 0.025),
+                    dune: jitter_rgb([0.20, 0.20, 0.21], rng, 0.025),
+                    atmo_color: jitter_rgb([0.42, 0.48, 0.56], rng, 0.04),
                     far_tint: [0.0; 3],
                 }
             }
         }
         BodyArchetype::GasGiant => {
-            // 3 distinct gas-giant color families: Jovian amber/cream, Saturnian gold, Neptunian azure-violet
+            // 3 distinct gas-giant color families: Jovian amber/rust, Neptunian sapphire-teal, Saturnian gold
             let theme = (rng.next_u32() as usize) % 3;
             match theme {
                 0 => BodyPalette {
-                    ocean: jitter_rgb([0.46, 0.26, 0.16], rng, 0.04), // deep belt
-                    basin: jitter_rgb([0.58, 0.34, 0.20], rng, 0.04), // storm eye rust
-                    plain: jitter_rgb([0.68, 0.52, 0.36], rng, 0.04), // warm ochre band
-                    ridge: jitter_rgb([0.42, 0.28, 0.20], rng, 0.04), // dark equatorial belt
-                    peak: jitter_rgb([0.82, 0.74, 0.60], rng, 0.03),  // bright ammonia zone
-                    flora: [0.55, 0.42, 0.30],
-                    ice: jitter_rgb([0.78, 0.76, 0.72], rng, 0.03),
-                    dune: jitter_rgb([0.74, 0.58, 0.40], rng, 0.04),
-                    atmo_color: jitter_rgb([0.78, 0.62, 0.44], rng, 0.05),
+                    ocean: jitter_rgb([0.22, 0.11, 0.06], rng, 0.025),
+                    basin: jitter_rgb([0.36, 0.14, 0.06], rng, 0.025),
+                    plain: jitter_rgb([0.44, 0.30, 0.18], rng, 0.03),
+                    ridge: jitter_rgb([0.20, 0.12, 0.075], rng, 0.025),
+                    peak: jitter_rgb([0.58, 0.50, 0.36], rng, 0.03),
+                    flora: [0.32, 0.22, 0.14],
+                    ice: jitter_rgb([0.52, 0.50, 0.46], rng, 0.025),
+                    dune: jitter_rgb([0.48, 0.34, 0.20], rng, 0.03),
+                    atmo_color: jitter_rgb([0.74, 0.56, 0.38], rng, 0.05),
                     far_tint: [0.0; 3],
                 },
                 1 => BodyPalette {
-                    ocean: jitter_rgb([0.10, 0.22, 0.52], rng, 0.04),
-                    basin: jitter_rgb([0.16, 0.34, 0.66], rng, 0.04),
-                    plain: jitter_rgb([0.24, 0.48, 0.78], rng, 0.04),
-                    ridge: jitter_rgb([0.14, 0.28, 0.58], rng, 0.04),
-                    peak: jitter_rgb([0.62, 0.80, 0.94], rng, 0.03),
-                    flora: [0.22, 0.44, 0.72],
-                    ice: jitter_rgb([0.74, 0.86, 0.96], rng, 0.03),
+                    ocean: jitter_rgb([0.035, 0.095, 0.28], rng, 0.025),
+                    basin: jitter_rgb([0.06, 0.18, 0.42], rng, 0.025),
+                    plain: jitter_rgb([0.11, 0.28, 0.54], rng, 0.03),
+                    ridge: jitter_rgb([0.045, 0.13, 0.34], rng, 0.025),
+                    peak: jitter_rgb([0.36, 0.56, 0.72], rng, 0.03),
+                    flora: [0.10, 0.24, 0.46],
+                    ice: jitter_rgb([0.48, 0.62, 0.76], rng, 0.025),
                     dune: jitter_rgb([0.34, 0.60, 0.86], rng, 0.04),
                     atmo_color: jitter_rgb([0.28, 0.58, 0.96], rng, 0.05),
                     far_tint: [0.0; 3],
@@ -1297,9 +1297,9 @@ fn evaluate_macro_layers_f64(
     let cont_signed = cont_raw - sea_thresh;
 
     let shelf = smoothstep(-0.14, 0.14, cont_signed);
-    let mut total = ((shelf * 2.0 - 1.0) * 0.26 + cont_signed * 0.18) * max_terrain_height * w_cont;
+    let mut total = ((shelf * 2.0 - 1.0) * 0.16 + cont_signed * 0.14) * max_terrain_height * w_cont;
 
-    // Layer 6: Mountain Ranges (~1,000 km span)
+    // Layer 6: Mountain Ranges (~1,000 km span — sharp tectonic belts instead of lifting whole continents!)
     let w_mtn = pixel_layer_weight(1.2e6, voxel_spacing);
     if w_mtn > 0.0001 {
         let wl2 = (radius * 0.12).max(16_384.0);
@@ -1311,8 +1311,8 @@ fn evaluate_macro_layers_f64(
             body_seed.wrapping_add(194),
         );
         let land_mask = smoothstep(-0.02, 0.22, cont_signed);
-        let mtn_chain = smooth_ridge(n2).max(0.0);
-        total += mtn_chain * max_terrain_height * (0.44 * (0.28 + 0.72 * land_mask)) * w_mtn;
+        let mtn_chain = smooth_ridge(n2).max(0.0).powf(2.6);
+        total += mtn_chain * max_terrain_height * (0.58 * (0.20 + 0.80 * land_mask)) * w_mtn;
     }
 
     // Layer 7: Islands (~500 km span, emerging from ocean/coastal basins)

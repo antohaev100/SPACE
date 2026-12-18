@@ -1090,25 +1090,46 @@ fn apply_procgen_trees_rocks_pose(
             }
         }
     }
-    let jx = (wgsl_hash2(best_cell.0, best_cell.1, planet.seed.wrapping_add(1789)) - 0.5) * 4.0;
-    let jy = (wgsl_hash2(best_cell.0, best_cell.1, planet.seed.wrapping_add(1801)) - 0.5) * 4.0;
+    let jx = (wgsl_hash2(best_cell.0, best_cell.1, planet.seed.wrapping_add(1789)) - 0.5) * 3.6;
+    let jy = (wgsl_hash2(best_cell.0, best_cell.1, planet.seed.wrapping_add(1801)) - 0.5) * 3.6;
     let tu = (best_cell.0 as f64 + 0.5) * 16.0 + jx as f64;
     let tv = (best_cell.1 as f64 + 0.5) * 16.0 + jy as f64;
 
-    // Reconstruct world-space position on the planet surface directly at the tree trunk base
+    // Reconstruct exact world-space position on the planet surface matching sdf.wgsl cube-face coordinates
+    let surf_r = crate::solar_system::v3_len(rel_surf);
     let mut tree_rel = rel_surf;
-    match face {
-        0 => { tree_rel[0] = tu; tree_rel[2] = tv; }
-        1 => { tree_rel[1] = tu; tree_rel[2] = tv; }
-        _ => { tree_rel[0] = tu; tree_rel[1] = tv; }
+    let mut tree_base = surf_pos;
+    for _ in 0..8 {
+        match face {
+            0 => {
+                tree_rel[0] = tu;
+                tree_rel[2] = tv;
+                let rem = (surf_r * surf_r - tu * tu - tv * tv).max(1.0).sqrt();
+                tree_rel[1] = if rel_surf[1] >= 0.0 { rem } else { -rem };
+            }
+            1 => {
+                tree_rel[1] = tu;
+                tree_rel[2] = tv;
+                let rem = (surf_r * surf_r - tu * tu - tv * tv).max(1.0).sqrt();
+                tree_rel[0] = if rel_surf[0] >= 0.0 { rem } else { -rem };
+            }
+            _ => {
+                tree_rel[0] = tu;
+                tree_rel[1] = tv;
+                let rem = (surf_r * surf_r - tu * tu - tv * tv).max(1.0).sqrt();
+                tree_rel[2] = if rel_surf[2] >= 0.0 { rem } else { -rem };
+            }
+        }
+        tree_base = v3_add(planet.position, tree_rel);
+        let d = evaluate_solar_system_sdf(tree_base, system, 0.05).distance;
+        if d.abs() < 0.02 {
+            break;
+        }
+        let u_dir = v3_norm(tree_rel);
+        tree_rel = v3_add(tree_rel, v3_scale(u_dir, -d));
     }
     let tree_up = v3_norm(tree_rel);
-    let mut tree_base = v3_add(planet.position, v3_scale(tree_up, crate::solar_system::v3_len(rel_surf)));
-    for _ in 0..8 {
-        let d = evaluate_solar_system_sdf(tree_base, system, 0.05).distance;
-        if d.abs() < 0.02 { break; }
-        tree_base = v3_add(tree_base, v3_scale(tree_up, -d));
-    }
+    tree_base = v3_add(planet.position, tree_rel);
 
     let u = if tick < warmup {
         0.0
@@ -1118,17 +1139,17 @@ fn apply_procgen_trees_rocks_pose(
     let horiz_sun = v3_norm(v3_sub(sun_dir, v3_scale(tree_up, v3_dot(sun_dir, tree_up))));
     let side = v3_norm(v3_cross(tree_up, horiz_sun));
 
-    // Approach from 24 m -> 5.5 m while sweeping 55 deg around the sunlit side of the tree
-    let dist = 24.0 * (5.5 / 24.0_f64).powf(u);
-    let ang = -0.35 + u * 0.95;
+    // Approach dead-center on the tree from 18 m -> 5.0 m so trunk, radiating branches, foliage & boulders fill the frame!
+    let dist = 18.0 * (5.0 / 18.0_f64).powf(u);
+    let ang = -0.35 + u * 0.90;
     let cam_dir = v3_norm(v3_add(v3_scale(horiz_sun, ang.cos()), v3_scale(side, ang.sin())));
-    let cam_h = 5.2 * (1.0 - u) + 2.3 * u;
+    let cam_h = 3.8 * (1.0 - u) + 2.0 * u;
     let mut pos = v3_add(v3_add(tree_base, v3_scale(cam_dir, dist)), v3_scale(tree_up, cam_h));
     let ground_d = evaluate_solar_system_sdf(pos, system, 0.05).distance;
     if ground_d < 1.2 {
         pos = v3_add(pos, v3_scale(tree_up, 1.2 - ground_d));
     }
-    let look_target = v3_add(tree_base, v3_scale(tree_up, 3.2));
+    let look_target = v3_add(tree_base, v3_scale(tree_up, 3.3));
     let look_dir = v3_norm(v3_sub(look_target, pos));
 
     state.position = pos;

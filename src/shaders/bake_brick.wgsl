@@ -61,16 +61,16 @@ fn bake_bricks(
         var d: f32 = norm_range;
 
         if (body_kind == 1u && body_idx < frame.counts.y) {
-            d = evaluate_single_body_sdf(planets[body_idx], p, voxel_spacing);
+            d = evaluate_single_body_sdf_brick(planets[body_idx], p, voxel_spacing);
         } else if (body_kind == 2u && body_idx < frame.counts.z) {
-            d = evaluate_single_body_sdf(moons[body_idx], p, voxel_spacing);
+            d = evaluate_single_body_sdf_brick(moons[body_idx], p, voxel_spacing);
         } else {
             // Fallback: min across planets and moons
             for (var i: u32 = 0u; i < frame.counts.y; i = i + 1u) {
-                d = min(d, evaluate_single_body_sdf(planets[i], p, voxel_spacing));
+                d = min(d, evaluate_single_body_sdf_brick(planets[i], p, voxel_spacing));
             }
             for (var i: u32 = 0u; i < frame.counts.z; i = i + 1u) {
-                d = min(d, evaluate_single_body_sdf(moons[i], p, voxel_spacing));
+                d = min(d, evaluate_single_body_sdf_brick(moons[i], p, voxel_spacing));
             }
         }
 
