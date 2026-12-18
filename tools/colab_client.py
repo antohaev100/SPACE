@@ -188,6 +188,97 @@ def download_and_delete_from_drive(
     return count
 
 
+def _find_drive_folder(service, folder_name: str) -> str:
+    folder_q = (
+        f"mimeType='application/vnd.google-apps.folder' "
+        f"and name='{folder_name}' and trashed=false"
+    )
+    folders = (
+        service.files()
+        .list(
+            q=folder_q,
+            fields="files(id,name)",
+            pageSize=5,
+            supportsAllDrives=True,
+            includeItemsFromAllDrives=True,
+        )
+        .execute()
+        .get("files", [])
+    )
+    if not folders:
+        raise FileNotFoundError(
+            f"Google Drive folder '{folder_name}' not found (if using a service account, share it as Editor)."
+        )
+    return folders[0]["id"]
+
+
+def drive_run_job(
+    payload: dict,
+    folder_name: str,
+    creds_path: pathlib.Path,
+    token_path: pathlib.Path,
+    timeout_sec: float = 900.0,
+) -> dict:
+    from googleapiclient.http import MediaInMemoryUpload, MediaIoBaseDownload
+
+    service = _build_drive_service(creds_path, token_path)
+    folder_id = _find_drive_folder(service, folder_name)
+    job_id = str(int(time.time() * 1000))
+    body = dict(payload)
+    body["id"] = job_id
+
+    job_name = f"job_{job_id}.json"
+    media = MediaInMemoryUpload(json.dumps(body).encode("utf-8"), mimetype="application/json")
+    service.files().create(
+        body={"name": job_name, "parents": [folder_id]},
+        media_body=media,
+        fields="id",
+        supportsAllDrives=True,
+    ).execute()
+
+    res_name = f"result_{job_id}.json"
+    file_q = f"name='{res_name}' and '{folder_id}' in parents and trashed=false"
+    deadline = time.time() + timeout_sec
+    res_info = None
+    while time.time() < deadline:
+        files = (
+            service.files()
+            .list(
+                q=file_q,
+                fields="files(id,name)",
+                pageSize=5,
+                supportsAllDrives=True,
+                includeItemsFromAllDrives=True,
+            )
+            .execute()
+            .get("files", [])
+        )
+        if files:
+            res_info = files[0]
+            break
+        time.sleep(1.0)
+
+    if not res_info:
+        raise TimeoutError(
+            f"Timed out waiting for '{res_name}' in Google Drive folder '{folder_name}'."
+        )
+
+    res_id = res_info["id"]
+    buf = io.BytesIO()
+    req = service.files().get_media(fileId=res_id, supportsAllDrives=True)
+    downloader = MediaIoBaseDownload(buf, req, chunksize=4 * 1024 * 1024)
+    done = False
+    while not done:
+        _, done = downloader.next_chunk()
+
+    try:
+        service.files().delete(fileId=res_id, supportsAllDrives=True).execute()
+    except Exception as exc:
+        print(f"Warning: downloaded {res_name} but failed deleting from Drive: {exc}", file=sys.stderr)
+
+    return json.loads(buf.getvalue().decode("utf-8"))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run SPACE tests remotely on Google Colab GPU")
     parser.add_argument("--url", help="Colab trycloudflare URL")
@@ -212,16 +303,46 @@ def main() -> None:
         help="Path to cached OAuth token JSON",
     )
     parser.add_argument(
+        "--transport",
+        choices=("auto", "drive", "http"),
+        default="auto",
+        help="Control transport: auto (try HTTP then Drive), drive (100%% Google Drive), or http",
+    )
+    parser.add_argument(
         "bench_args",
         nargs=argparse.REMAINDER,
         help="Arguments forwarded to perf_bench (use `-- ...`)",
     )
     args, unknown = parser.parse_known_args()
 
-    url, token = load_config(args.url, args.token)
+    creds_path = pathlib.Path(args.drive_creds)
+    token_path = pathlib.Path(args.drive_token)
+
+    use_drive_control = args.transport == "drive"
+    url = None
+    token = None
+    if args.transport != "drive":
+        try:
+            url, token = load_config(args.url, args.token)
+        except SystemExit:
+            if args.transport == "auto" and creds_path.is_file():
+                use_drive_control = True
+            else:
+                raise
 
     if args.health:
-        info = json.loads(http_get(f"{url}/health", token).decode("utf-8"))
+        if not use_drive_control and url and token:
+            try:
+                info = json.loads(http_get(f"{url}/health", token, timeout=10).decode("utf-8"))
+                print(json.dumps(info, indent=2))
+                return
+            except Exception as exc:
+                if args.transport == "auto" and creds_path.is_file():
+                    print(f"HTTP health unreachable ({exc}); switching to Google Drive transport", file=sys.stderr)
+                    use_drive_control = True
+                else:
+                    raise
+        info = drive_run_job({"op": "health"}, args.drive_folder, creds_path, token_path, timeout_sec=60)
         print(json.dumps(info, indent=2))
         return
 
@@ -240,20 +361,30 @@ def main() -> None:
             "0.50",
         ]
 
-    print(f"Running on Colab ({url}): perf_bench {' '.join(forwarded)}")
-    try:
-        res = http_post_json(
-            f"{url}/run",
-            token,
-            {
-                "pull": not args.no_pull,
-                "build": not args.no_build,
-                "args": forwarded,
-            },
-        )
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
-        raise SystemExit(f"HTTP {exc.code} from Colab worker: {body}")
+    payload = {
+        "pull": not args.no_pull,
+        "build": not args.no_build,
+        "args": forwarded,
+    }
+    res = None
+    if not use_drive_control and url and token:
+        print(f"Running on Colab ({url}): perf_bench {' '.join(forwarded)}")
+        try:
+            res = http_post_json(f"{url}/run", token, payload)
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", errors="replace")
+            raise SystemExit(f"HTTP {exc.code} from Colab worker: {body}")
+        except Exception as exc:
+            if args.transport == "auto" and creds_path.is_file():
+                print(f"HTTP unreachable ({exc}); switching to Google Drive transport", file=sys.stderr)
+                use_drive_control = True
+            else:
+                raise
+
+    if use_drive_control:
+        print(f"Running on Colab via Google Drive ('{args.drive_folder}'): perf_bench {' '.join(forwarded)}")
+        res = drive_run_job(payload, args.drive_folder, creds_path, token_path)
+    assert res is not None
 
     if res.get("stdout"):
         print(res["stdout"])

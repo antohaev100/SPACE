@@ -191,81 +191,125 @@ class WorkerHandler(http.server.BaseHTTPRequestHandler):
         do_build = bool(req.get("build", True))
         bench_args = [str(a) for a in req.get("args", ["--scenarios", "all", "--mode", "full"])]
 
-        with RUN_LOCK:
-            env = colab_gpu_env()
-            logs = []
+        res = execute_run(do_pull, do_build, bench_args)
+        self._send_json(200, res)
 
-            if do_pull:
-                rc, out, err = run_cmd(["git", "pull", "--ff-only"], env, timeout_sec=60)
-                logs.append(("git_pull", rc, out, err))
-                if rc != 0:
-                    self._send_json(
-                        200,
-                        {
-                            "exit_code": rc,
-                            "stage": "git_pull",
-                            "stdout": out,
-                            "stderr": err,
-                        },
-                    )
-                    return
 
-            if do_build:
-                rc, out, err = run_cmd(
-                    [
-                        "cargo",
-                        "build",
-                        "--profile",
-                        "bench-native",
-                        "--bin",
-                        "perf_bench",
-                        "--features",
-                        "native_bench",
-                    ],
-                    env,
-                    timeout_sec=600,
-                )
-                logs.append(("build", rc, out, err))
-                if rc != 0:
-                    self._send_json(
-                        200,
-                        {
-                            "exit_code": rc,
-                            "stage": "build",
-                            "stdout": out,
-                            "stderr": err,
-                        },
-                    )
-                    return
+def execute_run(do_pull: bool, do_build: bool, bench_args: list[str]) -> dict:
+    with RUN_LOCK:
+        env = colab_gpu_env()
 
-            bin_path = REPO_DIR / "target" / "bench-native" / "perf_bench"
-            rc, out, err = run_cmd([str(bin_path), *bench_args], env, timeout_sec=600)
-
-            report_json = None
-            report_file = ARTIFACTS_DIR / "report.json"
-            if report_file.is_file():
-                try:
-                    report_json = json.loads(report_file.read_text())
-                except Exception:
-                    report_json = None
-
-            drive_artifact = None
-            try:
-                drive_artifact = write_drive_tunnel_bundle()
-            except Exception as exc:
-                err = f"{err}\nWarning: failed writing Drive tunnel bundle: {exc}".lstrip()
-
-            self._send_json(
-                200,
-                {
+        if do_pull:
+            rc, out, err = run_cmd(["git", "pull", "--ff-only"], env, timeout_sec=60)
+            if rc != 0:
+                return {
                     "exit_code": rc,
-                    "stage": "perf_bench",
+                    "stage": "git_pull",
                     "stdout": out,
                     "stderr": err,
-                    "report": report_json,
-                    "drive_artifact": drive_artifact,
-                },
+                }
+
+        if do_build:
+            rc, out, err = run_cmd(
+                [
+                    "cargo",
+                    "build",
+                    "--profile",
+                    "bench-native",
+                    "--bin",
+                    "perf_bench",
+                    "--features",
+                    "native_bench",
+                ],
+                env,
+                timeout_sec=600,
             )
+            if rc != 0:
+                return {
+                    "exit_code": rc,
+                    "stage": "build",
+                    "stdout": out,
+                    "stderr": err,
+                }
+
+        bin_path = REPO_DIR / "target" / "bench-native" / "perf_bench"
+        rc, out, err = run_cmd([str(bin_path), *bench_args], env, timeout_sec=600)
+
+        report_json = None
+        report_file = ARTIFACTS_DIR / "report.json"
+        if report_file.is_file():
+            try:
+                report_json = json.loads(report_file.read_text())
+            except Exception:
+                report_json = None
+
+        drive_artifact = None
+        try:
+            drive_artifact = write_drive_tunnel_bundle()
+        except Exception as exc:
+            err = f"{err}\nWarning: failed writing Drive tunnel bundle: {exc}".lstrip()
+
+        return {
+            "exit_code": rc,
+            "stage": "perf_bench",
+            "stdout": out,
+            "stderr": err,
+            "report": report_json,
+            "drive_artifact": drive_artifact,
+        }
+
+
+def drive_job_loop() -> None:
+    if not DRIVE_TUNNEL_DIR.is_dir():
+        return
+    print(f"Google Drive job poller active: {DRIVE_TUNNEL_DIR}", flush=True)
+    while True:
+        try:
+            for job_path in sorted(DRIVE_TUNNEL_DIR.glob("job_*.json")):
+                try:
+                    req = json.loads(job_path.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                job_id = str(req.get("id") or job_path.stem.removeprefix("job_"))
+                try:
+                    job_path.unlink()
+                except Exception:
+                    pass
+
+                print(f"[drive-job] Received job {job_id} (op={req.get('op', 'run')})", flush=True)
+                if req.get("op") == "health":
+                    env = colab_gpu_env()
+                    _, sha, _ = run_cmd(["git", "rev-parse", "--short", "HEAD"], env, timeout_sec=10)
+                    _, gpu, _ = run_cmd(
+                        ["nvidia-smi", "--query-gpu=name,driver_version", "--format=csv,noheader"],
+                        env,
+                        timeout_sec=10,
+                    )
+                    res = {
+                        "ready": True,
+                        "commit": sha.strip(),
+                        "gpu": gpu.strip(),
+                        "repo": str(REPO_DIR),
+                        "drive_tunnel_ready": True,
+                        "drive_tunnel_dir": str(DRIVE_TUNNEL_DIR),
+                        "transport": "gdrive",
+                    }
+                else:
+                    res = execute_run(
+                        bool(req.get("pull", True)),
+                        bool(req.get("build", True)),
+                        [str(a) for a in req.get("args", ["--scenarios", "all", "--mode", "full"])],
+                    )
+
+                res_name = f"result_{job_id}.json"
+                tmp_path = DRIVE_TUNNEL_DIR / f".{res_name}.tmp"
+                final_path = DRIVE_TUNNEL_DIR / res_name
+                tmp_path.write_text(json.dumps(res), encoding="utf-8")
+                os.replace(tmp_path, final_path)
+                print(f"[drive-job] Completed job {job_id} -> {res_name}", flush=True)
+        except Exception as exc:
+            print(f"[drive-job] Error: {exc}", flush=True)
+        time.sleep(1.0)
 
 
 class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
@@ -306,7 +350,12 @@ def start_cloudflared_tunnel(port: int) -> subprocess.Popen | None:
 
 def main() -> None:
     server = ThreadingHTTPServer(("127.0.0.1", PORT), WorkerHandler)
-    tunnel = start_cloudflared_tunnel(PORT)
+    tunnel = None
+    if os.environ.get("COLAB_DISABLE_CLOUDFLARE") != "1":
+        tunnel = start_cloudflared_tunnel(PORT)
+    if DRIVE_TUNNEL_DIR.is_dir():
+        t_drive = threading.Thread(target=drive_job_loop, daemon=True)
+        t_drive.start()
     print(f"Listening on http://127.0.0.1:{PORT} (repo: {REPO_DIR})", flush=True)
     try:
         server.serve_forever()
