@@ -1459,7 +1459,7 @@ pub fn evaluate_terrain_displacement(
         total += u_valley * max_terrain_height * 0.036 * rough_boost * w_val;
     }
 
-    // Layer 10: Individual Mountains (~5 km span, 1024 m & 256 m wavelengths)
+    // Layer 10: Individual Mountains (~5 km span, 1024 m & 256 m wavelengths — physical slope caps prevent 65-deg cliffs on plains!)
     let w_peak = pixel_layer_weight(5_000.0, voxel_spacing);
     if w_peak > 0.0001 {
         let inv1024 = 1.0 / 1024.0;
@@ -1469,7 +1469,8 @@ pub fn evaluate_terrain_displacement(
             local_pos[2] * inv1024,
             body_seed.wrapping_add(582),
         );
-        total += smooth_ridge(n_p0) * max_terrain_height * 0.018 * rough_boost * w_peak;
+        let amp1024 = (max_terrain_height * 0.0065).min(155.0) * rough_boost;
+        total += smooth_ridge(n_p0) * amp1024 * w_peak;
 
         let w_p1 = pixel_layer_weight(1_200.0, voxel_spacing);
         if w_p1 > 0.0001 {
@@ -1480,11 +1481,12 @@ pub fn evaluate_terrain_displacement(
                 local_pos[2] * inv256,
                 body_seed.wrapping_add(679),
             );
-            total += smooth_ridge(n_p1) * max_terrain_height * 0.0055 * rough_boost * w_p1;
+            let amp256 = (max_terrain_height * 0.0014).min(26.0) * rough_boost;
+            total += smooth_ridge(n_p1) * amp256 * w_p1;
         }
     }
 
-    // Layer 11: Sand Dunes & Hills (~100 m span, 64 m rolling hills + 16 m directional wind dunes)
+    // Layer 11: Sand Dunes & Rolling Hills (~100 m span, 64 m rolling hills + 16 m directional wind dunes)
     let w_dune = pixel_layer_weight(120.0, voxel_spacing);
     if w_dune > 0.0001 {
         let inv64 = 1.0 / 64.0;
@@ -1494,7 +1496,8 @@ pub fn evaluate_terrain_displacement(
             local_pos[2] * inv64,
             body_seed.wrapping_add(776),
         );
-        total += n_hill * max_terrain_height * 0.0016 * rough_boost * w_dune;
+        let amp64 = (max_terrain_height * 0.00032).min(5.5) * rough_boost;
+        total += n_hill * amp64 * w_dune;
 
         let w_d16 = pixel_layer_weight(35.0, voxel_spacing);
         if w_d16 > 0.0001 {
@@ -1510,7 +1513,7 @@ pub fn evaluate_terrain_displacement(
             let phase = (local_pos[0] + local_pos[2]) * (std::f64::consts::TAU / 16.0) + n_w * 2.2;
             let dune_wave = phase.sin() + 0.32 * (2.0 * phase - 0.6).sin();
             total += (n_w * 0.45 + dune_wave * 0.55 * dune_strength)
-                * (max_terrain_height * 0.00045).clamp(0.45, 3.2)
+                * (max_terrain_height * 0.00012).clamp(0.30, 1.35)
                 * w_d16;
         }
     }
@@ -1904,26 +1907,26 @@ pub fn find_sunlit_land_point_on_body(
             v3_scale(bitangent, lat_band),
         ));
         let rel = v3_scale(cand, b_rad);
-        let disp = evaluate_terrain_displacement(rel, b_rad, b_max_h, b_rough, &b_clim, b_seed, 10.0);
+        let disp = evaluate_terrain_displacement(rel, b_rad, b_max_h, b_rough, &b_clim, b_seed, 1.0);
         let above = disp - b_clim.ocean_level_m;
-        // Measure both local (±16 m) AND regional (±64 m) slope so we land on a wide rolling meadow, never a canyon wall
+        // Measure both local (±16 m) AND regional (±64 m) slope at fine resolution so we land on a wide rolling meadow!
         let t1 = v3_norm(v3_cross(cand, up_ref));
         let t2 = v3_norm(v3_cross(cand, t1));
         let d1 = evaluate_terrain_displacement(
             v3_scale(v3_norm(v3_add(rel, v3_scale(t1, 16.0))), b_rad),
-            b_rad, b_max_h, b_rough, &b_clim, b_seed, 10.0,
+            b_rad, b_max_h, b_rough, &b_clim, b_seed, 1.0,
         );
         let d2 = evaluate_terrain_displacement(
             v3_scale(v3_norm(v3_add(rel, v3_scale(t2, 16.0))), b_rad),
-            b_rad, b_max_h, b_rough, &b_clim, b_seed, 10.0,
+            b_rad, b_max_h, b_rough, &b_clim, b_seed, 1.0,
         );
         let d3 = evaluate_terrain_displacement(
             v3_scale(v3_norm(v3_add(rel, v3_scale(t1, 64.0))), b_rad),
-            b_rad, b_max_h, b_rough, &b_clim, b_seed, 10.0,
+            b_rad, b_max_h, b_rough, &b_clim, b_seed, 1.0,
         );
         let d4 = evaluate_terrain_displacement(
             v3_scale(v3_norm(v3_add(rel, v3_scale(t2, 64.0))), b_rad),
-            b_rad, b_max_h, b_rough, &b_clim, b_seed, 10.0,
+            b_rad, b_max_h, b_rough, &b_clim, b_seed, 1.0,
         );
         let slope_local = (((d1 - disp).abs().max((d2 - disp).abs())) / 16.0).min(2.0);
         let slope_wide = (((d3 - disp).abs().max((d4 - disp).abs())) / 64.0).min(2.0);

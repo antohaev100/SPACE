@@ -703,13 +703,14 @@ fn apply_body_orbit_to_ant_swoop(
     };
     let is_gas = arch == BodyArchetype::GasGiant;
     let is_oceanic = arch == BodyArchetype::Oceanic;
-    // Exponential altitude descent from 1.9 * R down to 0.18 m ant level (or upper cloud deck on GasGiant)
-    let h_start = b_rad * 1.9;
-    let h_end = if is_gas { b_rad * 0.018 } else { 0.18 };
-    let h = h_start * (h_end / h_start).powf(u);
+    // Exponential altitude descent from 1.75 * R down to 0.16 m ant level (or upper cloud deck on GasGiant)
+    let h_start = b_rad * 1.75;
+    let h_end = if is_gas { b_rad * 0.018 } else { 0.16 };
+    let u_alt = u * 0.85 + (u * u * (3.0 - 2.0 * u)) * 0.15;
+    let h = h_start * (h_end / h_start).powf(u_alt);
 
     // Sweeping sunlit orbital arc staying fully on the illuminated hemisphere (zero black night-side start frames!)
-    let arc_span = if is_oceanic { -0.34 } else { -0.46 };
+    let arc_span = if is_oceanic { -0.34 } else { -0.44 };
     let arc_theta = arc_span * (1.0 - u).powf(2.4);
     // Bias sweep tangent slightly toward the sunlit hemisphere so dot(cur_up, sun_dir) stays > 0.55 throughout
     let sunlit_tang = v3_norm(v3_add(v3_scale(orbit_tang, 0.82), v3_scale(horiz_sun, -0.57)));

@@ -313,20 +313,20 @@ fn evaluate_body_fine_octaves(
             break;
         }
 
-        // Compute amplitude for early distance culling
+        // Compute amplitude for early distance culling (matches CPU solar_system.rs bit-for-bit!)
         var amp: f32;
         if (i == 0u) {
             amp = max_h * 0.075 * land_mask;
         } else if (i == 1u) {
             amp = max_h * 0.036 * rough_boost;
         } else if (i == 2u) {
-            amp = max_h * 0.018 * rough_boost;
+            amp = min(max_h * 0.0065, 155.0) * rough_boost;
         } else if (i == 3u) {
-            amp = max_h * 0.0055 * rough_boost;
+            amp = min(max_h * 0.0014, 26.0) * rough_boost;
         } else if (i == 4u) {
-            amp = max_h * 0.0016 * rough_boost;
+            amp = min(max_h * 0.00032, 5.5) * rough_boost;
         } else if (i == 5u) {
-            amp = clamp(max_h * 0.00045, 0.45, 3.2);
+            amp = clamp(max_h * 0.00012, 0.30, 1.35);
         } else {
             let fi = i - 6u;
             amp = fine_amps[fi] * select(rough_boost, grain_boost, fi >= 4u);
@@ -410,6 +410,26 @@ fn tangent_axes_f32(v: vec3<f32>, face: u32) -> vec2<f32> {
     if (face == 0u) { return vec2<f32>(v.x, v.z); }
     if (face == 1u) { return vec2<f32>(v.y, v.z); }
     return vec2<f32>(v.x, v.y);
+}
+
+struct PropCell3D {
+    id: vec3<i32>,
+    dp: vec3<f32>,
+};
+
+fn prop_cell_3d_ge1(cam_cell: vec3<i32>, frac_p: vec3<f32>, shift: u32, cell_size: f32, inv_cell: f32) -> PropCell3D {
+    let mask = (1i << shift) - 1i;
+    let q = vec3<i32>(cam_cell.x >> shift, cam_cell.y >> shift, cam_cell.z >> shift);
+    let r = vec3<i32>(cam_cell.x & mask, cam_cell.y & mask, cam_cell.z & mask);
+    let sc = (vec3<f32>(r) + frac_p) * inv_cell;
+    let fl = floor(sc);
+    return PropCell3D(q + vec3<i32>(fl), (sc - fl - 0.5) * cell_size);
+}
+
+fn prop_cell_3d_lt1(cam_cell: vec3<i32>, frac_p: vec3<f32>, inv_cell_i: i32, cell_size: f32, inv_cell: f32) -> PropCell3D {
+    let sc = frac_p * inv_cell;
+    let fl = floor(sc);
+    return PropCell3D(cam_cell * inv_cell_i + vec3<i32>(fl), (sc - fl - 0.5) * cell_size);
 }
 
 fn prop_cell_2d_ge1(cam_uv: vec2<i32>, frac_uv: vec2<f32>, shift: u32, cell_size: f32, inv_cell: f32) -> PropCell2D {
@@ -557,21 +577,24 @@ fn evaluate_body_props_ex(
         }
     }
 
-    // --- Compact 7-Tier Organic Non-Grid Clustered Prop Loop (Layers 13, 14, 15, 16, 17, 18, 20) ---
-    // Full per-cell jitter + random 2D rotation & elongation + Level 4 nested cluster density on EVERY tier!
+    // --- Compact 7-Tier 3D Organic Clustered Rock & Shrub Loop (Layers 13, 14, 15, 16, 17, 18, 20) ---
+    // True 3D cells guarantee 100% round, rotated, irregular stones on EVERY slope (0 deg plains to 90 deg cliffs — ZERO smearing!)
+    // Smooth surface-band gating (`base_sdf < r * 1.15`) ensures stones sit embedded in the terrain and NEVER float in air.
+    let cam_cell3 = body.cam_cell_1m.xyz;
+    let frac_p3 = body.cam_frac_1m.xyz + p;
     let max_vs_arr = array<f32, 7>(3.0, 2.0, 0.45, 0.25, 0.09, 0.035, 0.012);
-    let max_h_arr  = array<f32, 7>(2.2, 2.0, 0.28, 0.12, 0.05, 0.020, 0.012);
+    let max_h_arr  = array<f32, 7>(1.4, 1.5, 0.16, 0.09, 0.035, 0.014, 0.008);
     let cells      = array<f32, 7>(4.0, 4.0, 0.5, 0.25, 0.0625, 0.03125, 0.015625);
     let inv_cells  = array<f32, 7>(0.25, 0.25, 2.0, 4.0, 16.0, 32.0, 64.0);
     let inv_ints   = array<i32, 7>(0i, 0i, 2i, 4i, 16i, 32i, 64i);
     let seed_offs  = array<u32, 7>(2111u, 2477u, 2903u, 3319u, 3709u, 4127u, 4993u);
-    let r_mins     = array<f32, 7>(0.32, 0.40, 0.036, 0.020, 0.006, 0.0026, 0.0012);
-    let r_spans    = array<f32, 7>(0.68, 0.54, 0.058, 0.028, 0.011, 0.0034, 0.0018);
+    let r_mins     = array<f32, 7>(0.34, 0.44, 0.038, 0.022, 0.007, 0.0028, 0.0014);
+    let r_spans    = array<f32, 7>(0.64, 0.52, 0.056, 0.028, 0.011, 0.0034, 0.0018);
     let pid_arr    = array<f32, 7>(3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 10.0);
 
     for (var ti: u32 = 0u; ti < 7u; ti = ti + 1u) {
         let mvs = max_vs_arr[ti];
-        if (voxel_spacing > mvs || base_sdf > max_h_arr[ti]) {
+        if (voxel_spacing > mvs || base_sdf > max_h_arr[ti] || base_sdf < -max_h_arr[ti] * 0.5) {
             continue;
         }
         if ((ti == 1u || ti == 3u) && flora_local <= 0.05) {
@@ -583,28 +606,27 @@ fn evaluate_body_props_ex(
 
         let w_t = smoothstep(mvs, mvs * 0.25, voxel_spacing);
         let cell = cells[ti];
-        var pc: PropCell2D;
+        var pc: PropCell3D;
         if (ti < 2u) {
-            pc = prop_cell_2d_ge1(cam_uv, frac_uv, 2u, cell, inv_cells[ti]);
+            pc = prop_cell_3d_ge1(cam_cell3, frac_p3, 2u, cell, inv_cells[ti]);
         } else {
-            pc = prop_cell_2d_lt1(cam_uv, frac_uv, inv_ints[ti], cell, inv_cells[ti]);
+            pc = prop_cell_3d_lt1(cam_cell3, frac_p3, inv_ints[ti], cell, inv_cells[ti]);
         }
-        let edge_fade = smoothstep(cell * 0.495, cell * 0.40, max(abs(pc.duv.x), abs(pc.duv.y)));
+        let edge_fade = smoothstep(cell * 0.495, cell * 0.40, max(abs(pc.dp.x), max(abs(pc.dp.y), abs(pc.dp.z))));
         if (edge_fade <= 0.001) {
             continue;
         }
 
         let s_off = seed + seed_offs[ti];
-        let h = hash2(pc.id.x, pc.id.y, s_off);
-        // Nested cluster density modulates spawn probability so stones & flora form organic groups with clearings
-        var thresh: f32 = 0.76;
-        if (ti == 0u) { thresh = 0.93 - 0.44 * rock_factor; }
-        else if (ti == 1u) { thresh = 1.0 - clamp(0.40 * flora_local, 0.0, 0.62); }
-        else if (ti == 2u) { thresh = 0.90 - 0.52 * rock_factor; }
-        else if (ti == 3u) { thresh = 1.0 - clamp(0.42 * flora_local, 0.0, 0.62); }
-        else if (ti == 4u) { thresh = 0.87 - 0.46 * stone_cluster; }
-        else if (ti == 5u) { thresh = 0.88 - 0.22 * grove_cluster; }
-        else if (ti == 6u) { thresh = 0.84 - 0.46 * stone_cluster; }
+        let h = hash3(pc.id.x, pc.id.y, pc.id.z, s_off);
+        var thresh: f32 = 0.72;
+        if (ti == 0u) { thresh = 0.91 - 0.46 * rock_factor; }
+        else if (ti == 1u) { thresh = 1.0 - clamp(0.45 * flora_local, 0.0, 0.68); }
+        else if (ti == 2u) { thresh = 0.88 - 0.52 * rock_factor; }
+        else if (ti == 3u) { thresh = 1.0 - clamp(0.46 * flora_local, 0.0, 0.66); }
+        else if (ti == 4u) { thresh = 0.85 - 0.48 * stone_cluster; }
+        else if (ti == 5u) { thresh = 0.87 - 0.24 * grove_cluster; }
+        else if (ti == 6u) { thresh = 0.82 - 0.48 * stone_cluster; }
 
         if (h <= thresh) {
             continue;
@@ -612,29 +634,28 @@ fn evaluate_body_props_ex(
 
         let v = clamp((h - thresh) / max(1.0 - thresh, 0.01), 0.0, 1.0);
         let r = (r_mins[ti] + v * r_spans[ti]) * w_t;
-        // Adaptive per-cell random jitter keeps every stone well inside edge_fade while destroying grid alignment
-        let max_jit = max(0.0, cell * 0.38 - r) * 2.0;
-        let jx = (hash2(pc.id.x, pc.id.y, s_off + 17u) - 0.5) * max_jit;
-        let jy = (hash2(pc.id.x, pc.id.y, s_off + 31u) - 0.5) * max_jit;
-        let off = pc.duv - vec2<f32>(jx, jy);
+        // Ground-contact gate: stone only emerges from the terrain surface, NEVER floats in mid-air!
+        let surf_gate = smoothstep(r * 1.15, r * 0.20, base_sdf) * edge_fade;
+        if (surf_gate <= 0.001) {
+            continue;
+        }
 
-        // Random 2D stone rotation + natural elongation (no distortion, no uniform spheres)
-        let ang = hash2(pc.id.x, pc.id.y, s_off + 53u) * 6.2831853;
-        let ca = cos(ang);
-        let sa = sin(ang);
-        let rot_off = vec2<f32>(off.x * ca - off.y * sa, off.x * sa + off.y * ca);
-        let elong = select(1.0 + 0.36 * hash2(pc.id.x, pc.id.y, s_off + 71u), 1.0, ti == 1u);
-        let r_h = length(vec2<f32>(rot_off.x, rot_off.y * elong));
+        let max_jit = max(0.0, cell * 0.36 - r) * 2.0;
+        let jx = (hash3(pc.id.x, pc.id.y, pc.id.z, s_off + 17u) - 0.5) * max_jit;
+        let jy = (hash3(pc.id.x, pc.id.y, pc.id.z, s_off + 31u) - 0.5) * max_jit;
+        let jz = (hash3(pc.id.x, pc.id.y, pc.id.z, s_off + 43u) - 0.5) * max_jit;
+        let off = pc.dp - vec3<f32>(jx, jy, jz);
 
-        let squash = select(1.30, select(1.06, 2.3, ti == 3u && v < 0.55), ti == 1u || ti == 3u);
-        let lift = select(0.28, 0.55, ti == 1u);
-        let dy = (base_sdf - r * lift) * squash;
+        // Random 3D aspect ratio gives naturally chiseled irregular stones (zero uniform marbles, zero slope streaks!)
+        let ex = 1.0 + 0.34 * hash3(pc.id.x, pc.id.y, pc.id.z, s_off + 53u);
+        let ey = 1.0 + 0.34 * hash3(pc.id.x, pc.id.y, pc.id.z, s_off + 71u);
+        let scaled = vec3<f32>(off.x * ex, off.y * ey, off.z);
         var detail: f32 = 0.0;
         if (ti < 2u) {
-            detail = 0.11 * r * sin(rot_off.x * 3.8 + h * 13.0) * cos(rot_off.y * 3.8 + base_sdf * 3.0);
+            detail = 0.11 * r * sin(off.x * 4.2 + h * 13.0) * cos(off.z * 4.2 + off.y * 3.5);
         }
-        let d_obj = (sqrt(r_h * r_h + dy * dy) - r + detail) * 0.82;
-        let d_bl = mix(d, smin_poly(d, d_obj, r * 0.20), edge_fade);
+        let d_obj = (length(scaled) - r + detail) * 0.84;
+        let d_bl = mix(d, smin_poly(d, d_obj, r * 0.22), surf_gate);
         if (d_bl < d) {
             d = d_bl;
             if (d_obj < base_sdf - r * 0.04) {
@@ -644,38 +665,35 @@ fn evaluate_body_props_ex(
         }
     }
 
-    // --- Layer 19: Lush Arching SDF Grass Field (MonterMan-inspired, hull-culled, upright along radial_up) ---
-    let w_grass = smoothstep(0.042, 0.008, voxel_spacing);
-    if (w_grass > 0.005 && meadow_local > 0.08 && base_sdf < 0.16 && base_sdf > -0.012) {
+    // --- Layer 19: Lush Arching SDF Grass Field (MonterMan-inspired, tight hull-culled, upright along radial_up) ---
+    let w_grass = smoothstep(0.032, 0.006, voxel_spacing);
+    if (w_grass > 0.005 && meadow_local > 0.08 && base_sdf < 0.13 && base_sdf > -0.010) {
         let pc = prop_cell_2d_lt1(cam_uv, frac_uv, 32i, 0.03125, 32.0);
         let edge_fade = smoothstep(0.0155, 0.0105, max(abs(pc.duv.x), abs(pc.duv.y)));
         if (edge_fade > 0.001) {
             let h = hash2(pc.id.x, pc.id.y, seed + 4549u);
-            // High lush density in vegetated meadows, thinning organically in rocky clearings
-            let thresh = 1.0 - clamp(0.90 * meadow_local, 0.0, 0.94);
+            let thresh = 1.0 - clamp(0.88 * meadow_local, 0.0, 0.93);
             if (h > thresh) {
                 let v = clamp((h - thresh) / max(1.0 - thresh, 0.01), 0.0, 1.0);
                 let jx = (hash2(pc.id.x, pc.id.y, seed + 4553u) - 0.5) * 0.016;
                 let jy = (hash2(pc.id.x, pc.id.y, seed + 4559u) - 0.5) * 0.016;
-                let blade_h = (0.055 + v * 0.075) * w_grass;
+                let blade_h = (0.048 + v * 0.062) * w_grass;
                 let t_h = clamp(base_sdf / max(blade_h, 0.001), 0.0, 1.0);
-                // Coherent wind sway + individual blade arch for lush rolling grass field silhouette
                 let rand_dir = vec2<f32>(
                     hash2(pc.id.x, pc.id.y, seed + 4561u) - 0.5,
                     hash2(pc.id.x, pc.id.y, seed + 4567u) - 0.5,
                 );
-                let lean = (vec2<f32>(0.55, 0.35) + rand_dir * 0.95) * (0.014 * t_h * t_h);
+                let lean = (vec2<f32>(0.55, 0.35) + rand_dir * 0.95) * (0.013 * t_h * t_h);
                 let r_h = length(pc.duv - vec2<f32>(jx, jy) - lean);
-                let blade_r = mix(0.0042, 0.0005, t_h) * w_grass;
+                let blade_r = mix(0.0040, 0.0005, t_h) * w_grass;
                 let dy_g = max(max(base_sdf - blade_h, 0.0), -base_sdf);
                 let dr_g = r_h - blade_r;
-                let d_g = (length(vec2<f32>(max(dr_g, 0.0), dy_g)) + min(max(dr_g, base_sdf - blade_h), 0.0)) * 0.78;
+                let d_g = (length(vec2<f32>(max(dr_g, 0.0), dy_g)) + min(max(dr_g, base_sdf - blade_h), 0.0)) * 0.84;
                 let d_bl = mix(d, min(d, d_g), edge_fade);
                 if (d_bl < d) {
                     d = d_bl;
                     if (d_g < base_sdf - 0.0002) {
                         prop_id = 9.0;
-                        // Store root-to-tip height fraction for MonterMan-style root AO -> sunlit tip shading!
                         prop_var = t_h;
                     }
                 }

@@ -906,11 +906,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         if (max(direct.r, max(direct.g, direct.b)) < 0.22 && mat.is_water < 0.5) {
             ao = compute_sdf_ao(target_kind, target_idx, hit_p, normal, hit_voxel, hit_level);
         }
-        // Atmospheric hemisphere sky fill light (keeps daytime shadows softly blue-lit; airless moons remain crisp & dark)
+        // Atmospheric hemisphere sky fill light + subtle starlight/planetshine bounce on airless moons
         let day_sky = smoothstep(-0.14, 0.35, dot(r_up, main_sun_dir));
         let hemi = 0.45 + 0.55 * max(dot(shade_n, r_up), 0.0);
         let sky_fill = body.atmo_col_dens.rgb * (0.16 * clamp(body.atmo_col_dens.w, 0.0, 1.2) * day_sky * hemi);
-        let ambient = albedo * (vec3<f32>(0.024, 0.028, 0.038) + sky_fill) * ao;
+        let ambient = albedo * (vec3<f32>(0.042, 0.046, 0.054) + sky_fill) * ao;
         let lit_col = apply_atmosphere_body(direct + ambient, rd, t_hit, true, body);
         return vec4<f32>(lit_col, 1.0);
     }
