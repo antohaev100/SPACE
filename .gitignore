@@ -1,4 +1,6 @@
 /target
 /dist
 /run_artifacts
+/colab_artifacts
+.colab.env.json
 Cargo.lock
