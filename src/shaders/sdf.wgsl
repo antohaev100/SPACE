@@ -480,11 +480,17 @@ fn eval_nested_biome(body: BodyGpu, p: vec3<f32>, alt_rel: f32, lat: f32) -> vec
     return vec4<f32>(temp_l2, moist_l2, sub_veg_l3, rock_cluster_l4);
 }
 
-// Evaluates all 100% procedural SDF prop layers (Layers 12..20) with vertical radial_up alignment,
-// nested biome clustering, non-grid organic scatter, and lush arching MonterMan-style grass fields:
-//   1.0 = Tree Trunk, 2.0 = Tree Canopy, 3.0 = Boulder, 4.0 = Bush/Shrub,
-//   5.0 = Cobble/Large Rock, 6.0 = Pinecone/Fruit/Leaf, 7.0 = Pebble/Acorn/Nut,
-//   8.0 = Natural Pellet, 9.0 = Grass Blade, 10.0 = Gravel/Tiny Stone.
+fn sd_taper_capsule(p: vec3<f32>, a: vec3<f32>, b: vec3<f32>, ra: f32, rb: f32) -> f32 {
+    let pa = p - a;
+    let ba = b - a;
+    let h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6), 0.0, 1.0);
+    return length(pa - ba * h) - mix(ra, rb, h);
+}
+
+// Evaluates all 100% procedural SDF prop layers (Layers 12..20 + hierarchical tree branches):
+//   1.0 = Tree Trunk, 2.0 = Tree Branch, 3.0 = Tree Canopy, 4.0 = Boulder, 5.0 = Bush/Shrub,
+//   6.0 = Cobble/Large Rock, 7.0 = Pinecone/Fruit/Leaf, 8.0 = Pebble/Acorn/Nut,
+//   9.0 = Natural Pellet, 10.0 = Grass Blade, 11.0 = Gravel/Tiny Stone.
 fn evaluate_body_props_ex(
     body: BodyGpu,
     p: vec3<f32>,
@@ -534,44 +540,93 @@ fn evaluate_body_props_ex(
     var prop_id: f32 = 0.0;
     var prop_var: f32 = 0.0;
 
-    // --- Layer 12: Trees (16m cell, strictly contained inside edge_fade, upright along radial_up) ---
+    // --- Layer 12 + 12b: Trees & Closer Hierarchical Branches (16m cell, strictly contained inside edge_fade) ---
     let w_tree = smoothstep(6.0, 1.5, voxel_spacing);
-    if (w_tree > 0.005 && flora_local > 0.10 && base_sdf < 9.0 && base_sdf > -0.45) {
+    if (w_tree > 0.005 && flora_local > 0.10 && base_sdf < 9.5 && base_sdf > -0.45) {
         let pc = prop_cell_2d_ge1(cam_uv, frac_uv, 4u, 16.0, 0.0625);
         let edge_fade = smoothstep(7.9, 5.6, max(abs(pc.duv.x), abs(pc.duv.y)));
         if (edge_fade > 0.001) {
             let h = hash2(pc.id.x, pc.id.y, seed + 1777u);
             let thresh = 1.0 - clamp(0.54 * flora_local, 0.0, 0.72);
             if (h > thresh) {
-                // Keep jitter + canopy_r <= 5.2m < 5.6m inner edge_fade so canopies NEVER clip cell boundaries!
-                let jx = (hash2(pc.id.x, pc.id.y, seed + 1789u) - 0.5) * 4.4;
-                let jy = (hash2(pc.id.x, pc.id.y, seed + 1801u) - 0.5) * 4.4;
+                // Keep jitter (<=2.0m) + branch/canopy reach (<=3.1m) = 5.1m < 5.6m inner edge_fade!
+                let jx = (hash2(pc.id.x, pc.id.y, seed + 1789u) - 0.5) * 4.0;
+                let jy = (hash2(pc.id.x, pc.id.y, seed + 1801u) - 0.5) * 4.0;
                 let off = pc.duv - vec2<f32>(jx, jy);
-                let r_h = length(off);
                 let size_v = clamp((h - thresh) / max(1.0 - thresh, 0.01), 0.0, 1.0);
                 let s_w = w_tree * edge_fade;
 
-                let trunk_h = (2.6 + size_v * 2.0) * w_tree;
-                let trunk_r = (0.28 + size_v * 0.18) * w_tree * clamp(1.0 - base_sdf / max(trunk_h * 1.9, 0.1), 0.52, 1.0);
-                let dy_t = max(max(base_sdf - trunk_h, 0.0), -base_sdf);
-                let dr_t = r_h - trunk_r;
-                let d_trunk = (length(vec2<f32>(max(dr_t, 0.0), dy_t)) + min(max(dr_t, base_sdf - trunk_h), 0.0)) * 0.78;
+                let trunk_h = (3.0 + size_v * 2.2) * w_tree;
+                let trunk_r = (0.28 + size_v * 0.16) * w_tree;
+                let lean_x = (hash2(pc.id.x, pc.id.y, seed + 1811u) - 0.5) * 0.45 * w_tree;
+                let lean_z = (hash2(pc.id.x, pc.id.y, seed + 1823u) - 0.5) * 0.45 * w_tree;
+                let tp = vec3<f32>(off.x, base_sdf, off.y);
+                let trunk_top = vec3<f32>(lean_x, trunk_h, lean_z);
 
-                let canopy_r = (1.5 + size_v * 1.2) * w_tree;
-                let canopy_y = trunk_h + canopy_r * 0.65;
-                let c_dy = (base_sdf - canopy_y) * 1.08;
-                let bump = 0.14 * canopy_r * (sin(off.x * 2.2 + h * 19.0) * cos(off.y * 2.2 + base_sdf * 1.8));
-                let d_canopy = (sqrt(r_h * r_h + c_dy * c_dy) - canopy_r + bump) * 0.78;
+                // Gently flared root collar + tapering wooden trunk
+                let flare = (1.0 - smoothstep(0.0, 0.75, base_sdf)) * trunk_r * 0.42;
+                let d_trunk = (sd_taper_capsule(tp, vec3<f32>(0.0, -0.15, 0.0), trunk_top, trunk_r + flare, trunk_r * 0.46)) * 0.78;
 
-                let dt_b = mix(d, smin_poly(d, d_trunk, 0.20 * w_tree), s_w);
+                // Closer hierarchical child generation: radiating tapering branches emerging from upper trunk!
+                let w_branch = pixel_layer_weight(1.4, voxel_spacing) * w_tree;
+                var d_branch: f32 = 1e9;
+                // Main upper crown anchored at trunk apex
+                let crown_r = (1.15 + size_v * 0.75) * w_tree;
+                let crown_c = trunk_top + vec3<f32>(0.0, crown_r * 0.72, 0.0);
+                let c_rel = tp - crown_c;
+                let bump = 0.14 * crown_r * (sin(c_rel.x * 2.6 + h * 19.0) * cos(c_rel.z * 2.6 + c_rel.y * 2.2));
+                var d_canopy = (length(vec3<f32>(c_rel.x, c_rel.y * 1.15, c_rel.z)) - crown_r + bump) * 0.78;
+
+                if (w_branch > 0.01 || base_sdf > trunk_h * 0.40) {
+                    let base_ang = h * 6.2831853;
+                    for (var bi: u32 = 0u; bi < 4u; bi = bi + 1u) {
+                        let fb = f32(bi);
+                        let frac_h = 0.48 + 0.13 * fb;
+                        let ang = base_ang + fb * 1.62 + 0.25 * sin(fb * 3.1 + h * 7.0);
+                        let dir_xz = vec2<f32>(cos(ang), sin(ang));
+                        let b_len = (1.10 + 0.65 * size_v) * (1.0 - 0.11 * fb) * w_tree;
+                        let b_rise = b_len * (0.48 + 0.16 * (fb % 2.0));
+                        let a_pt = trunk_top * frac_h;
+                        let b_tip = a_pt + vec3<f32>(dir_xz.x * b_len, b_rise, dir_xz.y * b_len);
+
+                        if (w_branch > 0.01) {
+                            let b_tip_scaled = mix(a_pt, b_tip, w_branch);
+                            let d_b = sd_taper_capsule(
+                                tp,
+                                a_pt,
+                                b_tip_scaled,
+                                trunk_r * 0.36 * w_branch,
+                                trunk_r * 0.10 * w_branch,
+                            ) * 0.78;
+                            d_branch = min(d_branch, d_b);
+                        }
+
+                        // Multi-lobe foliage cluster anchored right on each branch tip (replaces lollipop sphere!)
+                        let sub_r = (0.78 + 0.42 * size_v) * (0.85 + 0.15 * (fb % 2.0)) * w_tree;
+                        let sub_c = b_tip + vec3<f32>(dir_xz.x * 0.22, sub_r * 0.32, dir_xz.y * 0.22);
+                        let sr = tp - sub_c;
+                        let sbump = 0.12 * sub_r * sin(sr.x * 3.4 + fb * 4.1) * cos(sr.z * 3.4 + sr.y * 2.8);
+                        let d_sub = (length(vec3<f32>(sr.x, sr.y * 1.18, sr.z)) - sub_r + sbump) * 0.78;
+                        d_canopy = smin_poly(d_canopy, d_sub, 0.28 * w_tree);
+                    }
+                }
+
+                let d_wood = smin_poly(d_trunk, d_branch, 0.10 * w_tree);
+                let dt_b = mix(d, smin_poly(d, d_wood, 0.18 * w_tree), s_w);
                 if (dt_b < d) {
                     d = dt_b;
-                    if (d_trunk < base_sdf - 0.02 && d_trunk <= d_canopy) { prop_id = 1.0; prop_var = size_v; }
+                    if (d_wood < base_sdf - 0.015 && d_wood <= d_canopy) {
+                        prop_id = select(1.0, 2.0, d_branch < d_trunk);
+                        prop_var = size_v;
+                    }
                 }
-                let dc_b = mix(d, smin_poly(d, d_canopy, 0.26 * w_tree), s_w);
+                let dc_b = mix(d, smin_poly(d, d_canopy, 0.22 * w_tree), s_w);
                 if (dc_b < d) {
                     d = dc_b;
-                    if (d_canopy < base_sdf - 0.02 && d_canopy < d_trunk) { prop_id = 2.0; prop_var = size_v; }
+                    if (d_canopy < base_sdf - 0.015 && d_canopy < d_wood) {
+                        prop_id = 3.0;
+                        prop_var = size_v;
+                    }
                 }
             }
         }
@@ -590,7 +645,7 @@ fn evaluate_body_props_ex(
     let seed_offs  = array<u32, 7>(2111u, 2477u, 2903u, 3319u, 3709u, 4127u, 4993u);
     let r_mins     = array<f32, 7>(0.34, 0.44, 0.038, 0.022, 0.007, 0.0028, 0.0014);
     let r_spans    = array<f32, 7>(0.64, 0.52, 0.056, 0.028, 0.011, 0.0034, 0.0018);
-    let pid_arr    = array<f32, 7>(3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 10.0);
+    let pid_arr    = array<f32, 7>(4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 11.0);
 
     for (var ti: u32 = 0u; ti < 7u; ti = ti + 1u) {
         let mvs = max_vs_arr[ti];
@@ -665,35 +720,36 @@ fn evaluate_body_props_ex(
         }
     }
 
-    // --- Layer 19: Lush Arching SDF Grass Field (MonterMan-inspired, tight hull-culled, upright along radial_up) ---
+    // --- Layer 19: Lush Arching SDF Grass Field (strictly contained inside cell edge_fade: zero chopped blades!) ---
     let w_grass = smoothstep(0.032, 0.006, voxel_spacing);
-    if (w_grass > 0.005 && meadow_local > 0.08 && base_sdf < 0.13 && base_sdf > -0.010) {
+    if (w_grass > 0.005 && meadow_local > 0.08 && base_sdf < 0.12 && base_sdf > -0.010) {
         let pc = prop_cell_2d_lt1(cam_uv, frac_uv, 32i, 0.03125, 32.0);
-        let edge_fade = smoothstep(0.0155, 0.0105, max(abs(pc.duv.x), abs(pc.duv.y)));
+        let edge_fade = smoothstep(0.0156, 0.0128, max(abs(pc.duv.x), abs(pc.duv.y)));
         if (edge_fade > 0.001) {
             let h = hash2(pc.id.x, pc.id.y, seed + 4549u);
             let thresh = 1.0 - clamp(0.88 * meadow_local, 0.0, 0.93);
             if (h > thresh) {
                 let v = clamp((h - thresh) / max(1.0 - thresh, 0.01), 0.0, 1.0);
-                let jx = (hash2(pc.id.x, pc.id.y, seed + 4553u) - 0.5) * 0.016;
-                let jy = (hash2(pc.id.x, pc.id.y, seed + 4559u) - 0.5) * 0.016;
-                let blade_h = (0.048 + v * 0.062) * w_grass;
+                // Keep jitter (<=0.005) + lean (<=0.0045) + radius (<=0.0032) = 0.0127 < 0.0128 inner edge_fade!
+                let jx = (hash2(pc.id.x, pc.id.y, seed + 4553u) - 0.5) * 0.010;
+                let jy = (hash2(pc.id.x, pc.id.y, seed + 4559u) - 0.5) * 0.010;
+                let blade_h = (0.044 + v * 0.056) * w_grass;
                 let t_h = clamp(base_sdf / max(blade_h, 0.001), 0.0, 1.0);
                 let rand_dir = vec2<f32>(
                     hash2(pc.id.x, pc.id.y, seed + 4561u) - 0.5,
                     hash2(pc.id.x, pc.id.y, seed + 4567u) - 0.5,
                 );
-                let lean = (vec2<f32>(0.55, 0.35) + rand_dir * 0.95) * (0.013 * t_h * t_h);
+                let lean = (vec2<f32>(0.55, 0.35) + rand_dir * 0.85) * (0.0045 * t_h * t_h);
                 let r_h = length(pc.duv - vec2<f32>(jx, jy) - lean);
-                let blade_r = mix(0.0040, 0.0005, t_h) * w_grass;
+                let blade_r = mix(0.0034, 0.0005, t_h) * w_grass;
                 let dy_g = max(max(base_sdf - blade_h, 0.0), -base_sdf);
                 let dr_g = r_h - blade_r;
-                let d_g = (length(vec2<f32>(max(dr_g, 0.0), dy_g)) + min(max(dr_g, base_sdf - blade_h), 0.0)) * 0.84;
-                let d_bl = mix(d, min(d, d_g), edge_fade);
+                let d_g = (length(vec2<f32>(max(dr_g, 0.0), dy_g)) + min(max(dr_g, base_sdf - blade_h), 0.0)) * 0.82;
+                let d_bl = mix(d, smin_poly(d, d_g, 0.002 * w_grass), edge_fade);
                 if (d_bl < d) {
                     d = d_bl;
                     if (d_g < base_sdf - 0.0002) {
-                        prop_id = 9.0;
+                        prop_id = 10.0;
                         prop_var = t_h;
                     }
                 }
@@ -796,6 +852,26 @@ fn evaluate_single_body_sdf(body: BodyGpu, p: vec3<f32>, voxel_spacing: f32) -> 
         d_sphere = length(p - body.rel_pos_radius.xyz) - body.rel_pos_radius.w;
     }
     return evaluate_single_body_sdf_at_sph(body, p, d_sphere, sph_delta, voxel_spacing);
+}
+
+fn evaluate_prop_class_at_hit(body: BodyGpu, p: vec3<f32>, d_sphere: f32, hit_voxel: f32) -> vec2<f32> {
+    if (hit_voxel >= 6.5 || body.ridge_dist.w >= 1.5e9) {
+        return vec2<f32>(0.0, 0.0);
+    }
+    let fast_close = body.radial_up_shell.w <= body.rel_pos_radius.w * 0.25 && dot(p, p) < 10000.0 && hit_voxel < 2.0;
+    var d_after_macro: f32;
+    var cont_s: f32 = body.biome_params.w;
+    if (fast_close) {
+        let macro_delta = dot(body.macro_grad_shell.xyz, p);
+        d_after_macro = body.macro_grad_shell.w + precise_sphere_delta(body, p) - macro_delta;
+    } else {
+        let macro_res = eval_macro_layers_gpu(body, p, hit_voxel);
+        d_after_macro = d_sphere - macro_res.x;
+        cont_s = macro_res.y;
+    }
+    let base_d = d_after_macro - evaluate_body_fine_octaves(body, p, d_after_macro, cont_s, hit_voxel);
+    let pr = evaluate_body_props_ex(body, p, d_sphere, base_d, hit_voxel);
+    return vec2<f32>(pr.y, pr.z);
 }
 
 // --- Per-Hit Hierarchical Material Classifier (Evaluated ONCE on Surface Hit) ---
@@ -952,56 +1028,57 @@ fn evaluate_body_material(
         }
     }
 
-    // 3. Per-Prop Material Classification (Layers 12..20)
+    // 3. Per-Prop Material Classification (Layers 12..20 + Tree Branches)
     if (hit_voxel < 6.5 && body.ridge_dist.w < 1.5e9) {
-        let fast_close = body.radial_up_shell.w <= body.rel_pos_radius.w * 0.25 && dot(p, p) < 10000.0 && hit_voxel < 2.0;
-        var d_after_macro: f32;
-        var cont_s: f32 = body.biome_params.w;
-        if (fast_close) {
-            let macro_delta = dot(body.macro_grad_shell.xyz, p);
-            d_after_macro = body.macro_grad_shell.w + precise_sphere_delta(body, p) - macro_delta;
-        } else {
-            let macro_res = eval_macro_layers_gpu(body, p, hit_voxel);
-            d_after_macro = d_sphere - macro_res.x;
-            cont_s = macro_res.y;
-        }
-        let base_d = d_after_macro - evaluate_body_fine_octaves(body, p, d_after_macro, cont_s, hit_voxel);
-        let pr = evaluate_body_props_ex(body, p, d_sphere, base_d, hit_voxel);
-        let pid = pr.y;
-        let pvar = pr.z;
+        let pr = evaluate_prop_class_at_hit(body, p, d_sphere, hit_voxel);
+        let pid = pr.x;
+        let pvar = pr.y;
 
         if (pid > 0.5) {
             if (pid < 1.5) {
-                col = mix(vec3<f32>(0.20, 0.13, 0.07), body.ridge_dist.rgb * 0.42, 0.35) * (0.85 + 0.30 * pvar);
-                rough = 0.88; spec_s = 0.08;
+                // 1: Tree Trunk (dark furrowed bark)
+                col = mix(vec3<f32>(0.18, 0.11, 0.06), body.ridge_dist.rgb * 0.38, 0.32) * (0.85 + 0.30 * pvar);
+                rough = 0.90; spec_s = 0.07;
             } else if (pid < 2.5) {
-                col = clamp(body.flora_col_pad.rgb * vec3<f32>(0.82 + 0.32 * pvar, 0.90 + 0.24 * pvar, 0.80 + 0.20 * (1.0 - pvar)), vec3<f32>(0.02), vec3<f32>(0.85));
-                rough = 0.86; spec_s = 0.09;
+                // 2: Tree Branches (slightly warmer/lighter bark limbs)
+                col = mix(vec3<f32>(0.24, 0.15, 0.08), body.ridge_dist.rgb * 0.44, 0.28) * (0.88 + 0.24 * pvar);
+                rough = 0.88; spec_s = 0.08;
             } else if (pid < 3.5) {
+                // 3: Tree Canopy Foliage
+                col = clamp(body.flora_col_pad.rgb * vec3<f32>(0.76 + 0.32 * pvar, 0.88 + 0.24 * pvar, 0.72 + 0.20 * (1.0 - pvar)), vec3<f32>(0.02), vec3<f32>(0.85));
+                rough = 0.86; spec_s = 0.09;
+            } else if (pid < 4.5) {
+                // 4: Boulder
                 col = mix(body.ridge_dist.rgb, body.plain_albedo.rgb, 0.30) * (0.82 + 0.34 * pvar);
                 rough = 0.78; spec_s = 0.16;
-            } else if (pid < 4.5) {
-                col = body.flora_col_pad.rgb * (0.95 + 0.30 * pvar);
-                rough = 0.85; spec_s = 0.09;
             } else if (pid < 5.5) {
+                // 5: Bush / Tall Shrub
+                col = body.flora_col_pad.rgb * (0.88 + 0.30 * pvar);
+                rough = 0.85; spec_s = 0.09;
+            } else if (pid < 6.5) {
+                // 6: Cobble / Large Rock
                 col = mix(body.ridge_dist.rgb, body.basin_rough.rgb, 0.35) * (0.86 + 0.28 * pvar);
                 rough = 0.74; spec_s = 0.18;
-            } else if (pid < 6.5) {
+            } else if (pid < 7.5) {
+                // 7: Pinecone / Fruit / Leaf
                 col = clamp(mix(body.flora_col_pad.rgb * vec3<f32>(1.45, 0.95, 0.55), vec3<f32>(0.38, 0.20, 0.09), pvar), vec3<f32>(0.03), vec3<f32>(0.82));
                 rough = 0.76; spec_s = 0.14;
-            } else if (pid < 7.5) {
+            } else if (pid < 8.5) {
+                // 8: Pebble / Acorn / Nut
                 col = mix(mix(body.ridge_dist.rgb, body.dune_col_pad.rgb, 0.45), vec3<f32>(0.32, 0.19, 0.10), flora_density * 0.65) * (0.85 + 0.30 * pvar);
                 rough = 0.68; spec_s = 0.20;
-            } else if (pid < 8.5) {
+            } else if (pid < 9.5) {
+                // 9: Natural Pellet
                 col = mix(vec3<f32>(0.22, 0.16, 0.10), body.plain_albedo.rgb * 0.60, 0.40) * (0.88 + 0.24 * pvar);
                 rough = 0.82; spec_s = 0.12;
-            } else if (pid < 9.5) {
-                // MonterMan-inspired grass blade vertical AO: deep shadowed root -> vibrant sunlit yellow-green tip
+            } else if (pid < 10.5) {
+                // 10: Grass Blade (MonterMan root AO -> vibrant sunlit yellow-green tip)
                 let root_col = body.flora_col_pad.rgb * vec3<f32>(0.24, 0.34, 0.18);
                 let tip_col = body.flora_col_pad.rgb * vec3<f32>(1.18, 1.44, 0.66);
                 col = mix(root_col, tip_col, pow(clamp(pvar, 0.0, 1.0), 0.72));
                 rough = 0.74; spec_s = 0.18;
             } else {
+                // 11: Gravel / Tiny Stone
                 col = mix(body.ridge_dist.rgb, body.dune_col_pad.rgb, 0.40) * (0.78 + 0.42 * pvar);
                 rough = 0.72; spec_s = 0.20;
             }

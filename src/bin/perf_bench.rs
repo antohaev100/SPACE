@@ -56,7 +56,7 @@ struct DebugViewSpec {
     overlay_flags: u32,
 }
 
-const ALL_DEBUG_VIEWS: [DebugViewSpec; 12] = [
+const ALL_DEBUG_VIEWS: [DebugViewSpec; 18] = [
     DebugViewSpec { id: "mode_1_lod_level", mode: 1, overlay_flags: 0 },
     DebugViewSpec { id: "mode_2_pixel_ratio", mode: 2, overlay_flags: 0 },
     DebugViewSpec { id: "mode_3_tier_split", mode: 3, overlay_flags: 0 },
@@ -67,6 +67,12 @@ const ALL_DEBUG_VIEWS: [DebugViewSpec; 12] = [
     DebugViewSpec { id: "mode_13_albedo", mode: 13, overlay_flags: 0 },
     DebugViewSpec { id: "mode_15_shadows", mode: 15, overlay_flags: 0 },
     DebugViewSpec { id: "mode_17_hdr_luma", mode: 17, overlay_flags: 0 },
+    DebugViewSpec { id: "mode_18_macro_layers", mode: 18, overlay_flags: 0 },
+    DebugViewSpec { id: "mode_19_biomes", mode: 19, overlay_flags: 0 },
+    DebugViewSpec { id: "mode_20_climate_clusters", mode: 20, overlay_flags: 0 },
+    DebugViewSpec { id: "mode_21_prop_ids", mode: 21, overlay_flags: 0 },
+    DebugViewSpec { id: "mode_22_slope_relief", mode: 22, overlay_flags: 0 },
+    DebugViewSpec { id: "mode_23_layer_lod", mode: 23, overlay_flags: 0 },
     DebugViewSpec {
         id: "ovl_clipmap_grid",
         mode: 0,
@@ -205,6 +211,9 @@ fn parse_args() -> Result<CliArgs, String> {
                 debug_views = match v.as_str() {
                     "auto" => DebugViewSelection::Auto,
                     "all" => DebugViewSelection::All,
+                    "procgen" | "clipmap" | "raymarch" | "post" | "priority" => {
+                        DebugViewSelection::Profile(v.clone())
+                    }
                     s if s.starts_with("profile:") => {
                         DebugViewSelection::Profile(s.trim_start_matches("profile:").to_string())
                     }
@@ -496,6 +505,30 @@ fn scenario_priority_views(sc: DemoScenarioId) -> &'static [&'static str] {
             "mode_13_albedo",
             "mode_4_primary_steps",
         ],
+        DemoScenarioId::ProcgenMacroOrbital => &[
+            "mode_18_macro_layers",
+            "mode_19_biomes",
+            "mode_22_slope_relief",
+            "mode_13_albedo",
+        ],
+        DemoScenarioId::ProcgenMesoBiomes => &[
+            "mode_19_biomes",
+            "mode_20_climate_clusters",
+            "mode_22_slope_relief",
+            "mode_23_layer_lod",
+        ],
+        DemoScenarioId::ProcgenTreesRocks => &[
+            "mode_21_prop_ids",
+            "mode_8_normals",
+            "mode_20_climate_clusters",
+            "mode_23_layer_lod",
+        ],
+        DemoScenarioId::ProcgenMicroGround => &[
+            "mode_21_prop_ids",
+            "mode_8_normals",
+            "mode_23_layer_lod",
+            "mode_13_albedo",
+        ],
     }
 }
 
@@ -514,6 +547,14 @@ fn views_for_profile(profile: &str, sc: DemoScenarioId) -> Vec<DebugViewSpec> {
             "mode_8_normals",
             "mode_15_shadows",
             "mode_13_albedo",
+        ],
+        "procgen" => vec![
+            "mode_18_macro_layers",
+            "mode_19_biomes",
+            "mode_20_climate_clusters",
+            "mode_21_prop_ids",
+            "mode_22_slope_relief",
+            "mode_23_layer_lod",
         ],
         "post" => vec!["mode_3_tier_split", "mode_17_hdr_luma"],
         "all" => ALL_DEBUG_VIEWS.iter().map(|v| v.id).collect(),

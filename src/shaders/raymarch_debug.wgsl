@@ -1218,6 +1218,155 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             out_col = vec3<f32>(primary_shadow);
         } else if (debug.mode == 16u) {
             out_col = vec3<f32>(ao);
+        } else if (debug.mode == 18u) {
+            // Mode 18: ProcGen Macro Layers (Ocean bathymetry, Coastline, Continents, Mountain Ranges, Islands, Gas Bands)
+            let max_h = max(body.cam_frac_1m.w, 1.0);
+            let d_sph = precise_sphere_sdf(body, hit_p);
+            let ocean_lvl = body.ocean_params.x;
+            let alt_rel = (d_sph - ocean_lvl) / max_h;
+            if (body.meta_u32.w == 5u) {
+                let dir = normalize(hit_p - body.rel_pos_radius.xyz);
+                let bw = 0.5 + 0.5 * sin(dir.y * 14.0 * 3.14159265);
+                out_col = mix(vec3<f32>(0.10, 0.35, 0.90), vec3<f32>(0.98, 0.65, 0.15), bw);
+            } else if (abs(alt_rel) < 0.012) {
+                out_col = vec3<f32>(0.0, 0.98, 1.0); // crisp coastline contour
+            } else if (alt_rel < 0.0) {
+                let depth_t = clamp(-alt_rel / 0.35, 0.0, 1.0);
+                out_col = mix(vec3<f32>(0.06, 0.58, 0.78), vec3<f32>(0.03, 0.09, 0.32), depth_t);
+            } else {
+                let macro_res = eval_macro_layers_gpu(body, hit_p, max(hit_voxel, 16.0));
+                let is_island = macro_res.y < -0.02;
+                if (is_island) {
+                    out_col = mix(vec3<f32>(0.95, 0.85, 0.12), vec3<f32>(1.0, 0.45, 0.05), clamp(alt_rel * 2.5, 0.0, 1.0));
+                } else if (alt_rel < 0.34) {
+                    out_col = mix(vec3<f32>(0.18, 0.68, 0.34), vec3<f32>(0.68, 0.72, 0.24), alt_rel / 0.34);
+                } else {
+                    out_col = mix(vec3<f32>(0.92, 0.46, 0.12), vec3<f32>(0.96, 0.12, 0.18), clamp((alt_rel - 0.34) / 0.50, 0.0, 1.0));
+                }
+            }
+            let r_up = body_radial_up(body, hit_p);
+            out_col = out_col * (0.72 + 0.28 * max(dot(normal, r_up), 0.0));
+        } else if (debug.mode == 19u) {
+            // Mode 19: ProcGen Nested Biomes (Color-coded 6 Weighted Biomes + Lakes + Ocean)
+            let max_h = max(body.cam_frac_1m.w, 1.0);
+            let d_sph = precise_sphere_sdf(body, hit_p);
+            let ocean_lvl = body.ocean_params.x;
+            let ocean_frac = body.ocean_params.y;
+            let wetness = body.ocean_params.z;
+            let ice_frac = body.ocean_params.w;
+            let flora_density = body.biome_params.y;
+            let dune_frac = body.biome_params.z;
+            let r_up = body_radial_up(body, hit_p);
+            let slope = clamp(1.0 - max(dot(normal, r_up), 0.0), 0.0, 1.0);
+            let alt_rel = (d_sph - ocean_lvl) / max_h;
+            let lat = abs(r_up.y);
+            if (body.meta_u32.w == 5u) {
+                out_col = vec3<f32>(0.42, 0.28, 0.88);
+            } else if (wetness > 0.15 && ocean_frac > 0.02 && abs(d_sph - ocean_lvl) <= max(hit_voxel * 2.2, 0.35)) {
+                out_col = vec3<f32>(0.06, 0.16, 0.42); // Ocean
+            } else if (d_sph < ocean_lvl + max_h * 0.008) {
+                out_col = vec3<f32>(0.48, 0.26, 0.18); // Dry Ocean Basin
+            } else {
+                let nb = eval_nested_biome(body, hit_p, alt_rel, lat);
+                let temp_l2 = nb.x;
+                let moist_l2 = nb.y;
+                let sub_veg_l3 = nb.z;
+                let rock_cl_l4 = nb.w;
+                let ice_line = 0.94 - ice_frac * 0.62;
+                let glacier_raw = smoothstep(ice_line - 0.10, ice_line + 0.08, lat + max(alt_rel, 0.0) * 0.55)
+                    + select(0.0, 0.85 * ice_frac, ice_frac > 0.65);
+                let w_glacier = clamp(glacier_raw, 0.0, 1.0) * smoothstep(0.02, 0.12, ice_frac);
+                let w_alpine = clamp(smoothstep(0.42, 0.72, alt_rel) + smoothstep(0.42, 0.76, slope) * 0.85 + smoothstep(0.76, 0.96, rock_cl_l4) * 0.25, 0.0, 1.0);
+                let veg_avail = flora_density * smoothstep(0.004, 0.020, alt_rel) * (1.0 - w_glacier) * (1.0 - smoothstep(0.45, 0.74, slope));
+                let w_meadow = veg_avail * (0.45 + 0.55 * sub_veg_l3) * smoothstep(0.22, 0.58, temp_l2) * smoothstep(0.25, 0.62, moist_l2);
+                let w_forest = veg_avail * smoothstep(0.32, 0.78, sub_veg_l3) * smoothstep(0.15, 0.45, temp_l2) * (1.0 - smoothstep(0.68, 0.92, temp_l2)) * smoothstep(0.42, 0.78, moist_l2);
+                let w_savanna = veg_avail * smoothstep(0.48, 0.85, temp_l2) * (1.0 - smoothstep(0.35, 0.72, moist_l2));
+                let w_arid = clamp((1.0 - moist_l2) * (0.35 + 0.65 * temp_l2) * (0.25 + 0.90 * dune_frac), 0.0, 1.0) * (1.0 - w_glacier);
+                let w_plain = 0.22;
+                let num = vec3<f32>(0.55, 0.52, 0.42) * w_plain
+                    + vec3<f32>(0.20, 0.86, 0.56) * w_meadow * 2.2
+                    + vec3<f32>(0.04, 0.40, 0.22) * w_forest * 2.4
+                    + vec3<f32>(0.92, 0.72, 0.10) * w_savanna * 1.6
+                    + vec3<f32>(0.98, 0.44, 0.08) * w_arid * 1.4
+                    + vec3<f32>(0.54, 0.58, 0.66) * w_alpine * 1.5
+                    + vec3<f32>(0.84, 0.96, 1.00) * w_glacier * 2.6;
+                let den = max(w_plain + w_meadow * 2.2 + w_forest * 2.4 + w_savanna * 1.6 + w_arid * 1.4 + w_alpine * 1.5 + w_glacier * 2.6, 1e-4);
+                out_col = num / den;
+                if (hit_voxel < 25000.0 && body.ridge_dist.w < 1.5e9) {
+                    let n_lake = value_noise_pow2_ge1(body.cam_cell_1m.xyz, body.cam_frac_1m.xyz + hit_p, 14u, 1.0 / 16384.0, body.meta_u32.x + 388u);
+                    let lake_m = smoothstep(-0.52, -0.70, n_lake) * (1.0 - smoothstep(0.25, 0.50, slope));
+                    if (lake_m > 0.05) {
+                        out_col = mix(out_col, select(vec3<f32>(0.82, 0.78, 0.66), vec3<f32>(0.15, 0.42, 0.96), wetness > 0.5), lake_m);
+                    }
+                }
+            }
+            out_col = out_col * (0.76 + 0.24 * max(dot(normal, r_up), 0.0));
+        } else if (debug.mode == 20u) {
+            // Mode 20: ProcGen Climate & Nested Cluster Fields (R=Temp L2, G=Sub-Biome Veg/Grove L3, B=Rock Cluster L4)
+            let max_h = max(body.cam_frac_1m.w, 1.0);
+            let d_sph = precise_sphere_sdf(body, hit_p);
+            let r_up = body_radial_up(body, hit_p);
+            let alt_rel = (d_sph - body.ocean_params.x) / max_h;
+            let nb = eval_nested_biome(body, hit_p, alt_rel, abs(r_up.y));
+            out_col = vec3<f32>(nb.x, nb.z, nb.w);
+        } else if (debug.mode == 21u) {
+            // Mode 21: ProcGen Prop Class IDs (1=Trunk, 2=Branch, 3=Canopy, 4=Boulder, 5=Bush, 6=Cobble, 7=Pinecone, 8=Pebble, 9=Pellet, 10=Grass, 11=Gravel)
+            let d_sph = precise_sphere_sdf(body, hit_p);
+            let r_up = body_radial_up(body, hit_p);
+            let pr = evaluate_prop_class_at_hit(body, hit_p, d_sph, hit_voxel);
+            let pid = pr.x;
+            let pvar = pr.y;
+            let shade = 0.65 + 0.35 * max(dot(normal, r_up), 0.0);
+            if (pid < 0.5) {
+                out_col = vec3<f32>(0.16, 0.17, 0.20) * shade; // Base terrain
+            } else if (pid < 1.5) {
+                out_col = vec3<f32>(0.55, 0.27, 0.08) * shade; // 1: Tree Trunk (brown)
+            } else if (pid < 2.5) {
+                out_col = vec3<f32>(1.00, 0.55, 0.00) * shade; // 2: Tree Branch (bright orange)
+            } else if (pid < 3.5) {
+                out_col = vec3<f32>(0.12, 0.84, 0.32) * shade; // 3: Tree Canopy (vivid green)
+            } else if (pid < 4.5) {
+                out_col = vec3<f32>(0.94, 0.22, 0.64) * shade; // 4: Boulder (hot magenta)
+            } else if (pid < 5.5) {
+                out_col = vec3<f32>(0.64, 0.92, 0.16) * shade; // 5: Bush/Shrub (lime)
+            } else if (pid < 6.5) {
+                out_col = vec3<f32>(0.98, 0.88, 0.18) * shade; // 6: Cobble (yellow)
+            } else if (pid < 7.5) {
+                out_col = vec3<f32>(0.94, 0.18, 0.22) * shade; // 7: Pinecone/Leaf (red)
+            } else if (pid < 8.5) {
+                out_col = vec3<f32>(0.06, 0.82, 0.96) * shade; // 8: Pebble/Acorn (cyan)
+            } else if (pid < 9.5) {
+                out_col = vec3<f32>(0.68, 0.32, 0.98) * shade; // 9: Pellet (violet)
+            } else if (pid < 10.5) {
+                out_col = mix(vec3<f32>(0.04, 0.42, 0.22), vec3<f32>(0.35, 1.00, 0.55), clamp(pvar, 0.0, 1.0)); // 10: Grass Blade
+            } else {
+                out_col = vec3<f32>(0.98, 0.98, 1.00) * shade; // 11: Gravel (white)
+            }
+        } else if (debug.mode == 22u) {
+            // Mode 22: ProcGen Terrain Slope (0..55 deg Turbo) + Elevation Contours
+            let r_up = body_radial_up(body, hit_p);
+            let slope_deg = acos(clamp(dot(normal, r_up), 0.0, 1.0)) * 57.29578;
+            var sc = turbo_heatmap(clamp(slope_deg / 55.0, 0.0, 1.0));
+            let d_sph = precise_sphere_sdf(body, hit_p);
+            let contour_step = select(max(body.cam_frac_1m.w * 0.04, 10.0), 4.0, hit_voxel < 1.5);
+            let c_frac = fract(d_sph / contour_step);
+            if (c_frac < 0.04 || c_frac > 0.96) {
+                sc = mix(sc, vec3<f32>(1.0), 0.45);
+            }
+            out_col = sc;
+        } else if (debug.mode == 23u) {
+            // Mode 23: ProcGen Active Layer LOD (Finest pixel_layer_weight-activated tier across all 22 spans)
+            let spans = array<f32, 16>(
+                5000000.0, 1000000.0, 500000.0, 50000.0, 20000.0, 5000.0, 120.0, 12.0,
+                1.4, 3.0, 0.45, 0.25, 0.09, 0.032, 0.012, 0.0085
+            );
+            var finest: f32 = 0.0;
+            for (var li: u32 = 0u; li < 16u; li = li + 1u) {
+                if (pixel_layer_weight(spans[li], hit_voxel) > 0.25) {
+                    finest = f32(li + 1u);
+                }
+            }
+            out_col = turbo_heatmap(finest / 16.0);
         }
 
         // --- 5. Composable 3D Overlays (Bits 0, 1, 2, 3, 4, 8; debug_spec.md §3) ---

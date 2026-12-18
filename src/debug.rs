@@ -3,9 +3,9 @@ use bytemuck::{Pod, Zeroable};
 use crate::clipmap::CLIPMAP_LEVELS;
 use crate::solar_system::Vec3;
 
-pub const DEBUG_MODE_COUNT: u32 = 18;
+pub const DEBUG_MODE_COUNT: u32 = 24;
 
-pub const DEBUG_MODE_NAMES: [&str; 18] = [
+pub const DEBUG_MODE_NAMES: [&str; 24] = [
     "0: Final Lit",
     "1: LOD Level Map",
     "2: Pixel-to-Voxel Ratio",
@@ -24,6 +24,12 @@ pub const DEBUG_MODE_NAMES: [&str; 18] = [
     "15: Shadows Only",
     "16: Ambient Occlusion Only",
     "17: HDR Luminance (False Color)",
+    "18: ProcGen Macro Layers",
+    "19: ProcGen Nested Biomes",
+    "20: ProcGen Climate & Clusters (RGB)",
+    "21: ProcGen Prop Class IDs",
+    "22: ProcGen Slope & Relief",
+    "23: ProcGen Active Layer LOD",
 ];
 
 // Composable overlay bitmask flags (debug_spec.md §3)

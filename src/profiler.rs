@@ -193,9 +193,13 @@ pub enum DemoScenarioId {
     InterstellarCruise,
     PlanetArchetypesSwoop,
     MoonArchetypesSwoop,
+    ProcgenMacroOrbital,
+    ProcgenMesoBiomes,
+    ProcgenTreesRocks,
+    ProcgenMicroGround,
 }
 
-pub const ALL_SCENARIOS: [DemoScenarioId; 12] = [
+pub const ALL_SCENARIOS: [DemoScenarioId; 16] = [
     DemoScenarioId::SpaceLook,
     DemoScenarioId::PlanetLookAnt,
     DemoScenarioId::PlanetLookSurface,
@@ -208,6 +212,10 @@ pub const ALL_SCENARIOS: [DemoScenarioId; 12] = [
     DemoScenarioId::InterstellarCruise,
     DemoScenarioId::PlanetArchetypesSwoop,
     DemoScenarioId::MoonArchetypesSwoop,
+    DemoScenarioId::ProcgenMacroOrbital,
+    DemoScenarioId::ProcgenMesoBiomes,
+    DemoScenarioId::ProcgenTreesRocks,
+    DemoScenarioId::ProcgenMicroGround,
 ];
 
 impl DemoScenarioId {
@@ -225,14 +233,18 @@ impl DemoScenarioId {
             Self::InterstellarCruise => "10_interstellar_cruise",
             Self::PlanetArchetypesSwoop => "11_planet_archetypes_swoop",
             Self::MoonArchetypesSwoop => "12_moon_archetypes_swoop",
+            Self::ProcgenMacroOrbital => "13_procgen_macro_orbital",
+            Self::ProcgenMesoBiomes => "14_procgen_meso_biomes",
+            Self::ProcgenTreesRocks => "15_procgen_trees_rocks",
+            Self::ProcgenMicroGround => "16_procgen_micro_ground",
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
             Self::SpaceLook => "1. Space: Look Around",
-            Self::PlanetLookAnt => "2. Planet Look: Ant (+5cm)",
-            Self::PlanetLookSurface => "3. Planet Look: Surface (+32m)",
+            Self::PlanetLookAnt => "2. Planet Look: Ant (+20cm)",
+            Self::PlanetLookSurface => "3. Planet Look: Surface (+26m)",
             Self::PlanetLookHigh => "4. Planet Look: High (0.03 R)",
             Self::PlanetLookOrbit => "5. Planet Look: Orbit (0.35 R)",
             Self::PlanetFlyLowSlow => "6. Planet Fly: Low & Slow (4x)",
@@ -242,6 +254,10 @@ impl DemoScenarioId {
             Self::InterstellarCruise => "10. Interstellar: Multi-Star Stream",
             Self::PlanetArchetypesSwoop => "11. Planets Swoop: Desert/Ocean/Ice/Gas",
             Self::MoonArchetypesSwoop => "12. Moons Swoop: Rocky & Habitable",
+            Self::ProcgenMacroOrbital => "13. ProcGen: Macro & Worlds",
+            Self::ProcgenMesoBiomes => "14. ProcGen: Meso & Biomes",
+            Self::ProcgenTreesRocks => "15. ProcGen: Trees, Branches & Rocks",
+            Self::ProcgenMicroGround => "16. ProcGen: Micro Ground & Grass",
         }
     }
 
@@ -259,6 +275,10 @@ impl DemoScenarioId {
             Self::InterstellarCruise => 4,
             Self::PlanetArchetypesSwoop => 4,
             Self::MoonArchetypesSwoop => 4,
+            Self::ProcgenMacroOrbital => 4,
+            Self::ProcgenMesoBiomes => 4,
+            Self::ProcgenTreesRocks => 8,
+            Self::ProcgenMicroGround => 8,
         }
     }
 
@@ -276,6 +296,10 @@ impl DemoScenarioId {
             Self::InterstellarCruise => 60,
             Self::PlanetArchetypesSwoop => 96,
             Self::MoonArchetypesSwoop => 64,
+            Self::ProcgenMacroOrbital => 48,
+            Self::ProcgenMesoBiomes => 48,
+            Self::ProcgenTreesRocks => 40,
+            Self::ProcgenMicroGround => 40,
         }
     }
 
@@ -292,11 +316,11 @@ impl DemoScenarioId {
         }
         let m = tick - warm;
         match self {
-            Self::PlanetArchetypesSwoop => {
+            Self::PlanetArchetypesSwoop | Self::ProcgenMacroOrbital => {
                 let seg = meas / 4;
                 m == seg || m == seg * 2 || m == seg * 3
             }
-            Self::MoonArchetypesSwoop => {
+            Self::MoonArchetypesSwoop | Self::ProcgenMesoBiomes => {
                 let seg = meas / 2;
                 m == seg
             }
@@ -309,9 +333,10 @@ impl DemoScenarioId {
         let warm = self.warmup_frames();
         let meas = self.measure_frames().max(1);
         let count = match self {
-            Self::SpaceToAntDescent | Self::PlanetArchetypesSwoop | Self::MoonArchetypesSwoop => {
-                12u32.min(meas)
-            }
+            Self::SpaceToAntDescent
+            | Self::PlanetArchetypesSwoop
+            | Self::MoonArchetypesSwoop
+            | Self::ProcgenMacroOrbital => 12u32.min(meas),
             _ => 8u32.min(meas),
         };
         (0..count)
@@ -411,6 +436,18 @@ impl DemoScenarioId {
                     self.measure_frames(),
                 );
             }
+            Self::ProcgenMacroOrbital => {
+                apply_procgen_macro_orbital_pose(system, state, 0, self.warmup_frames(), self.measure_frames());
+            }
+            Self::ProcgenMesoBiomes => {
+                apply_procgen_meso_biomes_pose(system, state, 0, self.warmup_frames(), self.measure_frames());
+            }
+            Self::ProcgenTreesRocks => {
+                apply_procgen_trees_rocks_pose(system, state, 0, self.warmup_frames(), self.measure_frames());
+            }
+            Self::ProcgenMicroGround => {
+                apply_procgen_micro_ground_pose(system, state, 0, self.warmup_frames(), self.measure_frames());
+            }
         }
         clipmap.reset_all();
     }
@@ -461,7 +498,11 @@ impl DemoScenarioId {
             Self::SpaceToAntDescent
             | Self::InterstellarCruise
             | Self::PlanetArchetypesSwoop
-            | Self::MoonArchetypesSwoop => {}
+            | Self::MoonArchetypesSwoop
+            | Self::ProcgenMacroOrbital
+            | Self::ProcgenMesoBiomes
+            | Self::ProcgenTreesRocks
+            | Self::ProcgenMicroGround => {}
         }
     }
 
@@ -502,6 +543,22 @@ impl DemoScenarioId {
                     self.warmup_frames(),
                     self.measure_frames(),
                 );
+            }
+            Self::ProcgenMacroOrbital => {
+                input.clear_keys();
+                apply_procgen_macro_orbital_pose(system, state, tick, self.warmup_frames(), self.measure_frames());
+            }
+            Self::ProcgenMesoBiomes => {
+                input.clear_keys();
+                apply_procgen_meso_biomes_pose(system, state, tick, self.warmup_frames(), self.measure_frames());
+            }
+            Self::ProcgenTreesRocks => {
+                input.clear_keys();
+                apply_procgen_trees_rocks_pose(system, state, tick, self.warmup_frames(), self.measure_frames());
+            }
+            Self::ProcgenMicroGround => {
+                input.clear_keys();
+                apply_procgen_micro_ground_pose(system, state, tick, self.warmup_frames(), self.measure_frames());
             }
             _ => {
                 self.drive_input(tick, input);
@@ -872,6 +929,254 @@ fn apply_moon_archetypes_swoop_pose(
     let u = (local_t as f64 / seg_len.saturating_sub(1).max(1) as f64).clamp(0.0, 1.0);
     let idx = system.find_moon_by_archetype(archetypes[seg_idx]);
     apply_body_orbit_to_ant_swoop(system, BodyKind::Moon, idx, state, u);
+}
+
+/// Exact WGSL `hash2` mirror so `15_procgen_trees_rocks` locks straight onto a guaranteed spawned tree!
+fn wgsl_hash2(ix: i32, iy: i32, seed: u32) -> f32 {
+    let mut h = (ix as u32)
+        .wrapping_mul(374_761_393)
+        .wrapping_add((iy as u32).wrapping_mul(668_265_263))
+        .wrapping_add(seed.wrapping_mul(1_274_126_177));
+    h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
+    h = h ^ (h >> 16);
+    (h as f32) * (1.0 / 4_294_967_295.0)
+}
+
+/// Targeted ProcGen Benchmark 13: Macro & Worlds Isolation
+/// Clean sunlit orbital inspection of Habitable, AridDesert, Oceanic, and GasGiant macro generation.
+fn apply_procgen_macro_orbital_pose(
+    system: &SolarSystem,
+    state: &mut EngineState,
+    tick: u32,
+    warmup: u32,
+    measure: u32,
+) {
+    let archetypes = [
+        BodyArchetype::Habitable,
+        BodyArchetype::AridDesert,
+        BodyArchetype::Oceanic,
+        BodyArchetype::GasGiant,
+    ];
+    let (seg_idx, u) = if tick < warmup {
+        (0usize, 0.0)
+    } else {
+        let m = tick - warmup;
+        let seg_len = (measure / 4).max(1);
+        let seg = (m / seg_len).min(3) as usize;
+        let lt = m - (seg as u32) * seg_len;
+        (seg, (lt as f64 / seg_len.saturating_sub(1).max(1) as f64).clamp(0.0, 1.0))
+    };
+    let idx = system.find_planet_by_archetype(archetypes[seg_idx]);
+    let p = &system.planets[idx];
+    let (_, target_up, sun_dir) = find_sunlit_land_point_on_body(system, BodyKind::Planet, idx, 10.0);
+    let horiz_sun = v3_norm(v3_sub(sun_dir, v3_scale(target_up, v3_dot(sun_dir, target_up))));
+    let orbit_tang = v3_norm(v3_cross(target_up, horiz_sun));
+
+    // Gently zoom from full-globe view (1.65 R) into mid-orbit regional overview (0.30 R) along sunlit longitude
+    let h = p.radius * (1.65 * (0.30 / 1.65_f64).powf(u));
+    let arc_theta = -0.32 * (1.0 - u);
+    let cur_up = v3_norm(v3_add(
+        v3_scale(target_up, arc_theta.cos()),
+        v3_scale(orbit_tang, arc_theta.sin()),
+    ));
+    let pos = v3_add(p.position, v3_scale(cur_up, p.radius + h));
+    let look_dir = v3_norm(v3_sub(p.position, pos));
+    let up_ref = if cur_up[1].abs() > 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+
+    state.position = pos;
+    state.orientation = quat_look_at(look_dir, up_ref);
+    state.velocity = [0.0, 0.0, 0.0];
+    state.player_scale = (h * 0.10).clamp(500.0, 1.5e6);
+    state.speed_multiplier = 1.0;
+    state.hold_duration = 0.0;
+    state.nav_frame = detect_nav_frame(pos, system, NavFrame::Space);
+    state.planet_aligned = false;
+    state.last_horiz_fwd = look_dir;
+    state.surface_distance = h;
+}
+
+/// Targeted ProcGen Benchmark 14: Meso Landforms & Nested Biomes Isolation
+/// Sweeps 3.2 km -> 220 m over Habitable (lakes/valleys/mountains/biomes) and AridDesert (dunes/canyons).
+fn apply_procgen_meso_biomes_pose(
+    system: &SolarSystem,
+    state: &mut EngineState,
+    tick: u32,
+    warmup: u32,
+    measure: u32,
+) {
+    let archetypes = [BodyArchetype::Habitable, BodyArchetype::AridDesert];
+    let (seg_idx, u) = if tick < warmup {
+        (0usize, 0.0)
+    } else {
+        let m = tick - warmup;
+        let seg_len = (measure / 2).max(1);
+        let seg = (m / seg_len).min(1) as usize;
+        let lt = m - (seg as u32) * seg_len;
+        (seg, (lt as f64 / seg_len.saturating_sub(1).max(1) as f64).clamp(0.0, 1.0))
+    };
+    let idx = system.find_planet_by_archetype(archetypes[seg_idx]);
+    let p = &system.planets[idx];
+    let (surf_pos, target_up, sun_dir) = find_sunlit_land_point_on_body(system, BodyKind::Planet, idx, 1.0);
+    let horiz_sun = v3_norm(v3_sub(sun_dir, v3_scale(target_up, v3_dot(sun_dir, target_up))));
+    let side = v3_norm(v3_cross(target_up, horiz_sun));
+
+    // Cruise 2.4 km horizontally across biome transitions while gently descending 2600 m -> 220 m
+    let h = 2600.0 * (220.0 / 2600.0_f64).powf(u);
+    let cruise_m = (u - 0.5) * 2400.0;
+    let base_pt = v3_add(surf_pos, v3_scale(side, cruise_m));
+    let cur_up = v3_norm(v3_sub(base_pt, p.position));
+    let mut pos = v3_add(base_pt, v3_scale(cur_up, h));
+    let sdf_d = evaluate_solar_system_sdf(pos, system, 2.0).distance;
+    if sdf_d < h * 0.75 {
+        pos = v3_add(pos, v3_scale(cur_up, h * 0.75 - sdf_d));
+    }
+    let look_dir = v3_norm(v3_add(v3_scale(horiz_sun, 0.78), v3_scale(cur_up, -0.62)));
+
+    state.position = pos;
+    state.orientation = quat_look_at(look_dir, cur_up);
+    state.velocity = [0.0, 0.0, 0.0];
+    state.player_scale = (h * 0.05).clamp(10.0, 200.0);
+    state.speed_multiplier = 1.0;
+    state.hold_duration = 0.0;
+    state.nav_frame = detect_nav_frame(pos, system, NavFrame::Space);
+    state.planet_aligned = true;
+    state.last_horiz_fwd = horiz_sun;
+    state.surface_distance = h;
+}
+
+/// Targeted ProcGen Benchmark 15: Trees, Branches, Foliage, Boulders & Bushes Isolation
+/// Locks directly onto a guaranteed spawned 16m tree cell and approaches 22m -> 5.2m while orbiting 60 deg
+/// so tree trunks, closer hierarchical branch emergence, multi-lobe canopies, and clustered rocks are crystal clear.
+fn apply_procgen_trees_rocks_pose(
+    system: &SolarSystem,
+    state: &mut EngineState,
+    tick: u32,
+    warmup: u32,
+    measure: u32,
+) {
+    let idx = system.find_planet_by_archetype(BodyArchetype::Habitable);
+    let planet = &system.planets[idx];
+    let (surf_pos, radial_up, sun_dir) = find_sunlit_land_point_on_body(system, BodyKind::Planet, idx, 0.01);
+    let rel_surf = v3_sub(surf_pos, planet.position);
+
+    // Find the dominant cube-face axis matching sdf.wgsl `dominant_face_u32`
+    let ax = radial_up[0].abs();
+    let ay = radial_up[1].abs();
+    let az = radial_up[2].abs();
+    let face = if ay >= ax && ay >= az {
+        0u32
+    } else if ax >= az {
+        1u32
+    } else {
+        2u32
+    };
+    let (base_u, base_v) = match face {
+        0 => (rel_surf[0], rel_surf[2]),
+        1 => (rel_surf[1], rel_surf[2]),
+        _ => (rel_surf[0], rel_surf[1]),
+    };
+    let cx0 = (base_u / 16.0).floor() as i32;
+    let cy0 = (base_v / 16.0).floor() as i32;
+
+    // Pick the strongest guaranteed tree cell within ±3 cells (h > 0.80 guarantees a large lush tree!)
+    let mut best_h = -1.0_f32;
+    let mut best_cell = (cx0, cy0);
+    for dy in -3..=3 {
+        for dx in -3..=3 {
+            let h = wgsl_hash2(cx0 + dx, cy0 + dy, planet.seed.wrapping_add(1777));
+            if h > best_h {
+                best_h = h;
+                best_cell = (cx0 + dx, cy0 + dy);
+            }
+        }
+    }
+    let jx = (wgsl_hash2(best_cell.0, best_cell.1, planet.seed.wrapping_add(1789)) - 0.5) * 4.0;
+    let jy = (wgsl_hash2(best_cell.0, best_cell.1, planet.seed.wrapping_add(1801)) - 0.5) * 4.0;
+    let tu = (best_cell.0 as f64 + 0.5) * 16.0 + jx as f64;
+    let tv = (best_cell.1 as f64 + 0.5) * 16.0 + jy as f64;
+
+    // Reconstruct world-space position on the planet surface directly at the tree trunk base
+    let mut tree_rel = rel_surf;
+    match face {
+        0 => { tree_rel[0] = tu; tree_rel[2] = tv; }
+        1 => { tree_rel[1] = tu; tree_rel[2] = tv; }
+        _ => { tree_rel[0] = tu; tree_rel[1] = tv; }
+    }
+    let tree_up = v3_norm(tree_rel);
+    let mut tree_base = v3_add(planet.position, v3_scale(tree_up, crate::solar_system::v3_len(rel_surf)));
+    for _ in 0..8 {
+        let d = evaluate_solar_system_sdf(tree_base, system, 0.05).distance;
+        if d.abs() < 0.02 { break; }
+        tree_base = v3_add(tree_base, v3_scale(tree_up, -d));
+    }
+
+    let u = if tick < warmup {
+        0.0
+    } else {
+        ((tick - warmup) as f64 / measure.saturating_sub(1).max(1) as f64).clamp(0.0, 1.0)
+    };
+    let horiz_sun = v3_norm(v3_sub(sun_dir, v3_scale(tree_up, v3_dot(sun_dir, tree_up))));
+    let side = v3_norm(v3_cross(tree_up, horiz_sun));
+
+    // Approach from 24 m -> 5.5 m while sweeping 55 deg around the sunlit side of the tree
+    let dist = 24.0 * (5.5 / 24.0_f64).powf(u);
+    let ang = -0.35 + u * 0.95;
+    let cam_dir = v3_norm(v3_add(v3_scale(horiz_sun, ang.cos()), v3_scale(side, ang.sin())));
+    let cam_h = 5.2 * (1.0 - u) + 2.3 * u;
+    let mut pos = v3_add(v3_add(tree_base, v3_scale(cam_dir, dist)), v3_scale(tree_up, cam_h));
+    let ground_d = evaluate_solar_system_sdf(pos, system, 0.05).distance;
+    if ground_d < 1.2 {
+        pos = v3_add(pos, v3_scale(tree_up, 1.2 - ground_d));
+    }
+    let look_target = v3_add(tree_base, v3_scale(tree_up, 3.2));
+    let look_dir = v3_norm(v3_sub(look_target, pos));
+
+    state.position = pos;
+    state.orientation = quat_look_at(look_dir, tree_up);
+    state.velocity = [0.0, 0.0, 0.0];
+    state.player_scale = 1.5;
+    state.speed_multiplier = 1.0;
+    state.hold_duration = 0.0;
+    state.nav_frame = detect_nav_frame(pos, system, NavFrame::Space);
+    state.planet_aligned = true;
+    state.last_horiz_fwd = look_dir;
+    state.surface_distance = cam_h;
+}
+
+/// Targeted ProcGen Benchmark 16: Micro Ground, Grass, Stones & Sand Grains Isolation
+/// Descends cleanly from 1.8 m down to 0.11 m looking at 34 deg across cobbles, leaves/pinecones,
+/// pebbles/acorns, pellets, grass blades, gravel, and coarse sand grains.
+fn apply_procgen_micro_ground_pose(
+    system: &SolarSystem,
+    state: &mut EngineState,
+    tick: u32,
+    warmup: u32,
+    measure: u32,
+) {
+    let (surf_pos, radial_up, horiz_sun) = find_ant_surface_target(system);
+    let side = v3_norm(v3_cross(radial_up, horiz_sun));
+    let u = if tick < warmup {
+        0.0
+    } else {
+        ((tick - warmup) as f64 / measure.saturating_sub(1).max(1) as f64).clamp(0.0, 1.0)
+    };
+    let h = 1.80 * (0.11 / 1.80_f64).powf(u);
+    let drift = u * 0.45;
+    let base_pt = v3_add(surf_pos, v3_scale(side, drift));
+    let d_base = evaluate_solar_system_sdf(base_pt, system, 0.002).distance;
+    let pos = v3_add(base_pt, v3_scale(radial_up, h - d_base));
+    let look_dir = v3_norm(v3_add(v3_scale(horiz_sun, 0.83), v3_scale(radial_up, -0.56)));
+
+    state.position = pos;
+    state.orientation = quat_look_at(look_dir, radial_up);
+    state.velocity = [0.0, 0.0, 0.0];
+    state.player_scale = (h * 0.05).clamp(0.004, 0.25);
+    state.speed_multiplier = 1.0;
+    state.hold_duration = 0.0;
+    state.nav_frame = detect_nav_frame(pos, system, NavFrame::Space);
+    state.planet_aligned = true;
+    state.last_horiz_fwd = horiz_sun;
+    state.surface_distance = h;
 }
 
 fn setup_planet_height_m_pose(
