@@ -160,17 +160,18 @@ Runs Pass 1 (CPU + GPU `TIMESTAMP_QUERY`), Pass 2 (`contact_sheet.png`, flicker/
 ```
 
 ### Remote Google Colab GPU Runner (`colab_run.ps1`)
-See [COLAB_SETUP.md](COLAB_SETUP.md) for the 3-cell Colab setup (`libEGL_nvidia.so.0` Vulkan ICD + `cloudflared` tunnel). Once `.colab.env.json` is configured locally:
+See [COLAB_SETUP.md](COLAB_SETUP.md) for the 3-cell Colab setup (`libEGL_nvidia.so.0` Vulkan ICD + Google Drive `colab_tunnel` transport). AI coding agents should also read [AGENTS.md](AGENTS.md). Once `.gdrive_credentials.json` is configured locally (and optional `.colab.env.json` fallback if desired):
 
 ```powershell
-# Check remote Colab GPU & git commit
-.\colab_run.ps1 --health
+# Check remote Colab GPU, commit & Drive tunnel status
+.\colab_run.ps1 --transport drive --health
 
 # Run full 3-pass suite on Colab GPU and download report.json + PNGs into ./colab_artifacts/
-.\colab_run.ps1 --scenarios all --mode full --debug-views auto --resolution 1280x720 --scale 0.50
+# (files are permanently deleted from Drive right after download)
+.\colab_run.ps1 --transport drive --scenarios all --mode full --debug-views auto --debug-moments 3 --resolution 1280x720 --scale 0.50
 
 # Selective scenario / debug capture (skip pull & rebuild if unchanged)
-.\colab_run.ps1 --no-pull --no-build --scenarios 09_space_to_ant_descent --mode full
+.\colab_run.ps1 --transport drive --no-pull --no-build --scenarios 09_space_to_ant_descent --mode full
 ```
 
 ---

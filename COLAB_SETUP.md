@@ -96,9 +96,9 @@ cargo build --profile bench-native --bin perf_bench --features native_bench
 
 ---
 
-## 4. Cell 3 — Mount Google Drive (`colab_tunnel`) & Start Remote API Worker
+## 4. Cell 3 — Mount Google Drive (`colab_tunnel`) & Start Remote Worker
 
-Run this cell and **leave it running**. It mounts Google Drive so large PNG bundles transfer through Google Drive API (instead of the throttled `trycloudflare.com` tunnel), while `report.json` (~10 KB) stays on the instant HTTP response:
+Run this cell and **leave it running**. It mounts Google Drive and starts the **Google Drive job poller** (`COLAB_DISABLE_CLOUDFLARE=1` skips `cloudflared` so you never depend on flaky `trycloudflare.com` DNS or copy URLs/tokens):
 
 ```python
 import os
@@ -108,60 +108,56 @@ drive.mount("/content/drive")
 tunnel_dir = "/content/drive/MyDrive/colab_tunnel"
 os.makedirs(tunnel_dir, exist_ok=True)
 os.environ["SPACE_DRIVE_TUNNEL_DIR"] = tunnel_dir
+os.environ["COLAB_DISABLE_CLOUDFLARE"] = "1"  # remove this line if you also want the fallback HTTP tunnel
 
 !git -C /content/SPACE pull --ff-only
 !python3 /content/SPACE/tools/colab_worker.py
 ```
 
-Copy the JSON block printed by Cell 3 into `.colab.env.json` in your local `SPACE` repo (already gitignored):
-
-```json
-{
-  "url": "https://example-words.trycloudflare.com",
-  "token": "PASTE_TOKEN_HERE"
-}
+Look for this line in Cell 3 output:
+```text
+Google Drive job poller active: /content/drive/MyDrive/colab_tunnel
 ```
 
-*(Or paste the URL & token directly to Antigravity.)*
+*(Optional fallback: if you remove `COLAB_DISABLE_CLOUDFLARE=1`, Cell 3 also prints a temporary `trycloudflare.com` URL and Bearer token that can be saved in `.colab.env.json`.)*
 
 ---
 
-## 5. Local Google Drive API Setup (One-Time, Optional but Much Faster)
+## 5. Local Google Drive API Setup (One-Time)
 
-Instead of pushing ~21 MB of PNGs over the throttled `trycloudflare.com` tunnel (~105 KB/s), `colab_worker.py` writes a single `artifacts_<timestamp>.tar.gz` into your `colab_tunnel` Drive folder. `colab_client.py` downloads it directly from Google Drive API, extracts it into `colab_artifacts/`, and **permanently deletes it** from Drive (skipping Trash).
+Both job control (`job_<id>.json` / `result_<id>.json`) and PNG artifact bundles (`artifacts_<id>.tar.gz`) transfer through your `colab_tunnel` Google Drive folder (~**12s** for 36 PNGs vs ~`190s` over `trycloudflare.com`). Every response JSON and `.tar.gz` bundle is **permanently deleted** from Drive (skipping Trash) right after download so the folder stays empty like a tunnel.
 
 1. **Install the Python packages locally:**
    ```powershell
    pip install google-api-python-client google-auth-httplib2 google-auth-oauthlib
    ```
 2. **Save your credentials JSON in the repo root as `.gdrive_credentials.json`** (already in `.gitignore`):
-   - `c:\Users\AntonHaevaker\Desktop\projects\SPACE\.gdrive_credentials.json`
+   - `SPACE\.gdrive_credentials.json`
    - Both credential types are auto-detected:
      - **OAuth 2.0 Client ID (Desktop app):** First run opens a browser consent prompt once and caches `.gdrive_token.json` (gitignored) so future runs are fully automatic.
      - **Service Account JSON:** No browser prompt needed, **but you must share the `colab_tunnel` Drive folder with the service account email (`client_email` in the JSON) as Editor.**
-3. **Fallback:** If `.gdrive_credentials.json` is missing or Drive fails, `colab_client.py` automatically falls back to `/artifacts.tar.gz` (or parallel `/artifact/<path>`) over the Cloudflare tunnel.
+3. **Optional HTTP fallback:** If `.gdrive_credentials.json` is missing and `.colab.env.json` is configured, `colab_client.py` automatically falls back to `/artifacts.tar.gz` (or parallel `/artifact/<path>`) over HTTP.
 
 ---
 
 ## 6. Running Tests Automatically from Local Terminal / Antigravity
 
-Once `.colab.env.json` is saved, any local command runs directly on your **Colab GPU** and downloads `report.json` + all PNGs into `./colab_artifacts/`:
+Once `.gdrive_credentials.json` is saved and Cell 3 is running, any local command runs directly on your **Colab GPU** and downloads `report.json` + all PNGs into `./colab_artifacts/`:
 
 ```powershell
-# Check GPU & commit on Colab
-.\colab_run.ps1 --health
+# Check GPU, commit & Google Drive tunnel status
+.\colab_run.ps1 --transport drive --health
 
-# Run full 3-pass suite (pulls latest main, rebuilds perf_bench, runs all 8 scenarios)
-.\colab_run.ps1 -- --scenarios all --mode full --debug-views auto --resolution 1280x720 --scale 0.50
+# Run full 3-pass suite (pulls latest main, rebuilds perf_bench, runs all 9 scenarios)
+.\colab_run.ps1 --transport drive --scenarios all --mode full --debug-views auto --debug-moments 3 --resolution 1280x720 --scale 0.50
 
-# Fast perf-only check on Colab GPU
-.\colab_run.ps1 -- --scenarios all --mode perf-only --resolution 1280x720 --scale 0.50
+# Re-run without pulling/rebuilding
+.\colab_run.ps1 --transport drive --no-pull --no-build --scenarios all --mode full --debug-views auto --debug-moments 3 --resolution 1280x720 --scale 0.50
 
-# Deep debug capture on specific scenarios
-.\colab_run.ps1 -- --scenarios '03_planet_look_surface,07_planet_fly_low_fast' --mode debug --debug-views mode_1_lod_level,mode_4_primary_steps,mode_8_normals,mode_10_brick_error
+# Selective scenario / debug capture
+.\colab_run.ps1 --transport drive --scenarios '03_planet_look_surface,09_space_to_ant_descent' --mode full --debug-views mode_1_lod_level,mode_4_primary_steps,mode_8_normals
 ```
 
 ### Security Notes
-- `.colab.env.json` and `colab_artifacts/` are both in `.gitignore` and never committed.
-- `tools/colab_worker.py` generates a fresh cryptographic Bearer token every time Cell 3 starts, binds only to `127.0.0.1:8765`, and only serves artifacts from `run_artifacts/`.
-- Stopping Cell 3 (or closing Colab) immediately tears down the tunnel.
+- `.gdrive_credentials.json`, `.gdrive_token.json`, `.colab.env.json`, `run_artifacts/`, and `colab_artifacts/` are all in `.gitignore` and never committed.
+- Stopping Cell 3 (or closing Colab) immediately stops the worker.
