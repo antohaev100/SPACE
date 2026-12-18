@@ -77,7 +77,7 @@ def main() -> None:
         nargs=argparse.REMAINDER,
         help="Arguments forwarded to perf_bench (use `-- ...`)",
     )
-    args = parser.parse_args()
+    args, unknown = parser.parse_known_args()
 
     url, token = load_config(args.url, args.token)
 
@@ -86,7 +86,7 @@ def main() -> None:
         print(json.dumps(info, indent=2))
         return
 
-    forwarded = [a for a in args.bench_args if a != "--"]
+    forwarded = [a for a in (unknown + args.bench_args) if a != "--"]
     if not forwarded:
         forwarded = [
             "--scenarios",
