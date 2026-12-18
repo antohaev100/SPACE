@@ -288,22 +288,20 @@ fn evaluate_body_props(body: BodyGpu, p: vec3<f32>, base_sdf: f32, voxel_spacing
     return d;
 }
 
-fn evaluate_single_body_sdf(body: BodyGpu, p: vec3<f32>, voxel_spacing: f32) -> f32 {
+fn evaluate_single_body_sdf_at_sph(
+    body: BodyGpu,
+    p: vec3<f32>,
+    d_sphere: f32,
+    sph_delta: f32,
+    voxel_spacing: f32,
+) -> f32 {
     let cam_shell = body.radial_up_shell.w;
     let cam_dist = body.ridge_dist.w;
     let radius = body.rel_pos_radius.w;
     let max_h = body.cam_frac_1m.w;
     let use_split = cam_dist < 1.5e9;
 
-    var sph_delta: f32 = 0.0;
-    var d_sphere: f32;
-    if (use_split) {
-        sph_delta = precise_sphere_delta(body, p);
-        d_sphere = cam_shell + sph_delta;
-    } else {
-        d_sphere = length(p - body.rel_pos_radius.xyz) - radius;
-    }
-    if (abs(d_sphere) >= max_h * 1.12 || max_h <= 0.0) {
+    if (abs(d_sphere) >= max_h * 0.92 + 4.0 || max_h <= 0.0) {
         return d_sphere;
     }
 
@@ -363,6 +361,19 @@ fn evaluate_single_body_sdf(body: BodyGpu, p: vec3<f32>, voxel_spacing: f32) -> 
         fast_close && abs(total_disp) <= max_h,
     );
     return evaluate_body_props(body, p, d, voxel_spacing);
+}
+
+fn evaluate_single_body_sdf(body: BodyGpu, p: vec3<f32>, voxel_spacing: f32) -> f32 {
+    let cam_dist = body.ridge_dist.w;
+    var sph_delta: f32 = 0.0;
+    var d_sphere: f32;
+    if (cam_dist < 1.5e9) {
+        sph_delta = precise_sphere_delta(body, p);
+        d_sphere = body.radial_up_shell.w + sph_delta;
+    } else {
+        d_sphere = length(p - body.rel_pos_radius.xyz) - body.rel_pos_radius.w;
+    }
+    return evaluate_single_body_sdf_at_sph(body, p, d_sphere, sph_delta, voxel_spacing);
 }
 
 /// Shared deterministic planet/moon color palette with far-to-close continuity (Spec §3.3).

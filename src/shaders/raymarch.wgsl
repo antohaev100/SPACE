@@ -127,10 +127,20 @@ fn eval_target_body(kind: u32, idx: u32, p: vec3<f32>, voxel_spacing: f32) -> f3
     return evaluate_single_body_sdf(b, p, voxel_spacing);
 }
 
-fn eval_target_sphere_sdf(kind: u32, idx: u32, p: vec3<f32>) -> f32 {
+fn eval_target_sph_pair(kind: u32, idx: u32, p: vec3<f32>) -> vec2<f32> {
     var b: BodyGpu;
     if (kind == 1u) { b = planets[idx]; } else { b = moons[idx]; }
-    return precise_sphere_sdf(b, p);
+    if (b.ridge_dist.w < 1.5e9) {
+        let delta = precise_sphere_delta(b, p);
+        return vec2<f32>(b.radial_up_shell.w + delta, delta);
+    }
+    return vec2<f32>(length(p - b.rel_pos_radius.xyz) - b.rel_pos_radius.w, 0.0);
+}
+
+fn eval_target_body_at_sph(kind: u32, idx: u32, p: vec3<f32>, sph_pair: vec2<f32>, voxel_spacing: f32) -> f32 {
+    var b: BodyGpu;
+    if (kind == 1u) { b = planets[idx]; } else { b = moons[idx]; }
+    return evaluate_single_body_sdf_at_sph(b, p, sph_pair.x, sph_pair.y, voxel_spacing);
 }
 
 fn safe_normalize_or(g: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
@@ -247,7 +257,7 @@ fn trace_shadow(
             break;
         }
         let p = origin + light_dir * t;
-        let sample_s = max(base_eps, t * 0.03);
+        let sample_s = max(base_eps * 1.5, t * 0.045);
 
         // Walk populated clipmap levels from desired_l upward to coarser levels before analytical fallback
         var d: f32 = 1e30;
@@ -407,7 +417,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             if ((2.0 * b.rel_pos_radius.w) / max(b.ridge_dist.w, 1.0) < 0.75 * pixel_angle) {
                 continue;
             }
-            let bound_r = b.rel_pos_radius.w + b.cam_frac_1m.w * 1.12;
+            let bound_r = b.rel_pos_radius.w + b.cam_frac_1m.w * 0.92 + 4.0;
             let hit = ray_sphere_intersect(b.rel_pos_radius.xyz, bound_r, rd);
             if (hit.y > 0.0) {
                 let t0 = max(0.0, hit.x);
@@ -428,7 +438,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             if ((2.0 * b.rel_pos_radius.w) / max(b.ridge_dist.w, 1.0) < 0.75 * pixel_angle) {
                 continue;
             }
-            let bound_r = b.rel_pos_radius.w + b.cam_frac_1m.w * 1.12;
+            let bound_r = b.rel_pos_radius.w + b.cam_frac_1m.w * 0.92 + 4.0;
             let hit = ray_sphere_intersect(b.rel_pos_radius.xyz, bound_r, rd);
             if (hit.y > 0.0) {
                 let t0 = max(0.0, hit.x);
@@ -450,10 +460,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             skip_mask_moons = skip_mask_moons | (1u << best_idx);
         }
 
-        // Load only the 4 scalars needed during marching (avoids keeping a 160-byte BodyGpu live in registers!)
+        // Load only scalars needed during marching (avoids keeping a full BodyGpu live in registers!)
         let body_center = select(moons[best_idx].rel_pos_radius.xyz, planets[best_idx].rel_pos_radius.xyz, best_kind == 1u);
+        let body_radius = select(moons[best_idx].rel_pos_radius.w, planets[best_idx].rel_pos_radius.w, best_kind == 1u);
         let max_h = select(moons[best_idx].cam_frac_1m.w, planets[best_idx].cam_frac_1m.w, best_kind == 1u);
-        let max_shell = max_h * 1.12;
+        let max_shell = max_h * 0.92 + 4.0;
         let t_limit = min(t_exit, nearest_star_t);
         var t = t_enter;
 
@@ -470,14 +481,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         var prev_was_analytic = false;
         var air_clearance: f32 = 0.0;
 
-        for (var iter: u32 = 0u; iter < 320u; iter = iter + 1u) {
-            if (cost >= 760u || t > t_limit) {
+        for (var iter: u32 = 0u; iter < 280u; iter = iter + 1u) {
+            if (cost >= 560u || t > t_limit) {
                 break;
             }
             let p = rd * t;
-            // Fast sky-ray exit (no normalize needed for sign of dot product)
-            let d_sph = eval_target_sphere_sdf(best_kind, best_idx, p);
-            if (d_sph > max_shell && dot(rd, p - body_center) > 0.0) {
+            let sph_pair = eval_target_sph_pair(best_kind, best_idx, p);
+            let d_sph = sph_pair.x;
+            let r_dot = dot(rd, p - body_center);
+            if (d_sph > max_shell && r_dot > 0.0) {
                 break;
             }
 
@@ -522,7 +534,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                             let local_in_cell = rel_c - vec3<f32>(cell_c) * b_l;
                             t_cur = t_cur + cell_exit_distance(local_in_cell, rd, b_l) + max(s_l * 0.05, 1e-4);
                             cost = cost + 1u;
-                            if (t_cur > t_limit || cost >= 760u) {
+                            if (t_cur > t_limit || cost >= 560u) {
                                 break;
                             }
                         }
@@ -585,15 +597,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             // Analytical + octave-clamped SDF fallback beyond populated clipmaps (Spec §2.3 & §5)
             if (!handled_by_clipmap) {
                 // Fast bounding-shell skip: well above max terrain height, advance via exact sphere SDF (0 noise octaves!)
-                if (d_sph > max_h * 1.02) {
+                if (d_sph > max_h * 0.90 + 4.0) {
                     cost = cost + 1u;
-                    t = t + max((d_sph - max_h) * 0.94, eps);
+                    t = t + max((d_sph - max_h * 0.89) * 0.95, eps);
                     prev_was_analytic = false;
-                    air_clearance = max(d_sph - max_h, 0.0);
+                    air_clearance = max(d_sph - max_h * 0.89, 0.0);
                 } else {
                     cost = cost + 6u;
                     let eval_voxel = max(target_voxel, select(0.0, air_clearance * 0.08, air_clearance > 4.0));
-                    let d = eval_target_body(best_kind, best_idx, p, eval_voxel);
+                    let d = eval_target_body_at_sph(best_kind, best_idx, p, sph_pair, eval_voxel);
                     if (d < eps) {
                         var th = max(0.0, t + min(d, 0.0) * 0.55);
                         if (d < -eps * 0.5 && prev_was_analytic && prev_d > 0.0 && t > prev_t) {
@@ -602,12 +614,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                             var da = prev_d;
                             var tb = t;
                             var db = d;
+                            th = mix(ta, tb, 0.5);
                             for (var bs: u32 = 0u; bs < 4u; bs = bs + 1u) {
                                 let frac = clamp(da / max(da - db, 1e-6), 0.15, 0.85);
                                 let tm = mix(ta, tb, frac);
                                 let dm = eval_target_body(best_kind, best_idx, rd * tm, max(0.001, tm * pixel_angle));
+                                th = tm;
                                 if (abs(dm) <= eps * 0.5) {
-                                    tb = tm;
                                     break;
                                 }
                                 if (dm >= 0.0) {
@@ -617,10 +630,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                                     tb = tm;
                                     db = dm;
                                 }
-                                th = mix(ta, tb, 0.5);
-                            }
-                            if (abs(db) <= eps * 0.5) {
-                                th = tb;
                             }
                         }
                         hit_surface = true;
@@ -629,6 +638,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                         target_idx = best_idx;
                         break;
                     }
+                    // Conservative climbing-sky exit: once radially climbing faster than max macro slope and above all fine peaks
+                    if (r_dot > 0.0 && d > max_h * 0.055 + 20.0) {
+                        let r_len = max(body_radius + d_sph, 1.0);
+                        if (r_dot > 0.22 * r_len || (d > max_h * 0.14 + 40.0 && r_dot > 0.12 * r_len)) {
+                            break;
+                        }
+                    }
                     if (d < min_d) {
                         min_d = d;
                         min_eps = eps;
@@ -636,12 +652,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                         min_brick_idx = 0xFFFFFFFFu;
                         min_level = CLIPMAP_LEVELS;
                     }
+                    // Lipschitz-safe relaxation near ground; accelerated air-stepping when well above hills
+                    let relax = select(select(0.64, 0.74, d > eps * 10.0), 0.86, d > 40.0 && prev_d > 40.0);
                     prev_t = t;
                     prev_d = d;
                     prev_was_analytic = true;
                     air_clearance = max(d, 0.0);
-                    // Lipschitz-safe relaxation (terrain ridges max |grad| ~1.35 => <=0.74 prevents overshoots)
-                    let relax = select(0.64, 0.74, d > eps * 10.0);
                     t = t + max(d * relax, eps * 0.65);
                 }
             }
@@ -698,8 +714,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let light_dir = to_star / star_dist;
             let ndotl = max(dot(normal, light_dir), 0.0);
 
+            let sun_peak = max(s.color_lum.r, max(s.color_lum.g, s.color_lum.b)) * s.color_lum.w * ndotl;
             var shadow: f32 = 1.0;
-            if (ndotl > 0.015) {
+            if (ndotl > 0.015 && sun_peak > 0.012) {
                 shadow = trace_shadow(
                     hit_p + normal * max(hit_voxel * 4.0, 0.0015),
                     light_dir,

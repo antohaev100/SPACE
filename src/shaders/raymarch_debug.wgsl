@@ -704,7 +704,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let b = planets[i];
         let ang_diam = (2.0 * b.rel_pos_radius.w) / max(b.ridge_dist.w, 1.0);
         if (ang_diam < 0.75 * pixel_angle) { continue; }
-        let bound_r = b.rel_pos_radius.w + b.cam_frac_1m.w * 1.12;
+        let bound_r = b.rel_pos_radius.w + b.cam_frac_1m.w * 0.92 + 4.0;
         let hit = ray_sphere_intersect(b.rel_pos_radius.xyz, bound_r, rd);
         if (hit.y > 0.0) {
             let t0 = max(0.0, hit.x);
@@ -720,7 +720,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let b = moons[i];
         let ang_diam = (2.0 * b.rel_pos_radius.w) / max(b.ridge_dist.w, 1.0);
         if (ang_diam < 0.75 * pixel_angle) { continue; }
-        let bound_r = b.rel_pos_radius.w + b.cam_frac_1m.w * 1.12;
+        let bound_r = b.rel_pos_radius.w + b.cam_frac_1m.w * 0.92 + 4.0;
         let hit = ray_sphere_intersect(b.rel_pos_radius.xyz, bound_r, rd);
         if (hit.y > 0.0) {
             let t0 = max(0.0, hit.x);
@@ -753,8 +753,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (target_kind != 0u && t_enter < nearest_star_t && (allow_bricks || allow_analytical)) {
         var target_body: BodyGpu;
         if (target_kind == 1u) { target_body = planets[target_idx]; } else { target_body = moons[target_idx]; }
+        let body_radius = target_body.rel_pos_radius.w;
         let max_h = target_body.cam_frac_1m.w;
-        let max_shell = max_h * 1.12;
+        let max_shell = max_h * 0.92 + 4.0;
         var t = t_enter;
         var cost: u32 = 0u;
         var min_d: f32 = 1e30;
@@ -768,13 +769,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         var prev_was_analytic = false;
         var air_clearance: f32 = 0.0;
 
-        for (var iter: u32 = 0u; iter < 320u; iter = iter + 1u) {
-            if (cost >= 760u || t > t_exit || t > nearest_star_t) { break; }
+        for (var iter: u32 = 0u; iter < 280u; iter = iter + 1u) {
+            if (cost >= 560u || t > t_exit || t > nearest_star_t) { break; }
             primary_steps = primary_steps + 1u;
 
             let p = rd * t;
             let d_sph = precise_sphere_sdf(target_body, p);
-            if (d_sph > max_shell && dot(rd, p - target_body.rel_pos_radius.xyz) > 0.0) {
+            let r_dot = dot(rd, p - target_body.rel_pos_radius.xyz);
+            if (d_sph > max_shell && r_dot > 0.0) {
                 break;
             }
 
@@ -829,7 +831,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                             t_cur = t_cur + cell_exit_distance(local_in_cell, rd, b_l) + max(s_l * 0.05, 1e-4);
                             dda_skips = dda_skips + 1u;
                             cost = cost + 1u;
-                            if (t_cur > t_exit || cost >= 760u) {
+                            if (t_cur > t_exit || cost >= 560u) {
                                 break;
                             }
                         }
@@ -900,11 +902,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                     air_clearance = 0.0;
                     continue;
                 }
-                if (d_sph > max_h * 1.02) {
+                if (d_sph > max_h * 0.90 + 4.0) {
                     cost = cost + 1u;
-                    t = t + max((d_sph - max_h) * 0.94, eps);
+                    t = t + max((d_sph - max_h * 0.89) * 0.95, eps);
                     prev_was_analytic = false;
-                    air_clearance = max(d_sph - max_h, 0.0);
+                    air_clearance = max(d_sph - max_h * 0.89, 0.0);
                 } else {
                     cost = cost + 6u;
                     let eval_voxel = max(target_voxel, select(0.0, air_clearance * 0.08, air_clearance > 4.0));
@@ -916,12 +918,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                             var da = prev_d;
                             var tb = t;
                             var db = d;
+                            th = mix(ta, tb, 0.5);
                             for (var bs: u32 = 0u; bs < 4u; bs = bs + 1u) {
                                 let frac = clamp(da / max(da - db, 1e-6), 0.15, 0.85);
                                 let tm = mix(ta, tb, frac);
                                 let dm = eval_body_sdf_dbg(target_body, rd * tm, max(0.001, tm * pixel_angle)).x;
+                                th = tm;
                                 if (abs(dm) <= eps * 0.5) {
-                                    tb = tm;
                                     break;
                                 }
                                 if (dm >= 0.0) {
@@ -931,16 +934,18 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                                     tb = tm;
                                     db = dm;
                                 }
-                                th = mix(ta, tb, 0.5);
-                            }
-                            if (abs(db) <= eps * 0.5) {
-                                th = tb;
                             }
                         }
                         hit_surface = true;
                         hit_tier = 2u;
                         t_hit = th;
                         break;
+                    }
+                    if (r_dot > 0.0 && d > max_h * 0.055 + 20.0) {
+                        let r_len = max(body_radius + d_sph, 1.0);
+                        if (r_dot > 0.22 * r_len || (d > max_h * 0.14 + 40.0 && r_dot > 0.12 * r_len)) {
+                            break;
+                        }
                     }
                     if (d < min_d) {
                         min_d = d;
@@ -950,11 +955,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                         min_level = CLIPMAP_LEVELS;
                         min_tier = 2u;
                     }
+                    let relax = select(select(0.64, 0.74, d > eps * 10.0), 0.86, d > 40.0 && prev_d > 40.0);
                     prev_t = t;
                     prev_d = d;
                     prev_was_analytic = true;
                     air_clearance = max(d, 0.0);
-                    let relax = select(0.64, 0.74, d > eps * 10.0);
                     t = t + max(d * relax, eps * 0.65);
                 }
             }
