@@ -638,15 +638,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let min_l = u32(clamp(floor(log2(target_voxel * 1000.0)), 0.0, 53.0));
             let eps = max(0.0005, target_voxel * 0.55);
 
-            // Find innermost populated clipmap level containing p: allow EMPTY DDA up to 6x voxel,
-            // keep SOLID / BRICK strict at <= 2.2x voxel so surface bricks never blur.
+            // Find innermost populated clipmap level containing p: allow EMPTY DDA up to 12x voxel,
+            // and BRICK sampling up to 4.5x voxel so 32^3 clipmap boxes actually engage at 0.5x-1.0x scales!
             var k = next_populated_level(occ_lo, occ_hi, min_l);
             var handled_by_clipmap = false;
 
             while (k < CLIPMAP_LEVELS) {
                 let lmeta = level_metas[k];
                 let s_l = lmeta.rel_origin_voxel.w;
-                if (s_l > target_voxel * 6.0) {
+                if (s_l > target_voxel * 12.0) {
                     break;
                 }
                 let b_l = s_l * 8.0;
@@ -684,7 +684,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                         air_clearance = 0.0;
                         handled_by_clipmap = true;
                         break;
-                    } else if (s_l <= target_voxel * 1.85) {
+                    } else if (s_l <= target_voxel * 4.5) {
                         if (ptr == GPU_CELL_SOLID) {
                             hit_surface = true;
                             t_hit = max(0.0, t - s_l * 0.5);
@@ -749,13 +749,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                     prev_was_analytic = false;
                     air_clearance = max(d_sph - (max_h * 1.02 + 15.0), 0.0);
                 } else {
-                    cost = cost + 6u;
                     let eval_voxel = max(target_voxel, select(0.0, air_clearance * 0.08, air_clearance > 4.0));
-                    // Drop fine props once >40% of budget is spent so grazing ridge rays NEVER die mid-air before hitting background hills!
+                    // Drop fine props once >35% of budget is spent (terrain-only is ~2x cheaper and prevents grazing sky-holes!)
                     var d: f32;
-                    if (cost >= 280u) {
+                    if (cost >= 260u) {
+                        cost = cost + 3u;
                         d = eval_target_terrain_only(best_kind, best_idx, p, eval_voxel);
                     } else {
+                        cost = cost + 6u;
                         d = eval_target_body_at_sph(best_kind, best_idx, p, sph_pair, eval_voxel);
                     }
                     if (d < eps) {
@@ -804,13 +805,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                         min_brick_idx = 0xFFFFFFFFu;
                         min_level = CLIPMAP_LEVELS;
                     }
-                    // Lipschitz-safe relaxation near ground; accelerated air-stepping when well above hills
-                    let relax = select(select(0.64, 0.74, d > eps * 10.0), 0.86, d > 40.0 && prev_d > 40.0);
+                    // Lipschitz-safe relaxation near ground; accelerated stepping on terrain-only continuation so grazing rays reach distant hills!
+                    let relax = select(select(0.66, 0.78, d > eps * 8.0), 0.90, cost >= 260u || (d > 16.0 && prev_d > 16.0));
+                    let min_step = eps * select(0.65, 1.45, cost >= 260u);
                     prev_t = t;
                     prev_d = d;
                     prev_was_analytic = true;
                     air_clearance = max(d, 0.0);
-                    t = t + max(d * relax, eps * 0.65);
+                    t = t + max(d * relax, min_step);
                 }
             }
         }

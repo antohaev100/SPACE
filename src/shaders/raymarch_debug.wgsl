@@ -900,7 +900,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             while (k < CLIPMAP_LEVELS) {
                 let lmeta = level_metas[k];
                 let s_l = lmeta.rel_origin_voxel.w;
-                if (debug.forced_level < 0 && s_l > target_voxel * 6.0) {
+                if (debug.forced_level < 0 && s_l > target_voxel * 12.0) {
                     break;
                 }
                 let b_l = s_l * 8.0;
@@ -946,7 +946,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                         air_clearance = 0.0;
                         handled_by_clipmap = true;
                         break;
-                    } else if (debug.forced_level >= 0 || s_l <= target_voxel * 1.85) {
+                    } else if (debug.forced_level >= 0 || s_l <= target_voxel * 4.5) {
                         if (ptr == GPU_CELL_SOLID) {
                             hit_surface = true;
                             hit_tier = 1u;
@@ -1017,12 +1017,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                     prev_was_analytic = false;
                     air_clearance = max(d_sph - max_h * 0.89, 0.0);
                 } else {
-                    cost = cost + 6u;
                     let eval_voxel = max(target_voxel, select(0.0, air_clearance * 0.08, air_clearance > 4.0));
                     var d: f32;
-                    if (cost >= 280u) {
+                    if (cost >= 260u) {
+                        cost = cost + 3u;
                         d = eval_target_terrain_only_dbg(target_kind, target_idx, p, eval_voxel);
                     } else {
+                        cost = cost + 6u;
                         d = eval_body_sdf_dbg(target_body, p, eval_voxel).x;
                     }
                     if (d < eps) {
@@ -1069,12 +1070,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                         min_level = CLIPMAP_LEVELS;
                         min_tier = 2u;
                     }
-                    let relax = select(select(0.64, 0.74, d > eps * 10.0), 0.86, d > 40.0 && prev_d > 40.0);
+                    let relax = select(select(0.66, 0.78, d > eps * 8.0), 0.90, cost >= 260u || (d > 16.0 && prev_d > 16.0));
+                    let min_step = eps * select(0.65, 1.45, cost >= 260u);
                     prev_t = t;
                     prev_d = d;
                     prev_was_analytic = true;
                     air_clearance = max(d, 0.0);
-                    t = t + max(d * relax, eps * 0.65);
+                    t = t + max(d * relax, min_step);
                 }
             }
         }
