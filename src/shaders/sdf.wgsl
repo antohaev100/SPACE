@@ -416,18 +416,13 @@ fn prop_cell_2d_ge1(cam_uv: vec2<i32>, frac_uv: vec2<f32>, shift: u32, cell_size
     let mask = (1i << shift) - 1i;
     let q = vec2<i32>(cam_uv.x >> shift, cam_uv.y >> shift);
     let r = vec2<i32>(cam_uv.x & mask, cam_uv.y & mask);
-    let raw_sc = (vec2<f32>(r) + frac_uv) * inv_cell;
-    // Smooth periodic domain warp breaks straight grid rows/columns organically
-    let warp = vec2<f32>(sin(raw_sc.y * 2.3 + 0.7), cos(raw_sc.x * 2.3 - 0.4)) * 0.24;
-    let sc = raw_sc + warp;
+    let sc = (vec2<f32>(r) + frac_uv) * inv_cell;
     let fl = floor(sc);
     return PropCell2D(q + vec2<i32>(fl), (sc - fl - 0.5) * cell_size);
 }
 
 fn prop_cell_2d_lt1(cam_uv: vec2<i32>, frac_uv: vec2<f32>, inv_cell_i: i32, cell_size: f32, inv_cell: f32) -> PropCell2D {
-    let raw_sc = frac_uv * inv_cell;
-    let warp = vec2<f32>(sin(raw_sc.y * 2.3 + 1.1), cos(raw_sc.x * 2.3 - 0.9)) * 0.24;
-    let sc = raw_sc + warp;
+    let sc = frac_uv * inv_cell;
     let fl = floor(sc);
     return PropCell2D(cam_uv * inv_cell_i + vec2<i32>(fl), (sc - fl - 0.5) * cell_size);
 }
@@ -498,14 +493,15 @@ fn evaluate_body_props_ex(
 
     // Nested Level 3 & Level 4 cluster fields drive organic grouping (tree groves, rock scree piles, clearings)
     let sub_n = value_noise_pow2_ge1(body.cam_cell_1m.xyz, body.cam_frac_1m.xyz + p, 6u, 1.0 / 64.0, seed + 809u);
-    let micro_cl = value_noise_pow2_ge1(body.cam_cell_1m.xyz, body.cam_frac_1m.xyz + p, 2u, 0.25, seed + 907u);
-    let grove_cluster = smoothstep(-0.18, 0.52, sub_n);
-    let stone_cluster = smoothstep(-0.22, 0.48, micro_cl * 0.65 - sub_n * 0.35);
+    let micro_cl = value_noise_pow2_ge1(body.cam_cell_1m.xyz, body.cam_frac_1m.xyz + p, 3u, 0.125, seed + 907u);
+    let grove_cluster = smoothstep(-0.12, 0.50, sub_n);
+    // Sharper scree/clearing contrast so stones naturally cluster in irregular patches instead of uniform carpets
+    let stone_cluster = smoothstep(-0.08, 0.56, micro_cl * 0.70 - sub_n * 0.30);
 
     let ice_line = 1.0 - body.ocean_params.w * 0.95;
     let ice_suppress = 1.0 - smoothstep(ice_line - 0.12, ice_line + 0.06, lat + alt_frac * 0.55);
-    let flora_local = body.biome_params.y * ice_suppress * (1.0 - smoothstep(0.45, 0.72, alt_frac)) * (0.28 + 0.95 * grove_cluster);
-    let rock_factor = clamp((1.0 - body.biome_params.x * 0.45 + alt_frac * 0.45) * (0.25 + 1.15 * stone_cluster), 0.10, 1.0);
+    let flora_local = body.biome_params.y * ice_suppress * (1.0 - smoothstep(0.45, 0.72, alt_frac)) * (0.24 + 0.95 * grove_cluster);
+    let rock_factor = clamp((1.0 - body.biome_params.x * 0.42 + alt_frac * 0.45) * (0.14 + 1.25 * stone_cluster), 0.06, 1.0);
 
     var d = base_sdf;
     var prop_id: f32 = 0.0;
@@ -585,7 +581,7 @@ fn evaluate_body_props_ex(
         } else {
             pc = prop_cell_2d_lt1(cam_uv, frac_uv, inv_ints[ti], cell, inv_cells[ti]);
         }
-        let edge_fade = smoothstep(cell * 0.485, cell * 0.35, max(abs(pc.duv.x), abs(pc.duv.y)));
+        let edge_fade = smoothstep(cell * 0.495, cell * 0.40, max(abs(pc.duv.x), abs(pc.duv.y)));
         if (edge_fade <= 0.001) {
             continue;
         }
@@ -593,35 +589,36 @@ fn evaluate_body_props_ex(
         let s_off = seed + seed_offs[ti];
         let h = hash2(pc.id.x, pc.id.y, s_off);
         // Nested cluster density modulates spawn probability so stones & flora form organic groups with clearings
-        var thresh: f32 = 0.72;
-        if (ti == 0u) { thresh = 0.90 - 0.38 * rock_factor; }
-        else if (ti == 1u) { thresh = 1.0 - clamp(0.42 * flora_local, 0.0, 0.65); }
-        else if (ti == 2u) { thresh = 0.88 - 0.46 * rock_factor; }
-        else if (ti == 3u) { thresh = 1.0 - clamp(0.44 * flora_local, 0.0, 0.65); }
-        else if (ti == 4u) { thresh = 0.84 - 0.42 * stone_cluster; }
-        else if (ti == 5u) { thresh = 0.86 - 0.20 * grove_cluster; }
-        else if (ti == 6u) { thresh = 0.80 - 0.42 * stone_cluster; }
+        var thresh: f32 = 0.76;
+        if (ti == 0u) { thresh = 0.93 - 0.44 * rock_factor; }
+        else if (ti == 1u) { thresh = 1.0 - clamp(0.40 * flora_local, 0.0, 0.62); }
+        else if (ti == 2u) { thresh = 0.90 - 0.52 * rock_factor; }
+        else if (ti == 3u) { thresh = 1.0 - clamp(0.42 * flora_local, 0.0, 0.62); }
+        else if (ti == 4u) { thresh = 0.87 - 0.46 * stone_cluster; }
+        else if (ti == 5u) { thresh = 0.88 - 0.22 * grove_cluster; }
+        else if (ti == 6u) { thresh = 0.84 - 0.46 * stone_cluster; }
 
         if (h <= thresh) {
             continue;
         }
 
         let v = clamp((h - thresh) / max(1.0 - thresh, 0.01), 0.0, 1.0);
-        // Strong random jitter on ALL tiers eliminates polka-dot grid alignment
-        let jx = (hash2(pc.id.x, pc.id.y, s_off + 17u) - 0.5) * (cell * 0.46);
-        let jy = (hash2(pc.id.x, pc.id.y, s_off + 31u) - 0.5) * (cell * 0.46);
+        let r = (r_mins[ti] + v * r_spans[ti]) * w_t;
+        // Adaptive per-cell random jitter keeps every stone well inside edge_fade while destroying grid alignment
+        let max_jit = max(0.0, cell * 0.38 - r) * 2.0;
+        let jx = (hash2(pc.id.x, pc.id.y, s_off + 17u) - 0.5) * max_jit;
+        let jy = (hash2(pc.id.x, pc.id.y, s_off + 31u) - 0.5) * max_jit;
         let off = pc.duv - vec2<f32>(jx, jy);
 
-        // Random 2D stone rotation + elongation so stones look naturally irregular, never uniform marbles
+        // Random 2D stone rotation + natural elongation (no distortion, no uniform spheres)
         let ang = hash2(pc.id.x, pc.id.y, s_off + 53u) * 6.2831853;
         let ca = cos(ang);
         let sa = sin(ang);
         let rot_off = vec2<f32>(off.x * ca - off.y * sa, off.x * sa + off.y * ca);
-        let elong = select(1.0 + 0.55 * hash2(pc.id.x, pc.id.y, s_off + 71u), 1.0, ti == 1u);
+        let elong = select(1.0 + 0.36 * hash2(pc.id.x, pc.id.y, s_off + 71u), 1.0, ti == 1u);
         let r_h = length(vec2<f32>(rot_off.x, rot_off.y * elong));
 
-        let r = (r_mins[ti] + v * r_spans[ti]) * w_t;
-        let squash = select(1.28, select(1.06, 2.3, ti == 3u && v < 0.55), ti == 1u || ti == 3u);
+        let squash = select(1.30, select(1.06, 2.3, ti == 3u && v < 0.55), ti == 1u || ti == 3u);
         let lift = select(0.28, 0.55, ti == 1u);
         let dy = (base_sdf - r * lift) * squash;
         var detail: f32 = 0.0;
@@ -830,6 +827,14 @@ fn evaluate_body_material(
             return SurfaceMat(mix(water_col, body.far_tint.rgb, far_blend), 0.30, 0.45, 0.35);
         }
         let foam = (1.0 - smoothstep(0.0, max_h * 0.012, depth)) * (1.0 - far_blend);
+        if (body.ridge_dist.w < 1.5e9) {
+            // Multi-scale ocean current & wind-swell variation so open water has rich depth & wave texture
+            let n_curr = value_noise_pow2_ge1(body.cam_cell_1m.xyz, body.cam_frac_1m.xyz + p, 12u, 1.0 / 4096.0, body.meta_u32.x + 521u);
+            let n_swell = value_noise_pow2_ge1(body.cam_cell_1m.xyz, body.cam_frac_1m.xyz + p, 4u, 0.0625, body.meta_u32.x + 547u);
+            let swell_t = clamp(0.5 + 0.5 * n_curr, 0.0, 1.0);
+            water_col = mix(water_col * vec3<f32>(0.78, 0.90, 1.06), water_col * vec3<f32>(1.14, 1.24, 1.08), swell_t);
+            water_col = water_col * (0.90 + 0.20 * n_swell * (1.0 - far_blend));
+        }
         water_col = mix(water_col, vec3<f32>(0.78, 0.84, 0.88), foam * 0.50);
         water_col = mix(water_col, body.ice_col_pad.rgb, sea_ice_mask * 0.92);
         return SurfaceMat(

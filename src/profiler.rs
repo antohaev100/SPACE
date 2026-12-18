@@ -626,13 +626,29 @@ fn find_ant_surface_target(system: &SolarSystem) -> (crate::solar_system::Vec3, 
 
 fn setup_ant_scale_pose(system: &SolarSystem, state: &mut EngineState) {
     let (surface_pos, radial_up, horiz_sun) = find_ant_surface_target(system);
-    let pos = v3_add(surface_pos, v3_scale(radial_up, 0.05));
-    let look_dir = v3_norm(v3_add(v3_scale(horiz_sun, 0.90), v3_scale(radial_up, -0.38)));
+    // Position at +0.16m (just above grass blade tips) looking slightly down across ground micro-props + sky horizon
+    let mut pos = v3_add(surface_pos, v3_scale(radial_up, 0.16));
+    let side = v3_norm(crate::solar_system::v3_cross(radial_up, horiz_sun));
+    // Nudge laterally if a boulder/cliff face sits immediately along our sightline
+    for step_i in 0..4 {
+        let probe_near = v3_add(pos, v3_scale(horiz_sun, 0.6));
+        let probe_mid = v3_add(pos, v3_scale(horiz_sun, 2.2));
+        let d_near = evaluate_solar_system_sdf(probe_near, system, 0.004).distance;
+        let d_mid = evaluate_solar_system_sdf(probe_mid, system, 0.004).distance;
+        if d_near > 0.08 && d_mid > 0.08 {
+            break;
+        }
+        let shift = (step_i as f64 + 1.0) * 3.5;
+        let cand = v3_add(surface_pos, v3_scale(side, shift));
+        let d_c = evaluate_solar_system_sdf(cand, system, 0.002).distance;
+        pos = v3_add(cand, v3_scale(radial_up, 0.16 - d_c));
+    }
+    let look_dir = v3_norm(v3_add(v3_scale(horiz_sun, 0.96), v3_scale(radial_up, -0.26)));
 
     state.position = pos;
     state.orientation = quat_look_at(look_dir, radial_up);
     state.velocity = [0.0, 0.0, 0.0];
-    state.player_scale = 0.004; // 4 mm ant-scale
+    state.player_scale = 0.005; // 5 mm ant-scale
     state.speed_multiplier = 1.0;
     state.hold_duration = 0.0;
     state.nav_frame = detect_nav_frame(pos, system, NavFrame::Space);
@@ -672,21 +688,29 @@ fn apply_body_orbit_to_ant_swoop(
     let orbit_tang = v3_norm(v3_cross(target_up, horiz_sun));
 
     let u = u_raw.clamp(0.0, 1.0);
-    let is_gas = match kind {
+    let arch = match kind {
         BodyKind::Planet => system
             .planets
             .get(body_idx)
-            .map(|p| p.climate.archetype == BodyArchetype::GasGiant)
-            .unwrap_or(false),
-        _ => false,
+            .map(|p| p.climate.archetype)
+            .unwrap_or(BodyArchetype::Habitable),
+        BodyKind::Moon => system
+            .moons
+            .get(body_idx)
+            .map(|m| m.climate.archetype)
+            .unwrap_or(BodyArchetype::RockyVolcanic),
+        _ => BodyArchetype::Habitable,
     };
-    // Exponential altitude descent from 2.4 * R down to 0.05 m ant level (or upper cloud deck on GasGiant)
+    let is_gas = arch == BodyArchetype::GasGiant;
+    let is_oceanic = arch == BodyArchetype::Oceanic;
+    // Exponential altitude descent from 2.4 * R down to 0.14 m ant level (or upper cloud deck on GasGiant)
     let h_start = b_rad * 2.4;
-    let h_end = if is_gas { b_rad * 0.018 } else { 0.05 };
+    let h_end = if is_gas { b_rad * 0.018 } else { 0.14 };
     let h = h_start * (h_end / h_start).powf(u);
 
-    // Sweeping orbital arc that starts fast around the body (-1.05 rad) and smoothly slows to 0 at target_up
-    let arc_theta = -1.05 * (1.0 - u).powf(2.6);
+    // Sweeping orbital arc that starts fast around the body and smoothly slows to 0 at target_up
+    let arc_span = if is_oceanic { -0.52 } else { -0.96 };
+    let arc_theta = arc_span * (1.0 - u).powf(2.6);
     let cur_up = v3_norm(v3_add(
         v3_scale(target_up, arc_theta.cos()),
         v3_scale(orbit_tang, arc_theta.sin()),
@@ -698,7 +722,7 @@ fn apply_body_orbit_to_ant_swoop(
 
     // Always keep the swooping camera safely above finest local terrain/ocean SDF on every tick
     let mut pos = v3_add(b_pos, v3_scale(cur_up, target_r + h));
-    let min_clear = h.max(0.08);
+    let min_clear = h.max(0.14);
     for _ in 0..3 {
         let sdf_d = evaluate_solar_system_sdf(pos, system, 0.01).distance;
         if sdf_d >= min_clear {
@@ -707,11 +731,11 @@ fn apply_body_orbit_to_ant_swoop(
         pos = v3_add(pos, v3_scale(cur_up, (min_clear - sdf_d) * 1.15 + 0.5));
     }
 
-    // Look across the atmospheric horizon & sweeping globe from high orbit, leveling smoothly into ant level
-    let t_tilt = ((u - 0.48) / 0.52).clamp(0.0, 1.0);
+    // Look down across the sunlit planet globe + glowing atmospheric limb from high orbit, leveling smoothly into ant level
+    let t_tilt = ((u - 0.50) / 0.50).clamp(0.0, 1.0);
     let tilt_smooth = t_tilt * t_tilt * (3.0 - 2.0 * t_tilt);
-    let look_high = v3_norm(v3_add(v3_scale(cur_up, -0.58), v3_scale(cur_fwd, 0.81)));
-    let look_ant = v3_norm(v3_add(v3_scale(horiz_sun, 0.88), v3_scale(cur_up, -0.46)));
+    let look_high = v3_norm(v3_add(v3_scale(cur_up, -0.74), v3_scale(cur_fwd, 0.67)));
+    let look_ant = v3_norm(v3_add(v3_scale(horiz_sun, 0.94), v3_scale(cur_up, -0.32)));
     let look_dir = v3_norm(v3_add(
         v3_scale(look_high, 1.0 - tilt_smooth),
         v3_scale(look_ant, tilt_smooth),
@@ -860,7 +884,7 @@ fn setup_planet_height_m_pose(
     let star = &system.stars[0];
     let radial_up = v3_norm(v3_sub(base.position, planet.position));
     let sun_dir = v3_norm(v3_sub(star.position, planet.position));
-    let base_surface_pos = v3_sub(base.position, v3_scale(radial_up, 32.0));
+    let base_surface_pos = v3_sub(base.position, v3_scale(radial_up, 26.0));
     let pos = v3_add(base_surface_pos, v3_scale(radial_up, height_above_surface_m));
     let horiz_sun = v3_norm(v3_sub(sun_dir, v3_scale(radial_up, v3_dot(sun_dir, radial_up))));
     let pitch_cos = (1.0 - pitch_sin * pitch_sin).max(0.0).sqrt();

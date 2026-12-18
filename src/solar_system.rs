@@ -1890,27 +1890,39 @@ pub fn find_sunlit_land_point_on_body(
     let tangent = v3_norm(v3_cross(to_star, up_ref));
     let bitangent = v3_norm(v3_cross(to_star, tangent));
 
-    // Search sunlit hemisphere candidates for solid dry land (moderate elevation near coasts/plains)
+    // Search sunlit hemisphere candidates for flat, sunlit, dry vegetated lowlands (ideal for vistas & ant-level!)
     let mut chosen_up = v3_norm(v3_add(v3_scale(to_star, 0.58), v3_scale(tangent, 0.81)));
     let mut best_score = f64::NEG_INFINITY;
-    for k in 0..24 {
-        let ang = (k as f64) * 0.261_799;
-        let lat = ((k % 5) as f64 - 2.0) * 0.16;
+    for k in 0..48 {
+        let ang = (k as f64) * 0.130_9;
+        let lat = ((k % 7) as f64 - 3.0) * 0.11;
         let cand = v3_norm(v3_add(
-            v3_add(v3_scale(to_star, 0.65), v3_scale(tangent, ang.cos() * 0.72)),
-            v3_scale(bitangent, ang.sin() * 0.45 + lat),
+            v3_add(v3_scale(to_star, 0.68), v3_scale(tangent, ang.cos() * 0.68)),
+            v3_scale(bitangent, ang.sin() * 0.42 + lat),
         ));
         let rel = v3_scale(cand, b_rad);
         let disp = evaluate_terrain_displacement(rel, b_rad, b_max_h, b_rough, &b_clim, b_seed, 10.0);
         let above = disp - b_clim.ocean_level_m;
-        // Prefer temperate vegetated lowlands well above beach level (ideal for trees, bushes, grass, rocks)
-        let lat_penalty = cand[1].abs() * 400.0;
-        let score = if above > b_max_h * 0.04 && above < b_max_h * 0.32 {
-            1000.0 - (above - b_max_h * 0.14).abs() - lat_penalty
-        } else if above > 10.0 {
-            250.0 + above.min(b_max_h * 0.45) - lat_penalty
+        // Measure local slope via 2 tangent probes (±18 m) so we avoid spawning on steep shadowed cliff walls
+        let t1 = v3_norm(v3_cross(cand, up_ref));
+        let t2 = v3_norm(v3_cross(cand, t1));
+        let d1 = evaluate_terrain_displacement(
+            v3_scale(v3_norm(v3_add(rel, v3_scale(t1, 18.0))), b_rad),
+            b_rad, b_max_h, b_rough, &b_clim, b_seed, 10.0,
+        );
+        let d2 = evaluate_terrain_displacement(
+            v3_scale(v3_norm(v3_add(rel, v3_scale(t2, 18.0))), b_rad),
+            b_rad, b_max_h, b_rough, &b_clim, b_seed, 10.0,
+        );
+        let slope = (((d1 - disp).abs().max((d2 - disp).abs())) / 18.0).min(2.0);
+        let lat_penalty = cand[1].abs() * 450.0;
+        let slope_penalty = slope * 900.0;
+        let score = if above > b_max_h * 0.05 && above < b_max_h * 0.28 {
+            1500.0 - (above - b_max_h * 0.13).abs() - lat_penalty - slope_penalty
+        } else if above > 12.0 {
+            350.0 + above.min(b_max_h * 0.40) - lat_penalty - slope_penalty
         } else {
-            above
+            above - slope_penalty
         };
         if score > best_score {
             best_score = score;
@@ -1938,9 +1950,9 @@ pub fn planet_surface_spawn(system: &SolarSystem) -> SpawnTransform {
     let player_scale = 2.0;
     let (surface_pos, radial_up, sun_dir) =
         find_sunlit_land_point_on_body(system, BodyKind::Planet, 1, 0.5);
-    let position = v3_add(surface_pos, v3_scale(radial_up, 32.0));
+    let position = v3_add(surface_pos, v3_scale(radial_up, 26.0));
     let horiz_sun = v3_norm(v3_sub(sun_dir, v3_scale(radial_up, v3_dot(sun_dir, radial_up))));
-    let look_dir = v3_norm(v3_add(v3_scale(horiz_sun, 0.96), v3_scale(radial_up, -0.14)));
+    let look_dir = v3_norm(v3_add(v3_scale(horiz_sun, 0.998), v3_scale(radial_up, -0.05)));
     let orientation = quat_look_at(look_dir, radial_up);
     SpawnTransform {
         position,
