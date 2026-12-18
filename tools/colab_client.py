@@ -10,10 +10,12 @@ Config lookup order:
 """
 
 import argparse
+import io
 import json
 import os
 import pathlib
 import sys
+import tarfile
 import urllib.error
 import urllib.request
 
@@ -62,6 +64,26 @@ def download_artifact(base_url: str, token: str, rel_path: str, out_dir: pathlib
     dst = out_dir / rel_path
     dst.parent.mkdir(parents=True, exist_ok=True)
     dst.write_bytes(raw)
+
+
+def download_artifacts_bundle(base_url: str, token: str, out_dir: pathlib.Path) -> int:
+    raw = http_get(f"{base_url}/artifacts.tar.gz", token, timeout=120)
+    out_resolved = out_dir.resolve()
+    count = 0
+    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as tf:
+        for member in tf.getmembers():
+            if not member.isfile():
+                continue
+            dst = (out_dir / member.name).resolve()
+            if not str(dst).startswith(str(out_resolved)):
+                continue
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            src = tf.extractfile(member)
+            if src is not None:
+                dst.write_bytes(src.read())
+                if dst.suffix == ".png":
+                    count += 1
+    return count
 
 
 def main() -> None:
@@ -127,24 +149,35 @@ def main() -> None:
     if isinstance(report, dict):
         (out_dir / "report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
         downloaded = 0
-        for sc in report.get("scenarios", []):
-            for block_key in ("visual", "debug"):
-                block = sc.get(block_key)
-                if not isinstance(block, dict):
-                    continue
-                for img_key in (
-                    "contact_sheet",
-                    "diff_heatmap",
-                    "debug_matrix",
-                    "debug_diff_heatmap",
-                ):
-                    rel = block.get(img_key)
-                    if rel:
-                        try:
-                            download_artifact(url, token, rel, out_dir)
-                            downloaded += 1
-                        except Exception as exc:
-                            print(f"Warning: failed downloading {rel}: {exc}", file=sys.stderr)
+        used_bundle = False
+        try:
+            downloaded = download_artifacts_bundle(url, token, out_dir)
+            used_bundle = True
+        except urllib.error.HTTPError as exc:
+            if exc.code != 404:
+                print(f"Warning: bundle download failed ({exc}), falling back to individual files", file=sys.stderr)
+        except Exception as exc:
+            print(f"Warning: bundle download failed ({exc}), falling back to individual files", file=sys.stderr)
+
+        if not used_bundle:
+            for sc in report.get("scenarios", []):
+                for block_key in ("visual", "debug"):
+                    block = sc.get(block_key)
+                    if not isinstance(block, dict):
+                        continue
+                    for img_key in (
+                        "contact_sheet",
+                        "diff_heatmap",
+                        "debug_matrix",
+                        "debug_diff_heatmap",
+                    ):
+                        rel = block.get(img_key)
+                        if rel:
+                            try:
+                                download_artifact(url, token, rel, out_dir)
+                                downloaded += 1
+                            except Exception as exc:
+                                print(f"Warning: failed downloading {rel}: {exc}", file=sys.stderr)
         print(f"Saved report.json + {downloaded} PNG artifact(s) -> {out_dir}/")
 
     sys.exit(int(res.get("exit_code", 1)))

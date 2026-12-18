@@ -32,6 +32,8 @@ pub const SUBPIXEL_WGSL: &str = include_str!("shaders/subpixel.wgsl");
 pub const RAYMARCH_DEBUG_WGSL: &str = include_str!("shaders/raymarch_debug.wgsl");
 #[cfg(feature = "debug_vis")]
 pub const SUBPIXEL_DEBUG_WGSL: &str = include_str!("shaders/subpixel_debug.wgsl");
+#[cfg(not(target_arch = "wasm32"))]
+pub const BENCH_VISUAL_WGSL: &str = include_str!("shaders/bench_visual.wgsl");
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -387,6 +389,44 @@ mod gpu {
         last_cpu_timings: (f32, f32),
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Pod, Zeroable)]
+    struct BenchAnalyzeParamsGpu {
+        width: u32,
+        height: u32,
+        has_prev: u32,
+        check_normals: u32,
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct GpuFrameStats {
+        pub solid_color: bool,
+        pub mean_delta: f32,
+        pub invalid_normal_ratio: f32,
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub struct GpuSheetTarget {
+        pub tex: wgpu::Texture,
+        pub view: wgpu::TextureView,
+        pub width: u32,
+        pub height: u32,
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    struct HeadlessBenchGpu {
+        prev_tex: wgpu::Texture,
+        analyze_params_buf: wgpu::Buffer,
+        analyze_stats_buf: wgpu::Buffer,
+        analyze_readback_buf: wgpu::Buffer,
+        analyze_pipeline: wgpu::ComputePipeline,
+        analyze_bg: wgpu::BindGroup,
+        blit_pipeline: wgpu::RenderPipeline,
+        blit_bg: wgpu::BindGroup,
+    }
+
     pub struct WebGpuRenderer {
         #[cfg(target_arch = "wasm32")]
         surface: wgpu::Surface<'static>,
@@ -404,6 +444,8 @@ mod gpu {
         adapter_name: String,
         #[cfg(not(target_arch = "wasm32"))]
         adapter_driver: String,
+        #[cfg(not(target_arch = "wasm32"))]
+        bench_gpu: HeadlessBenchGpu,
         device: wgpu::Device,
         queue: wgpu::Queue,
         width: u32,
@@ -578,7 +620,7 @@ mod gpu {
                 .await
                 .map_err(|e| format!("Failed to request native GPU device: {e:?}"))?;
 
-            let format = wgpu::TextureFormat::Bgra8Unorm;
+            let format = wgpu::TextureFormat::Rgba8Unorm;
             let headless_tex = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("HeadlessSwapTarget"),
                 size: wgpu::Extent3d {
@@ -590,7 +632,9 @@ mod gpu {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
                 texture_binding_view_dimension: None,
             });
@@ -1322,6 +1366,131 @@ mod gpu {
                 }
             };
 
+            #[cfg(not(target_arch = "wasm32"))]
+            let bench_gpu = {
+                let prev_tex = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("BenchPrevFrameTex"),
+                    size: wgpu::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                    texture_binding_view_dimension: None,
+                });
+                let prev_view = prev_tex.create_view(&wgpu::TextureViewDescriptor::default());
+                let analyze_params_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("BenchAnalyzeParams"),
+                    size: std::mem::size_of::<BenchAnalyzeParamsGpu>() as u64,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let analyze_stats_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("BenchAnalyzeStats"),
+                    size: 32,
+                    usage: wgpu::BufferUsages::STORAGE
+                        | wgpu::BufferUsages::COPY_SRC
+                        | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let analyze_readback_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("BenchAnalyzeReadback"),
+                    size: 32,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                });
+                let bench_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("BenchVisualShader"),
+                    source: wgpu::ShaderSource::Wgsl(BENCH_VISUAL_WGSL.into()),
+                });
+                let analyze_pipeline =
+                    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                        label: Some("BenchAnalyzePipeline"),
+                        layout: None,
+                        module: &bench_mod,
+                        entry_point: Some("cs_analyze_frame"),
+                        compilation_options: Default::default(),
+                        cache: None,
+                    });
+                let analyze_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("BenchAnalyzeBG"),
+                    layout: &analyze_pipeline.get_bind_group_layout(0),
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&headless_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(&prev_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: analyze_params_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: analyze_stats_buf.as_entire_binding(),
+                        },
+                    ],
+                });
+                let blit_pipeline =
+                    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                        label: Some("BenchTileBlitPipeline"),
+                        layout: None,
+                        vertex: wgpu::VertexState {
+                            module: &bench_mod,
+                            entry_point: Some("vs_blit"),
+                            buffers: &[],
+                            compilation_options: Default::default(),
+                        },
+                        fragment: Some(wgpu::FragmentState {
+                            module: &bench_mod,
+                            entry_point: Some("fs_blit"),
+                            targets: &[Some(wgpu::ColorTargetState {
+                                format,
+                                blend: None,
+                                write_mask: wgpu::ColorWrites::ALL,
+                            })],
+                            compilation_options: Default::default(),
+                        }),
+                        primitive: wgpu::PrimitiveState::default(),
+                        depth_stencil: None,
+                        multisample: wgpu::MultisampleState::default(),
+                        multiview_mask: None,
+                        cache: None,
+                    });
+                let blit_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("BenchTileBlitBG"),
+                    layout: &blit_pipeline.get_bind_group_layout(0),
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&headless_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Sampler(&linear_sampler),
+                        },
+                    ],
+                });
+                HeadlessBenchGpu {
+                    prev_tex,
+                    analyze_params_buf,
+                    analyze_stats_buf,
+                    analyze_readback_buf,
+                    analyze_pipeline,
+                    analyze_bg,
+                    blit_pipeline,
+                    blit_bg,
+                }
+            };
+
             Ok(Self {
                 #[cfg(target_arch = "wasm32")]
                 surface,
@@ -1339,6 +1508,8 @@ mod gpu {
                 adapter_name,
                 #[cfg(not(target_arch = "wasm32"))]
                 adapter_driver,
+                #[cfg(not(target_arch = "wasm32"))]
+                bench_gpu,
                 device,
                 queue,
                 width,
@@ -1595,18 +1766,290 @@ mod gpu {
                 for y in 0..h {
                     let src_row = &mapped[y * bpr..y * bpr + w * 4];
                     let dst_row = &mut rgba[y * w * 4..(y + 1) * w * 4];
-                    for x in 0..w {
-                        let i = x * 4;
-                        // Headless target format is Bgra8Unorm -> swizzle B & R into RGBA8
-                        dst_row[i] = src_row[i + 2];
-                        dst_row[i + 1] = src_row[i + 1];
-                        dst_row[i + 2] = src_row[i];
-                        dst_row[i + 3] = src_row[i + 3];
-                    }
+                    dst_row.copy_from_slice(src_row);
                 }
                 rgba
             };
             self.headless_readback_buf.unmap();
+            Ok(out)
+        }
+
+        /// Runs GPU compute frame analysis (`solid_color`, `mean_delta` vs previous frame, `invalid_normal_ratio`)
+        /// in VRAM, copies `curr -> prev`, and reads back only 32 bytes.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn analyze_headless_frame(
+            &self,
+            has_prev: bool,
+            check_normals: bool,
+        ) -> Result<GpuFrameStats, String> {
+            let init_stats: [u32; 8] = [0, 255, 255, 255, 0, 0, 0, 0];
+            self.queue.write_buffer(
+                &self.bench_gpu.analyze_stats_buf,
+                0,
+                bytemuck::cast_slice(&init_stats),
+            );
+            let params = BenchAnalyzeParamsGpu {
+                width: self.width,
+                height: self.height,
+                has_prev: u32::from(has_prev),
+                check_normals: u32::from(check_normals),
+            };
+            self.queue.write_buffer(
+                &self.bench_gpu.analyze_params_buf,
+                0,
+                bytemuck::bytes_of(&params),
+            );
+
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("BenchAnalyzeEncoder"),
+                });
+            {
+                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("BenchAnalyzePass"),
+                    timestamp_writes: None,
+                });
+                cpass.set_pipeline(&self.bench_gpu.analyze_pipeline);
+                cpass.set_bind_group(0, &self.bench_gpu.analyze_bg, &[]);
+                let gx = self.width.div_ceil(2).div_ceil(16);
+                let gy = self.height.div_ceil(2).div_ceil(16);
+                cpass.dispatch_workgroups(gx, gy, 1);
+            }
+            encoder.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.headless_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.bench_gpu.prev_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width: self.width,
+                    height: self.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+            encoder.copy_buffer_to_buffer(
+                &self.bench_gpu.analyze_stats_buf,
+                0,
+                &self.bench_gpu.analyze_readback_buf,
+                0,
+                32,
+            );
+            self.queue.submit(std::iter::once(encoder.finish()));
+
+            let status = Arc::new(Mutex::new(None::<Result<(), wgpu::BufferAsyncError>>));
+            let st_cb = Arc::clone(&status);
+            self.bench_gpu
+                .analyze_readback_buf
+                .slice(..)
+                .map_async(wgpu::MapMode::Read, move |res| {
+                    if let Ok(mut g) = st_cb.lock() {
+                        *g = Some(res);
+                    }
+                });
+            let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+
+            match status.lock().ok().and_then(|mut g| g.take()) {
+                Some(Ok(())) => {}
+                Some(Err(e)) => return Err(format!("Analyze map_async error: {e:?}")),
+                None => return Err("Analyze map_async did not complete".to_string()),
+            }
+
+            let out = {
+                let mapped = self
+                    .bench_gpu
+                    .analyze_readback_buf
+                    .slice(..)
+                    .get_mapped_range()
+                    .map_err(|e| format!("Failed mapping analyze stats: {e:?}"))?;
+                let q: &[u32] = bytemuck::cast_slice(&mapped[..32]);
+                let sampled = self.width.div_ceil(2) * self.height.div_ceil(2);
+                let solid = q[4].saturating_sub(q[1]) <= 1
+                    && q[5].saturating_sub(q[2]) <= 1
+                    && q[6].saturating_sub(q[3]) <= 1;
+                let mean_delta = if has_prev {
+                    (q[0] as f32) / (sampled.max(1) as f32 * 255.0)
+                } else {
+                    0.0
+                };
+                let invalid_normal_ratio = (q[7] as f32) / (sampled.max(1) as f32);
+                GpuFrameStats {
+                    solid_color: solid,
+                    mean_delta,
+                    invalid_normal_ratio,
+                }
+            };
+            self.bench_gpu.analyze_readback_buf.unmap();
+            Ok(out)
+        }
+
+        /// Creates a GPU-side RGBA8 sheet texture for stitched contact sheets or debug matrices.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn create_sheet_target(
+            &self,
+            cols: usize,
+            rows: usize,
+            tile_w: u32,
+            tile_h: u32,
+        ) -> GpuSheetTarget {
+            let width = ((cols.max(1) as u32) * tile_w).max(1);
+            let height = ((rows.max(1) as u32) * tile_h).max(1);
+            let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("BenchSheetTarget"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            GpuSheetTarget {
+                tex,
+                view,
+                width,
+                height,
+            }
+        }
+
+        /// Bilinearly downsamples the current headless frame directly into tile `(col, row)` of `sheet` on GPU.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn blit_to_sheet(
+            &self,
+            sheet: &GpuSheetTarget,
+            col: usize,
+            row: usize,
+            tile_w: u32,
+            tile_h: u32,
+            clear_first: bool,
+        ) {
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("BenchBlitEncoder"),
+                });
+            {
+                let load = if clear_first {
+                    wgpu::LoadOp::Clear(wgpu::Color::BLACK)
+                } else {
+                    wgpu::LoadOp::Load
+                };
+                let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("BenchTileBlitPass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &sheet.view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                rpass.set_viewport(
+                    (col as u32 * tile_w) as f32,
+                    (row as u32 * tile_h) as f32,
+                    tile_w as f32,
+                    tile_h as f32,
+                    0.0,
+                    1.0,
+                );
+                rpass.set_pipeline(&self.bench_gpu.blit_pipeline);
+                rpass.set_bind_group(0, &self.bench_gpu.blit_bg, &[]);
+                rpass.draw(0..3, 0..1);
+            }
+            self.queue.submit(std::iter::once(encoder.finish()));
+        }
+
+        /// Reads back a finished stitched GPU sheet into tightly packed RGBA8 bytes (`width * height * 4`).
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn read_sheet_rgba8(&self, sheet: &GpuSheetTarget) -> Result<Vec<u8>, String> {
+            let unpadded_bpr = sheet.width * 4;
+            let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+            let padded_bpr = unpadded_bpr.div_ceil(align) * align;
+            let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("BenchSheetReadback"),
+                size: (padded_bpr as u64) * (sheet.height as u64),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("BenchSheetReadEncoder"),
+                });
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &sheet.tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &buf,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(padded_bpr),
+                        rows_per_image: Some(sheet.height),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: sheet.width,
+                    height: sheet.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+            self.queue.submit(std::iter::once(encoder.finish()));
+
+            let status = Arc::new(Mutex::new(None::<Result<(), wgpu::BufferAsyncError>>));
+            let st_cb = Arc::clone(&status);
+            buf.slice(..).map_async(wgpu::MapMode::Read, move |res| {
+                if let Ok(mut g) = st_cb.lock() {
+                    *g = Some(res);
+                }
+            });
+            let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+
+            match status.lock().ok().and_then(|mut g| g.take()) {
+                Some(Ok(())) => {}
+                Some(Err(e)) => return Err(format!("Sheet readback error: {e:?}")),
+                None => return Err("Sheet readback did not complete".to_string()),
+            }
+
+            let out = {
+                let mapped = buf
+                    .slice(..)
+                    .get_mapped_range()
+                    .map_err(|e| format!("Failed mapping sheet buffer: {e:?}"))?;
+                let w = sheet.width as usize;
+                let h = sheet.height as usize;
+                let bpr = padded_bpr as usize;
+                let mut rgba = vec![0u8; w * h * 4];
+                for y in 0..h {
+                    let src_row = &mapped[y * bpr..y * bpr + w * 4];
+                    let dst_row = &mut rgba[y * w * 4..(y + 1) * w * 4];
+                    dst_row.copy_from_slice(src_row);
+                }
+                rgba
+            };
+            buf.unmap();
             Ok(out)
         }
 
@@ -2393,5 +2836,7 @@ mod tests {
                 &format!("{SDF_WGSL}\n{SUBPIXEL_DEBUG_WGSL}"),
             );
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        validate_wgsl("bench_visual", BENCH_VISUAL_WGSL);
     }
 }

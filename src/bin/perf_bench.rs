@@ -530,6 +530,8 @@ fn save_png_rgba8(path: &Path, w: u32, h: u32, rgba: &[u8]) -> Result<(), String
     let mut encoder = png::Encoder::new(writer, w, h);
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_compression(png::Compression::Fast);
+    encoder.set_filter(png::FilterType::NoFilter);
     let mut png_writer = encoder
         .write_header()
         .map_err(|e| format!("PNG header error: {e}"))?;
@@ -557,20 +559,6 @@ fn load_png_rgba8(path: &Path) -> Option<(u32, u32, Vec<u8>)> {
         _ => return None,
     };
     Some((info.width, info.height, rgba))
-}
-
-fn downsample_rgba8(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
-    let mut dst = vec![0u8; (dst_w * dst_h * 4) as usize];
-    for dy in 0..dst_h {
-        let sy = ((dy as u64 * src_h as u64) / dst_h as u64).min((src_h - 1) as u64) as u32;
-        for dx in 0..dst_w {
-            let sx = ((dx as u64 * src_w as u64) / dst_w as u64).min((src_w - 1) as u64) as u32;
-            let si = ((sy * src_w + sx) * 4) as usize;
-            let di = ((dy * dst_w + dx) * 4) as usize;
-            dst[di..di + 4].copy_from_slice(&src[si..si + 4]);
-        }
-    }
-    dst
 }
 
 fn glyph_3x5(c: char) -> [u8; 5] {
@@ -659,29 +647,6 @@ fn stamp_label(buf: &mut [u8], img_w: u32, img_h: u32, ox: u32, oy: u32, text: &
     }
 }
 
-fn stitch_grid(tiles: &[(String, Vec<u8>)], cols: usize, rows: usize) -> (u32, u32, Vec<u8>) {
-    let out_w = (cols as u32).max(1) * TILE_W;
-    let out_h = (rows as u32).max(1) * TILE_H;
-    let mut canvas = vec![0u8; (out_w * out_h * 4) as usize];
-    for px in canvas.chunks_exact_mut(4) {
-        px[3] = 255;
-    }
-    for (idx, (label, tile)) in tiles.iter().enumerate() {
-        let col = (idx % cols) as u32;
-        let row = (idx / cols) as u32;
-        let ox = col * TILE_W;
-        let oy = row * TILE_H;
-        for ty in 0..TILE_H {
-            let src_off = (ty * TILE_W * 4) as usize;
-            let dst_off = (((oy + ty) * out_w + ox) * 4) as usize;
-            canvas[dst_off..dst_off + (TILE_W * 4) as usize]
-                .copy_from_slice(&tile[src_off..src_off + (TILE_W * 4) as usize]);
-        }
-        stamp_label(&mut canvas, out_w, out_h, ox + 4, oy + 4, label);
-    }
-    (out_w, out_h, canvas)
-}
-
 fn turbo_rgb(t: f32) -> [u8; 3] {
     let t = t.clamp(0.0, 1.0);
     let stops = [
@@ -729,49 +694,6 @@ fn compare_images_and_heatmap(
         heat[p + 3] = 255;
     }
     ((sum / count.max(1) as f64) as f32, max_d, heat)
-}
-
-fn is_solid_color_frame(rgba: &[u8]) -> bool {
-    let mut min_rgb = [255u8; 3];
-    let mut max_rgb = [0u8; 3];
-    for px in rgba.chunks_exact(4).step_by(4) {
-        for c in 0..3 {
-            if px[c] < min_rgb[c] {
-                min_rgb[c] = px[c];
-            }
-            if px[c] > max_rgb[c] {
-                max_rgb[c] = px[c];
-            }
-        }
-    }
-    max_rgb[0] - min_rgb[0] <= 1 && max_rgb[1] - min_rgb[1] <= 1 && max_rgb[2] - min_rgb[2] <= 1
-}
-
-fn mean_frame_delta(prev: &[u8], curr: &[u8]) -> f32 {
-    let mut sum = 0.0f64;
-    let mut samples = 0usize;
-    for (a, b) in prev.chunks_exact(4).zip(curr.chunks_exact(4)).step_by(4) {
-        let d = ((a[0] as f32 - b[0] as f32).abs()
-            + (a[1] as f32 - b[1] as f32).abs()
-            + (a[2] as f32 - b[2] as f32).abs())
-            / (3.0 * 255.0);
-        sum += d as f64;
-        samples += 1;
-    }
-    (sum / samples.max(1) as f64) as f32
-}
-
-fn count_invalid_normal_pixels(rgba: &[u8]) -> f32 {
-    let mut total = 0usize;
-    let mut invalid = 0usize;
-    for px in rgba.chunks_exact(4) {
-        total += 1;
-        // Normal sky in debug mode_8 has (5,8,13)->sRGB ~ (36,48,63); pure (0,0,0) indicates NaN/zero-length normal
-        if px[0] == 0 && px[1] == 0 && px[2] == 0 {
-            invalid += 1;
-        }
-    }
-    (invalid as f32) / (total.max(1) as f32)
 }
 
 // --- Console Reporting ---
@@ -953,8 +875,11 @@ fn run_visual_pass(
     let total = sc.total_frames();
     let keyframes = sc.visual_keyframe_ticks();
 
-    let mut tiles: Vec<(String, Vec<u8>)> = Vec::with_capacity(keyframes.len());
-    let mut prev_rgba: Option<Vec<u8>> = None;
+    let cols = 4usize.min(keyframes.len().max(1));
+    let rows = keyframes.len().div_ceil(cols).max(1);
+    let sheet = renderer.create_sheet_target(cols, rows, TILE_W, TILE_H);
+    let mut stamped_tiles: Vec<(usize, usize, String)> = Vec::with_capacity(keyframes.len());
+    let mut has_prev = false;
     let mut temporal_delta_max = 0.0f32;
     let mut flicker_spikes = 0u32;
     let mut solid_color_frames = 0u32;
@@ -986,12 +911,12 @@ fn run_visual_pass(
         sim_time_sec += fixed_dt as f32;
 
         if tick >= warm {
-            let rgba = renderer.capture_frame_rgba8()?;
-            if is_solid_color_frame(&rgba) {
+            let stats = renderer.analyze_headless_frame(has_prev, false)?;
+            if stats.solid_color {
                 solid_color_frames += 1;
             }
-            if let Some(prev) = &prev_rgba {
-                let d = mean_frame_delta(prev, &rgba);
+            if has_prev {
+                let d = stats.mean_delta;
                 if d > temporal_delta_max {
                     temporal_delta_max = d;
                 }
@@ -1002,28 +927,41 @@ fn run_visual_pass(
                 };
                 if d > flicker_thresh {
                     flicker_spikes += 1;
+                    let rgba = renderer.capture_frame_rgba8()?;
                     let anom_path = sc_dir.join(format!("temporal_anomaly_{tick:03}.png"));
                     let _ = save_png_rgba8(&anom_path, args.width, args.height, &rgba);
                 }
             }
-            if keyframes.contains(&tick) {
-                let tile = downsample_rgba8(&rgba, args.width, args.height, TILE_W, TILE_H);
-                tiles.push((format!("T{tick:03}"), tile));
+            if let Some(tile_idx) = keyframes.iter().position(|&t| t == tick) {
+                let col = tile_idx % cols;
+                let row = tile_idx / cols;
+                renderer.blit_to_sheet(&sheet, col, row, TILE_W, TILE_H, stamped_tiles.is_empty());
+                stamped_tiles.push((col, row, format!("T{tick:03}")));
             }
-            prev_rgba = Some(rgba);
+            has_prev = true;
         }
     }
 
-    let cols = 4usize.min(tiles.len().max(1));
-    let rows = tiles.len().div_ceil(cols).max(1);
-    let (cw, ch, sheet) = stitch_grid(&tiles, cols, rows);
+    let cw = sheet.width;
+    let ch = sheet.height;
+    let mut sheet_rgba = renderer.read_sheet_rgba8(&sheet)?;
+    for (col, row, label) in &stamped_tiles {
+        stamp_label(
+            &mut sheet_rgba,
+            cw,
+            ch,
+            (*col as u32) * TILE_W + 4,
+            (*row as u32) * TILE_H + 4,
+            label,
+        );
+    }
     let rel_sheet = format!("{}/contact_sheet.png", sc.slug());
     let sheet_path = args.output_dir.join(&rel_sheet);
-    save_png_rgba8(&sheet_path, cw, ch, &sheet)?;
+    save_png_rgba8(&sheet_path, cw, ch, &sheet_rgba)?;
 
     if args.update_golden {
         let g_path = args.golden_dir.join(&rel_sheet);
-        save_png_rgba8(&g_path, cw, ch, &sheet)?;
+        save_png_rgba8(&g_path, cw, ch, &sheet_rgba)?;
     }
 
     let mut diff_mean = None;
@@ -1032,7 +970,7 @@ fn run_visual_pass(
     let golden_sheet = args.golden_dir.join(&rel_sheet);
     if let Some((gw, gh, g_rgba)) = load_png_rgba8(&golden_sheet) {
         if gw == cw && gh == ch {
-            let (dm, dmax, heat) = compare_images_and_heatmap(&sheet, &g_rgba, cw, ch);
+            let (dm, dmax, heat) = compare_images_and_heatmap(&sheet_rgba, &g_rgba, cw, ch);
             let rel_heat = format!("{}/diff_heatmap.png", sc.slug());
             save_png_rgba8(&args.output_dir.join(&rel_heat), cw, ch, &heat)?;
             diff_mean = Some(dm);
@@ -1050,7 +988,7 @@ fn run_visual_pass(
 
     Ok(UnifiedVisualBlock {
         status: if passed { "pass" } else { "fail" }.to_string(),
-        keyframes_captured: tiles.len(),
+        keyframes_captured: keyframes.len(),
         diff_mean,
         diff_max,
         solid_color_frames,
@@ -1090,7 +1028,9 @@ fn run_debug_pass(
     sc.setup(&mut state, system, &mut clipmap);
     let cols = moment_ticks.len().max(1);
     let rows = views.len().max(1);
-    let mut matrix_tiles: Vec<Option<(String, Vec<u8>)>> = vec![None; rows * cols];
+    let matrix = renderer.create_sheet_target(cols, rows, TILE_W, TILE_H);
+    let mut matrix_cleared = false;
+    let mut stamped_tiles: Vec<(usize, usize, String)> = Vec::with_capacity(rows * cols);
     let mut invalid_normal_max = 0.0f32;
 
     for tick in 0..=max_tick {
@@ -1123,16 +1063,15 @@ fn run_debug_pass(
                     None,
                 );
                 let _ = renderer.take_gpu_timings();
-                let rgba = renderer.capture_frame_rgba8()?;
                 if view.mode == 8 {
-                    let ratio = count_invalid_normal_pixels(&rgba);
-                    if ratio > invalid_normal_max {
-                        invalid_normal_max = ratio;
+                    let stats = renderer.analyze_headless_frame(false, true)?;
+                    if stats.invalid_normal_ratio > invalid_normal_max {
+                        invalid_normal_max = stats.invalid_normal_ratio;
                     }
                 }
-                let tile = downsample_rgba8(&rgba, args.width, args.height, TILE_W, TILE_H);
-                let label = format!("{}|T{tick:03}", view.id);
-                matrix_tiles[v_row * cols + m_col] = Some((label, tile));
+                renderer.blit_to_sheet(&matrix, m_col, v_row, TILE_W, TILE_H, !matrix_cleared);
+                matrix_cleared = true;
+                stamped_tiles.push((m_col, v_row, format!("{}|T{tick:03}", view.id)));
             }
         } else {
             let _ = renderer.render(
@@ -1149,11 +1088,19 @@ fn run_debug_pass(
         sim_time_sec += fixed_dt as f32;
     }
 
-    let ordered_tiles: Vec<(String, Vec<u8>)> = matrix_tiles
-        .into_iter()
-        .map(|opt| opt.unwrap_or_else(|| ("EMPTY".to_string(), vec![0u8; (TILE_W * TILE_H * 4) as usize])))
-        .collect();
-    let (mw, mh, matrix_rgba) = stitch_grid(&ordered_tiles, cols, rows);
+    let mw = matrix.width;
+    let mh = matrix.height;
+    let mut matrix_rgba = renderer.read_sheet_rgba8(&matrix)?;
+    for (col, row, label) in &stamped_tiles {
+        stamp_label(
+            &mut matrix_rgba,
+            mw,
+            mh,
+            (*col as u32) * TILE_W + 4,
+            (*row as u32) * TILE_H + 4,
+            label,
+        );
+    }
     let rel_matrix = format!("{}/debug_matrix.png", sc.slug());
     save_png_rgba8(&args.output_dir.join(&rel_matrix), mw, mh, &matrix_rgba)?;
 

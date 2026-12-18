@@ -9,6 +9,7 @@ Usage on Colab:
 
 import hmac
 import http.server
+import io
 import json
 import os
 import pathlib
@@ -18,6 +19,7 @@ import shutil
 import socketserver
 import subprocess
 import sys
+import tarfile
 import threading
 import time
 
@@ -97,6 +99,23 @@ class WorkerHandler(http.server.BaseHTTPRequestHandler):
                     "repo": str(REPO_DIR),
                 },
             )
+            return
+
+        if self.path == "/artifacts.tar.gz":
+            if not ARTIFACTS_DIR.is_dir():
+                self._send_json(404, {"error": "No artifacts directory"})
+                return
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w:gz", compresslevel=1) as tf:
+                for item in sorted(ARTIFACTS_DIR.rglob("*")):
+                    if item.is_file() and item.suffix in (".png", ".json"):
+                        tf.add(item, arcname=item.relative_to(ARTIFACTS_DIR).as_posix())
+            data = buf.getvalue()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/gzip")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
             return
 
         if self.path.startswith("/artifact/"):
