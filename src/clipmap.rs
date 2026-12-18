@@ -383,8 +383,9 @@ impl ClipmapManager {
                     let lod_reach_scale = (0.0016 / self.pixel_angle.max(1e-6)).clamp(0.5, 2.0);
                     let horizon_limit =
                         (2.0 * b.radius * (cam_surf_dist + 60.0)).sqrt() * 0.032 * lod_reach_scale;
-                    let max_brick_for_body =
-                        horizon_limit.clamp((cam_surf_dist + 4.0) * 1.5, b.radius * 0.03);
+                    let max_cap = b.radius * 0.03;
+                    let min_cap = ((cam_surf_dist + 4.0) * 1.5).min(max_cap);
+                    let max_brick_for_body = horizon_limit.clamp(min_cap, max_cap);
                     if b_l > max_brick_for_body {
                         continue;
                     }
