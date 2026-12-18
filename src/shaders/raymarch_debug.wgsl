@@ -246,8 +246,7 @@ fn eval_displacement_dbg(body: BodyGpu, p: vec3<f32>, d_sphere: f32, voxel_spaci
         } else {
             n = value_noise_split(vec3<i32>(0), local_macro / wl, seed + oct * 97u);
         }
-        let shaped = (0.48 - abs(n)) * 1.75;
-        total = total + shaped * amp * fade;
+        total = total + smooth_ridge(n) * amp * fade;
         evaluated = evaluated + 1u;
         wl = wl * 0.40;
         amp = amp * 0.53;
@@ -284,7 +283,7 @@ fn eval_displacement_dbg(body: BodyGpu, p: vec3<f32>, d_sphere: f32, voxel_spaci
         }
 
         let n = value_noise_split(base_cell, local_f, oct_seed);
-        let shaped = select(n, (0.48 - abs(n)) * 1.75, f_oct < 2u);
+        let shaped = select(n, smooth_ridge(n), f_oct < 2u);
         total = total + shaped * amp * fade;
         evaluated = evaluated + 1u;
 
@@ -296,8 +295,25 @@ fn eval_displacement_dbg(body: BodyGpu, p: vec3<f32>, d_sphere: f32, voxel_spaci
 }
 
 fn eval_body_sdf_dbg(body: BodyGpu, p: vec3<f32>, voxel_spacing: f32) -> vec3<f32> {
-    let d_sphere = precise_sphere_sdf(body, p);
+    let cam_shell = body.radial_up_shell.w;
+    let cam_dist = body.ridge_dist.w;
+    let radius = body.rel_pos_radius.w;
     let max_h = body.cam_frac_1m.w;
+    let disable_fade = (debug.flags & 2u) != 0u;
+    let near_shell = cam_shell <= radius * 0.25 && dot(p, p) <= cam_dist * cam_dist * 0.04;
+
+    if (near_shell && voxel_spacing < 64.0 && cam_dist < 1.5e9 && !disable_fade && debug.max_octave_override < 0) {
+        let sph_delta = precise_sphere_delta(body, p);
+        let d_sph = cam_shell + sph_delta;
+        if (abs(d_sph) >= max_h * 1.35) {
+            return vec3<f32>(d_sph, 0.0, 1.0);
+        }
+        let d = evaluate_body_sdf_net(body, p, sph_delta, voxel_spacing);
+        let d_props = evaluate_body_props(body, p, d, voxel_spacing);
+        return vec3<f32>(d_props, 10.0, 1.0);
+    }
+
+    let d_sphere = precise_sphere_sdf(body, p);
     if (abs(d_sphere) >= max_h * 1.35) {
         return vec3<f32>(d_sphere, 0.0, 1.0);
     }
@@ -763,7 +779,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             while (k < CLIPMAP_LEVELS) {
                 let lmeta = level_metas[k];
                 let s_l = lmeta.rel_origin_voxel.w;
-                if (debug.forced_level < 0 && s_l > target_voxel * 1.65) {
+                if (debug.forced_level < 0 && s_l > target_voxel * 4.2) {
                     break;
                 }
                 let b_l = s_l * 8.0;

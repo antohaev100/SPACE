@@ -633,6 +633,59 @@ pub fn value_noise_3d(x: f64, y: f64, z: f64, seed: u32) -> f64 {
     ((nxy0 + (nxy1 - nxy0) * uz) * 1.15).clamp(-1.0, 1.0)
 }
 
+#[inline]
+fn smooth_ridge(n: f64) -> f64 {
+    // C2 smooth ridge crest eliminates C0 knife-edge planar creases across large octaves
+    (0.515 - (n * n + 0.006).sqrt()) * 1.75
+}
+
+/// Evaluates the unclamped sum of the 6 large-amplitude octaves (4 macro + fine 0..1, wl >= 1024m)
+/// at camera-local coordinates in f64 for cancellation-free GPU horizon & ant-scale precision.
+pub fn evaluate_large_terrain_displacement(
+    local_pos: Vec3,
+    radius: f64,
+    max_terrain_height: f64,
+    roughness: f64,
+    body_seed: u32,
+) -> f64 {
+    if max_terrain_height <= 0.0 {
+        return 0.0;
+    }
+    let mut total: f64 = 0.0;
+    let rough_boost = 0.75 + roughness * 0.55;
+
+    let mut wl = (radius * 0.42).max(16384.0);
+    let mut amp = max_terrain_height * 0.55;
+    for oct in 0..4u32 {
+        let inv_wl = 1.0 / wl;
+        let n = value_noise_3d(
+            local_pos[0] * inv_wl,
+            local_pos[1] * inv_wl,
+            local_pos[2] * inv_wl,
+            body_seed.wrapping_add(oct.wrapping_mul(97)),
+        );
+        total += smooth_ridge(n) * amp;
+        wl *= 0.40;
+        amp *= 0.53;
+    }
+
+    wl = 4096.0;
+    amp = max_terrain_height * 0.032 * rough_boost;
+    for f_oct in 0..2u32 {
+        let inv_wl = 1.0 / wl;
+        let n = value_noise_3d(
+            local_pos[0] * inv_wl,
+            local_pos[1] * inv_wl,
+            local_pos[2] * inv_wl,
+            body_seed.wrapping_add((f_oct + 4).wrapping_mul(97)),
+        );
+        total += smooth_ridge(n) * amp;
+        wl *= 0.25;
+        amp *= 0.26;
+    }
+    total
+}
+
 /// Early-stop octave-clamped multi-scale terrain displacement in meters (Spec §3.2).
 /// Wavelengths are exact powers of 2 so fine octaves align cleanly with the 256m CPU cell split.
 pub fn evaluate_terrain_displacement(
@@ -668,8 +721,7 @@ pub fn evaluate_terrain_displacement(
             local_pos[2] * inv_wl,
             body_seed.wrapping_add(oct.wrapping_mul(97)),
         );
-        let shaped = (0.48 - n.abs()) * 1.75;
-        total += shaped * amp * fade;
+        total += smooth_ridge(n) * amp * fade;
         wl *= 0.40;
         amp *= 0.53;
     }
@@ -690,7 +742,7 @@ pub fn evaluate_terrain_displacement(
             body_seed.wrapping_add((f_oct + 4).wrapping_mul(97)),
         );
         let shaped = if f_oct < 2 {
-            (0.48 - n.abs()) * 1.75
+            smooth_ridge(n)
         } else {
             n
         };
@@ -709,10 +761,11 @@ pub fn evaluate_surface_props_sdf(
     body_seed: u32,
     voxel_spacing: f64,
 ) -> f64 {
-    if voxel_spacing > 1.5 || base_terrain_sdf.abs() > 4.0 {
+    if voxel_spacing > 0.8 || base_terrain_sdf.abs() > 2.5 {
         return base_terrain_sdf;
     }
 
+    let vs_fade = 1.0 - smoothstep(0.45, 0.80, voxel_spacing);
     let mut d = base_terrain_sdf;
     let scales = [4.0_f64, 0.5_f64, 0.0625_f64]; // exact divisors of 256m cell split
 
@@ -720,7 +773,7 @@ pub fn evaluate_surface_props_sdf(
         if cell < 3.0 * voxel_spacing {
             break;
         }
-        let fade = smoothstep(3.0 * voxel_spacing, 6.0 * voxel_spacing, cell);
+        let fade = smoothstep(3.0 * voxel_spacing, 6.0 * voxel_spacing, cell) * vs_fade;
         let inv_cell = 1.0 / cell;
         let cx_f = (local_pos[0] * inv_cell).floor();
         let cy_f = (local_pos[1] * inv_cell).floor();

@@ -23,8 +23,8 @@ struct BodyGpu {
     basin_rough: vec4<f32>,     // rgb = basin color, w = roughness
     plain_albedo: vec4<f32>,    // rgb = plain color, w = albedo
     ridge_dist: vec4<f32>,      // rgb = ridge color, w = cam_dist
-    peak_pad: vec4<f32>,        // rgb = peak color
-    far_tint: vec4<f32>,        // rgb = far tint color
+    peak_pad: vec4<f32>,        // rgb = peak color, w = cam_net_shell (cam_shell - cam_large_disp in f64)
+    far_tint: vec4<f32>,        // rgb = far tint color, w = cam_large_disp (oct 0..3 + fine 0..1 at cam)
 };
 
 struct LevelMeta {
@@ -132,7 +132,103 @@ fn value_noise_pow2_lt1(
     return value_noise_split(q, local_f, seed);
 }
 
+/// C2 smooth ridge shaping: eliminates C0 knife-edge planar creases across large noise octaves.
+fn smooth_ridge(n: f32) -> f32 {
+    return (0.515 - sqrt(n * n + 0.006)) * 1.75;
+}
+
+/// Cancellaton-free Horner quintic difference u(t + h) - u(t) = O(h), exact for any h.
+fn quintic_delta(t: f32, h: f32) -> f32 {
+    let t1 = t - 1.0;
+    let c1 = 30.0 * t * t * t1 * t1;
+    let c2 = 30.0 * t * t1 * (2.0 * t - 1.0);
+    let c3 = 10.0 * (6.0 * t * t - 6.0 * t + 1.0);
+    let c4 = 15.0 * (2.0 * t - 1.0);
+    return h * (c1 + h * (c2 + h * (c3 + h * (c4 + h * 6.0))));
+}
+
+/// Evaluates Perlin noise at strictly frozen camera offset (bc, f0) plus pure O(dp) delta when near camera.
+/// Returns vec2(vc_at_cam, dv_delta) so ridge shaping and summation never suffer f32 cancellation!
+fn value_noise_delta_at(bc: vec3<i32>, f0: vec3<f32>, dp: vec3<f32>, seed: u32) -> vec2<f32> {
+    let u0 = f0 * f0 * f0 * (f0 * (f0 * 6.0 - 15.0) + 10.0);
+    let c000 = hash3_u32(bc.x, bc.y, bc.z, seed);
+    let c100 = hash3_u32(bc.x + 1, bc.y, bc.z, seed);
+    let c010 = hash3_u32(bc.x, bc.y + 1, bc.z, seed);
+    let c110 = hash3_u32(bc.x + 1, bc.y + 1, bc.z, seed);
+    let c001 = hash3_u32(bc.x, bc.y, bc.z + 1, seed);
+    let c101 = hash3_u32(bc.x + 1, bc.y, bc.z + 1, seed);
+    let c011 = hash3_u32(bc.x, bc.y + 1, bc.z + 1, seed);
+    let c111 = hash3_u32(bc.x + 1, bc.y + 1, bc.z + 1, seed);
+
+    let n000 = grad3_dot(c000, f0);
+    let n100 = grad3_dot(c100, f0 - vec3<f32>(1.0, 0.0, 0.0));
+    let n010 = grad3_dot(c010, f0 - vec3<f32>(0.0, 1.0, 0.0));
+    let n110 = grad3_dot(c110, f0 - vec3<f32>(1.0, 1.0, 0.0));
+    let n001 = grad3_dot(c001, f0 - vec3<f32>(0.0, 0.0, 1.0));
+    let n101 = grad3_dot(c101, f0 - vec3<f32>(1.0, 0.0, 1.0));
+    let n011 = grad3_dot(c011, f0 - vec3<f32>(0.0, 1.0, 1.0));
+    let n111 = grad3_dot(c111, f0 - vec3<f32>(1.0, 1.0, 1.0));
+
+    let nx00 = mix(n000, n100, u0.x);
+    let nx10 = mix(n010, n110, u0.x);
+    let nx01 = mix(n001, n101, u0.x);
+    let nx11 = mix(n011, n111, u0.x);
+    let vc = clamp(mix(mix(nx00, nx10, u0.y), mix(nx01, nx11, u0.y), u0.z) * 1.15, -1.0, 1.0);
+
+    let sum_f = f0 + dp;
+    if (any(sum_f < vec3<f32>(-0.002)) || any(sum_f > vec3<f32>(1.002))) {
+        let vn = value_noise_split(bc, sum_f, seed);
+        return vec2<f32>(vc, vn - vc);
+    }
+
+    let du = vec3<f32>(
+        quintic_delta(f0.x, dp.x),
+        quintic_delta(f0.y, dp.y),
+        quintic_delta(f0.z, dp.z),
+    );
+    let d000 = grad3_dot(c000, dp);
+    let d100 = grad3_dot(c100, dp);
+    let d010 = grad3_dot(c010, dp);
+    let d110 = grad3_dot(c110, dp);
+    let d001 = grad3_dot(c001, dp);
+    let d101 = grad3_dot(c101, dp);
+    let d011 = grad3_dot(c011, dp);
+    let d111 = grad3_dot(c111, dp);
+
+    let dx00 = mix(d000, d100, u0.x) + ((n100 - n000) + (d100 - d000)) * du.x;
+    let dx10 = mix(d010, d110, u0.x) + ((n110 - n010) + (d110 - d010)) * du.x;
+    let dx01 = mix(d001, d101, u0.x) + ((n101 - n001) + (d101 - d001)) * du.x;
+    let dx11 = mix(d011, d111, u0.x) + ((n111 - n011) + (d111 - d011)) * du.x;
+
+    let y0 = mix(nx00, nx10, u0.y);
+    let y1 = mix(nx01, nx11, u0.y);
+    let dy0 = mix(dx00, dx10, u0.y) + ((nx10 - nx00) + (dx10 - dx00)) * du.y;
+    let dy1 = mix(dx01, dx11, u0.y) + ((nx11 - nx01) + (dx11 - dx01)) * du.y;
+
+    let dz = mix(dy0, dy1, u0.z) + ((y1 - y0) + (dy1 - dy0)) * du.z;
+    return vec2<f32>(vc, dz * 1.15);
+}
+
+fn smooth_ridge_delta(vc: f32, dv: f32) -> f32 {
+    let vn = clamp(vc + dv, -1.0, 1.0);
+    let sc = sqrt(vc * vc + 0.006);
+    let sn = sqrt(vn * vn + 0.006);
+    let d_abs = dv * (vn + vc) / max(sn + sc, 1e-6);
+    return -d_abs * 1.75;
+}
+
 /// Cancellation-free sphere signed distance at camera-relative offset p (exact to sub-millimeter on 50,000km planets).
+fn precise_sphere_delta(body: BodyGpu, p: vec3<f32>) -> f32 {
+    let cam_dist = body.ridge_dist.w;
+    let radial_up = body.radial_up_shell.xyz;
+    let u_dot_p = dot(radial_up, p);
+    let p_len2 = dot(p, p);
+    let inv_d = 1.0 / max(cam_dist, 1.0);
+    let term = 2.0 * u_dot_p + p_len2 * inv_d;
+    let rad = sqrt(max(0.0, 1.0 + term * inv_d)) + 1.0;
+    return term / rad;
+}
+
 fn precise_sphere_sdf(body: BodyGpu, p: vec3<f32>) -> f32 {
     let cam_shell = body.radial_up_shell.w;
     let cam_dist = body.ridge_dist.w;
@@ -143,17 +239,10 @@ fn precise_sphere_sdf(body: BodyGpu, p: vec3<f32>) -> f32 {
         return length(p - body.rel_pos_radius.xyz) - radius;
     }
 
-    let radial_up = body.radial_up_shell.xyz;
-    let u_dot_p = dot(radial_up, p);
-    let p_len2 = dot(p, p);
-    let inv_d = 1.0 / max(cam_dist, 1.0);
-    let term = 2.0 * u_dot_p + p_len2 * inv_d;
-    let rad = sqrt(max(0.0, 1.0 + term * inv_d)) + 1.0;
-    return cam_shell + term / rad;
+    return cam_shell + precise_sphere_delta(body, p);
 }
 
 /// Early-stop octave-clamped procedural terrain displacement (matches src/solar_system.rs).
-/// Uses zero dynamic local arrays and Lipschitz amplitude-distance early-out for fast iGPU execution.
 fn evaluate_body_displacement(body: BodyGpu, p: vec3<f32>, d_sphere: f32, voxel_spacing: f32) -> f32 {
     let max_h = body.cam_frac_1m.w;
     if (max_h <= 0.0) {
@@ -173,8 +262,6 @@ fn evaluate_body_displacement(body: BodyGpu, p: vec3<f32>, d_sphere: f32, voxel_
 
     var total: f32 = 0.0;
 
-    // 4 planetary-scale macro octaves (continental basins -> mountain chains)
-    // Uses 4096m split on cam_cell_1m when near body so p never loses precision against 6,371km planet radius!
     let macro_q = vec3<i32>(cam_cell.x >> 12u, cam_cell.y >> 12u, cam_cell.z >> 12u);
     let macro_r = vec3<f32>(vec3<i32>(cam_cell.x & 4095, cam_cell.y & 4095, cam_cell.z & 4095)) + cam_frac_p;
     var wl: f32 = max(radius * 0.42, 16384.0);
@@ -194,8 +281,7 @@ fn evaluate_body_displacement(body: BodyGpu, p: vec3<f32>, d_sphere: f32, voxel_
         } else {
             n = value_noise_split(vec3<i32>(0), local_macro / wl, seed + oct * 97u);
         }
-        let shaped = (0.48 - abs(n)) * 1.75;
-        total = total + shaped * amp * fade;
+        total = total + smooth_ridge(n) * amp * fade;
         wl = wl * 0.40;
         amp = amp * 0.53;
     }
@@ -205,9 +291,8 @@ fn evaluate_body_displacement(body: BodyGpu, p: vec3<f32>, d_sphere: f32, voxel_
     amp = max_h * 0.032 * rough_boost;
     for (var f_oct: u32 = 0u; f_oct < 11u; f_oct = f_oct + 1u) {
         if (wl < min_wl) {
-            break; // Early-stop octave clamping (Spec §3.2)
+            break;
         }
-        // Lipschitz early-out: skip fine octaves whose remaining tail sum cannot reach the surface
         if (abs(d_sphere - total) > amp * 3.6) {
             break;
         }
@@ -240,7 +325,7 @@ fn evaluate_body_displacement(body: BodyGpu, p: vec3<f32>, d_sphere: f32, voxel_
         }
 
         let n = value_noise_split(base_cell, local_f, oct_seed);
-        let shaped = select(n, (0.48 - abs(n)) * 1.75, f_oct < 2u);
+        let shaped = select(n, smooth_ridge(n), f_oct < 2u);
         total = total + shaped * amp * fade;
 
         wl = wl * 0.25;
@@ -250,12 +335,118 @@ fn evaluate_body_displacement(body: BodyGpu, p: vec3<f32>, d_sphere: f32, voxel_
     return clamp(total, -max_h, max_h);
 }
 
+/// Cancellation-free SDF for close-range camera views (<18km voxel scale, inside 0.2*R sphere shell):
+/// evaluates d_net_shell + sphere_delta - delta_large(p) - fine_tail(p), avoiding 12km f32 quantization.
+fn evaluate_body_sdf_net(body: BodyGpu, p: vec3<f32>, sph_delta: f32, voxel_spacing: f32) -> f32 {
+    let max_h = body.cam_frac_1m.w;
+    if (max_h <= 0.0) {
+        return body.peak_pad.w + sph_delta;
+    }
+
+    let min_wl = max(0.002, 2.8 * voxel_spacing);
+    let fade_upper = min_wl * 2.0;
+    let radius = body.rel_pos_radius.w;
+    let seed = body.meta_u32.x;
+    let rough_boost = 0.75 + body.basin_rough.w * 0.55;
+    let cam_cell = body.cam_cell_1m.xyz;
+    let cam_frac = body.cam_frac_1m.xyz;
+
+    let macro_q = vec3<i32>(cam_cell.x >> 12u, cam_cell.y >> 12u, cam_cell.z >> 12u);
+    let macro_r_cam = vec3<f32>(vec3<i32>(cam_cell.x & 4095, cam_cell.y & 4095, cam_cell.z & 4095)) + cam_frac;
+
+    var delta_large: f32 = 0.0;
+    var wl: f32 = max(radius * 0.42, 16384.0);
+    var amp: f32 = max_h * 0.55;
+    for (var oct: u32 = 0u; oct < 4u; oct = oct + 1u) {
+        let qf = vec3<f32>(macro_q) * (4096.0 / wl);
+        let q_fl = floor(qf);
+        let a = (qf - q_fl) + (macro_r_cam / wl);
+        let a_fl = floor(a);
+        let bc = vec3<i32>(q_fl) + vec3<i32>(a_fl);
+        let f_cam = a - a_fl;
+        let pair = value_noise_delta_at(bc, f_cam, p / wl, seed + oct * 97u);
+        delta_large = delta_large + smooth_ridge_delta(pair.x, pair.y) * amp;
+        wl = wl * 0.40;
+        amp = amp * 0.53;
+    }
+
+    wl = 4096.0;
+    amp = max_h * 0.032 * rough_boost;
+    for (var f_oct: u32 = 0u; f_oct < 2u; f_oct = f_oct + 1u) {
+        let shift = 12u - f_oct * 2u;
+        let mask = (1i << shift) - 1i;
+        let bc0 = vec3<i32>(cam_cell.x >> shift, cam_cell.y >> shift, cam_cell.z >> shift);
+        let r = vec3<i32>(cam_cell.x & mask, cam_cell.y & mask, cam_cell.z & mask);
+        let a = (vec3<f32>(r) + cam_frac) / wl;
+        let a_fl = floor(a);
+        let bc = bc0 + vec3<i32>(a_fl);
+        let f_cam = a - a_fl;
+        let pair = value_noise_delta_at(bc, f_cam, p / wl, seed + (f_oct + 4u) * 97u);
+        delta_large = delta_large + smooth_ridge_delta(pair.x, pair.y) * amp;
+        wl = wl * 0.25;
+        amp = amp * 0.26;
+    }
+
+    // Remaining fine octaves 2..10 (256m down to 4mm grit): total amplitude <= ~50m
+    let cam_frac_p = cam_frac + p;
+    let d_net_large = (body.peak_pad.w + sph_delta) - delta_large;
+    var disp_small: f32 = 0.0;
+    wl = 256.0;
+    amp = max_h * 0.032 * rough_boost * (0.26 * 0.26);
+    for (var f_oct: u32 = 2u; f_oct < 11u; f_oct = f_oct + 1u) {
+        if (wl < min_wl) {
+            break;
+        }
+        if (abs(d_net_large - disp_small) > amp * 3.6) {
+            break;
+        }
+        let fade = smoothstep(min_wl, fade_upper, wl);
+        let oct_seed = seed + (f_oct + 4u) * 97u;
+
+        var base_cell = vec3<i32>(0);
+        var local_f: vec3<f32>;
+        if (f_oct <= 6u) {
+            let shift = 12u - f_oct * 2u;
+            let mask = (1i << shift) - 1i;
+            base_cell = vec3<i32>(
+                cam_cell.x >> shift,
+                cam_cell.y >> shift,
+                cam_cell.z >> shift,
+            );
+            let r = vec3<i32>(
+                cam_cell.x & mask,
+                cam_cell.y & mask,
+                cam_cell.z & mask,
+            );
+            local_f = (vec3<f32>(r) + cam_frac_p) / wl;
+        } else {
+            let mul_shift = (f_oct - 6u) * 2u;
+            let inv_wl_i = 1i << mul_shift;
+            base_cell = cam_cell * inv_wl_i;
+            local_f = cam_frac_p * f32(inv_wl_i);
+        }
+
+        let n = value_noise_split(base_cell, local_f, oct_seed);
+        disp_small = disp_small + n * amp * fade;
+
+        wl = wl * 0.25;
+        amp = amp * 0.26;
+    }
+
+    let total_disp = body.far_tint.w + delta_large + disp_small;
+    if (abs(total_disp) <= max_h) {
+        return d_net_large - disp_small;
+    }
+    return (body.radial_up_shell.w + sph_delta) - clamp(total_disp, -max_h, max_h);
+}
+
 /// Optional deterministic cell-based scattered props hook gated by voxel spacing s(L) (Spec §3.2).
 fn evaluate_body_props(body: BodyGpu, p: vec3<f32>, base_sdf: f32, voxel_spacing: f32) -> f32 {
     if (voxel_spacing > 0.8 || abs(base_sdf) > 2.5 || body.ridge_dist.w > 1.5e9) {
         return base_sdf;
     }
 
+    let vs_fade = 1.0 - smoothstep(0.45, 0.80, voxel_spacing);
     var d = base_sdf;
     let cam_cell = body.cam_cell_1m.xyz;
     let cam_frac_p = body.cam_frac_1m.xyz + p;
@@ -272,7 +463,7 @@ fn evaluate_body_props(body: BodyGpu, p: vec3<f32>, base_sdf: f32, voxel_spacing
         if (cell < 3.0 * voxel_spacing) {
             break;
         }
-        let fade = smoothstep(3.0 * voxel_spacing, 6.0 * voxel_spacing, cell);
+        let fade = smoothstep(3.0 * voxel_spacing, 6.0 * voxel_spacing, cell) * vs_fade;
 
         var cx: vec3<i32>;
         var frac_in_cell: vec3<f32>;
@@ -310,13 +501,28 @@ fn evaluate_body_props(body: BodyGpu, p: vec3<f32>, base_sdf: f32, voxel_spacing
 }
 
 fn evaluate_single_body_sdf(body: BodyGpu, p: vec3<f32>, voxel_spacing: f32) -> f32 {
-    let d_sphere = precise_sphere_sdf(body, p);
+    let cam_shell = body.radial_up_shell.w;
+    let cam_dist = body.ridge_dist.w;
+    let radius = body.rel_pos_radius.w;
     let max_h = body.cam_frac_1m.w;
-    if (abs(d_sphere) >= max_h * 1.35) {
-        return d_sphere;
+    let near_shell = cam_shell <= radius * 0.25 && dot(p, p) <= cam_dist * cam_dist * 0.04;
+
+    var d: f32;
+    if (near_shell && voxel_spacing < 64.0 && cam_dist < 1.5e9) {
+        let sph_delta = precise_sphere_delta(body, p);
+        let d_sph = cam_shell + sph_delta;
+        if (abs(d_sph) >= max_h * 1.35) {
+            return d_sph;
+        }
+        d = evaluate_body_sdf_net(body, p, sph_delta, voxel_spacing);
+    } else {
+        let d_sphere = precise_sphere_sdf(body, p);
+        if (abs(d_sphere) >= max_h * 1.35) {
+            return d_sphere;
+        }
+        let disp = evaluate_body_displacement(body, p, d_sphere, voxel_spacing);
+        d = d_sphere - disp;
     }
-    let disp = evaluate_body_displacement(body, p, d_sphere, voxel_spacing);
-    let d = d_sphere - disp;
     return evaluate_body_props(body, p, d, voxel_spacing);
 }
 

@@ -487,8 +487,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             while (k < CLIPMAP_LEVELS) {
                 let lmeta = level_metas[k];
                 let s_l = lmeta.rel_origin_voxel.w;
-                if (s_l > target_voxel * 1.65) {
-                    break; // Never let overly coarse bricks blur or band finer analytical/brick detail
+                if (s_l > target_voxel * 4.2) {
+                    break; // Keep bricks within optimal ~1-4 px/voxel range without coarse orbit banding
                 }
                 let b_l = s_l * 8.0;
                 let grid_span = b_l * 32.0;

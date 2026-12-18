@@ -3,7 +3,9 @@ use bytemuck::{Pod, Zeroable};
 use crate::clipmap::{CLIPMAP_LEVELS, ClipmapManager, toroidal_mod};
 #[cfg(any(target_arch = "wasm32", feature = "native_bench"))]
 use crate::clipmap::{ClipmapUpdateOutput, MAX_BRICKS_PER_FRAME, MAX_POINTER_UPDATES_PER_FRAME};
-use crate::solar_system::{SolarSystem, Vec3, quat_basis, v3_len, v3_norm, v3_sub};
+use crate::solar_system::{
+    SolarSystem, Vec3, evaluate_large_terrain_displacement, quat_basis, v3_len, v3_norm, v3_sub,
+};
 use crate::state::EngineState;
 
 #[cfg(all(
@@ -180,6 +182,18 @@ pub fn pack_scene(
         let cam_shell = cam_dist - p.radius;
         let radial_up = v3_norm(cam_local);
         let (cell, frac) = split_1m_i32_frac(cam_local);
+        let cam_large_disp = if cam_dist < 1.5e9 {
+            evaluate_large_terrain_displacement(
+                cam_local,
+                p.radius,
+                p.max_terrain_height,
+                p.terrain_roughness as f64,
+                p.seed,
+            )
+        } else {
+            0.0
+        };
+        let cam_net_shell = (cam_shell - cam_large_disp) as f32;
 
         planets[i] = BodyGpu {
             rel_pos_radius: [
@@ -215,12 +229,12 @@ pub fn pack_scene(
                 p.palette.ridge[2],
                 cam_dist as f32,
             ],
-            peak_pad: [p.palette.peak[0], p.palette.peak[1], p.palette.peak[2], 0.0],
+            peak_pad: [p.palette.peak[0], p.palette.peak[1], p.palette.peak[2], cam_net_shell],
             far_tint: [
                 p.palette.far_tint[0],
                 p.palette.far_tint[1],
                 p.palette.far_tint[2],
-                0.0,
+                cam_large_disp as f32,
             ],
         };
     }
@@ -233,6 +247,18 @@ pub fn pack_scene(
         let cam_shell = cam_dist - m.radius;
         let radial_up = v3_norm(cam_local);
         let (cell, frac) = split_1m_i32_frac(cam_local);
+        let cam_large_disp = if cam_dist < 1.5e9 {
+            evaluate_large_terrain_displacement(
+                cam_local,
+                m.radius,
+                m.max_terrain_height,
+                m.terrain_roughness as f64,
+                m.seed,
+            )
+        } else {
+            0.0
+        };
+        let cam_net_shell = (cam_shell - cam_large_disp) as f32;
 
         moons[i] = BodyGpu {
             rel_pos_radius: [
@@ -268,12 +294,12 @@ pub fn pack_scene(
                 m.palette.ridge[2],
                 cam_dist as f32,
             ],
-            peak_pad: [m.palette.peak[0], m.palette.peak[1], m.palette.peak[2], 0.0],
+            peak_pad: [m.palette.peak[0], m.palette.peak[1], m.palette.peak[2], cam_net_shell],
             far_tint: [
                 m.palette.far_tint[0],
                 m.palette.far_tint[1],
                 m.palette.far_tint[2],
-                0.0,
+                cam_large_disp as f32,
             ],
         };
     }
