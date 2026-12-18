@@ -427,7 +427,8 @@ fn prop_cell_2d_lt1(cam_uv: vec2<i32>, frac_uv: vec2<f32>, inv_cell_i: i32, cell
     return PropCell2D(cam_uv * inv_cell_i + vec2<i32>(fl), (sc - fl - 0.5) * cell_size);
 }
 
-// --- 4-Level Nested Biome Hierarchy (Planetary -> Regional 16km -> Sub-Biome 256m -> Micro-Cluster 16m/2m) ---
+// --- 4-Level Nested Biome Hierarchy (Planetary -> Regional 16km -> Sub-Biome 256m -> Micro-Cluster 16m) ---
+// Consistent power-of-two noise scales (never interpolating noise scale!) feed smooth PlanetSmith-style climate weights.
 // Returns vec4(temp_L2, moist_L2, sub_veg_L3, cluster_rock_L4) where every level inherits from its parent.
 fn eval_nested_biome(body: BodyGpu, p: vec3<f32>, alt_rel: f32, lat: f32) -> vec4<f32> {
     let seed = body.meta_u32.x;
@@ -435,9 +436,10 @@ fn eval_nested_biome(body: BodyGpu, p: vec3<f32>, alt_rel: f32, lat: f32) -> vec
     let cam_frac_p = body.cam_frac_1m.xyz + p;
     let use_split = body.ridge_dist.w < 1.5e9;
 
-    // Level 1: Planetary climate baseline
-    let temp_l1 = clamp(1.0 - lat * 1.12 - alt_rel * 0.85 + (1.0 - body.ocean_params.w) * 0.30 - body.ocean_params.w * 0.48, 0.0, 1.0);
-    let moist_l1 = clamp(body.ocean_params.z * 0.50 + body.biome_params.y * 0.50 - body.biome_params.z * 0.42, 0.0, 1.0);
+    // Level 1: Planetary climate baseline (temperate latitudes stay warm on Habitable worlds; ice strictly polar/alpine or Glacial)
+    let lat_cool = lat * lat * 0.92;
+    let temp_l1 = clamp(0.95 - lat_cool - max(alt_rel, 0.0) * 0.72 - body.ocean_params.w * 0.55, 0.0, 1.0);
+    let moist_l1 = clamp(body.ocean_params.z * 0.45 + body.biome_params.y * 0.55 - body.biome_params.z * 0.45, 0.0, 1.0);
     if (!use_split) {
         return vec4<f32>(temp_l1, moist_l1, moist_l1, 0.5);
     }
@@ -445,20 +447,21 @@ fn eval_nested_biome(body: BodyGpu, p: vec3<f32>, alt_rel: f32, lat: f32) -> vec
     // Level 2: Regional Biome (~16 km span) conditioned on Level 1
     let n_reg_t = value_noise_pow2_ge1(cam_cell, cam_frac_p, 14u, 1.0 / 16384.0, seed + 613u);
     let n_reg_m = value_noise_pow2_ge1(cam_cell, cam_frac_p, 14u, 1.0 / 16384.0, seed + 709u);
-    let temp_l2 = clamp(temp_l1 + 0.30 * n_reg_t, 0.0, 1.0);
-    let moist_l2 = clamp(moist_l1 + 0.36 * n_reg_m, 0.0, 1.0);
+    let temp_l2 = clamp(temp_l1 + 0.24 * n_reg_t, 0.0, 1.0);
+    let moist_l2 = clamp(moist_l1 + 0.34 * n_reg_m, 0.0, 1.0);
 
-    // Level 3: Local Sub-Biome (~256 m span) conditioned on Level 2 (groves vs meadows vs rocky clearings vs ergs)
+    // Level 3: Local Sub-Biome (~256 m span) conditioned on Level 2 (lush meadows vs groves vs clearings)
     let n_sub = value_noise_pow2_ge1(cam_cell, cam_frac_p, 8u, 1.0 / 256.0, seed + 809u);
-    let sub_veg_l3 = clamp(moist_l2 * (0.75 + 0.45 * temp_l2) + 0.32 * n_sub, 0.0, 1.0);
+    let sub_veg_l3 = clamp(moist_l2 * (0.72 + 0.40 * temp_l2) + 0.28 * n_sub, 0.0, 1.0);
 
     // Level 4: Micro-Patch Cluster (~16 m span) conditioned on Level 3 (organic rock scree & grove clusters)
     let n_cl = value_noise_pow2_ge1(cam_cell, cam_frac_p, 4u, 1.0 / 16.0, seed + 907u);
-    let rock_cluster_l4 = clamp((1.0 - sub_veg_l3 * 0.55) * 0.55 + alt_rel * 0.35 + 0.42 * n_cl, 0.0, 1.0);
+    let rock_cluster_l4 = clamp((1.0 - sub_veg_l3 * 0.55) * 0.50 + max(alt_rel, 0.0) * 0.35 + 0.42 * n_cl, 0.0, 1.0);
     return vec4<f32>(temp_l2, moist_l2, sub_veg_l3, rock_cluster_l4);
 }
 
-// Evaluates all 100% procedural SDF prop layers (Layers 12..20) with nested biome clustering & non-grid organic scatter:
+// Evaluates all 100% procedural SDF prop layers (Layers 12..20) with vertical radial_up alignment,
+// nested biome clustering, non-grid organic scatter, and lush arching MonterMan-style grass fields:
 //   1.0 = Tree Trunk, 2.0 = Tree Canopy, 3.0 = Boulder, 4.0 = Bush/Shrub,
 //   5.0 = Cobble/Large Rock, 6.0 = Pinecone/Fruit/Leaf, 7.0 = Pebble/Acorn/Nut,
 //   8.0 = Natural Pellet, 9.0 = Grass Blade, 10.0 = Gravel/Tiny Stone.
@@ -475,72 +478,77 @@ fn evaluate_body_props_ex(
     }
     let ocean_lvl = body.ocean_params.x;
     let wetness = body.ocean_params.z;
-    if (voxel_spacing > 6.5 || base_sdf > 12.0 || base_sdf < -1.0 || body.ridge_dist.w > 1.5e9) {
+    if (voxel_spacing > 6.5 || base_sdf > 10.0 || base_sdf < -0.6 || body.ridge_dist.w > 1.5e9) {
         return vec3<f32>(base_sdf, 0.0, 0.0);
     }
     if (wetness > 0.5 && d_sphere < ocean_lvl + 2.0) {
         return vec3<f32>(base_sdf, 0.0, 0.0);
     }
 
-    let radial_up = body_radial_up(body, p);
-    let face = dominant_face_u32(body.radial_up_shell.xyz);
+    let up_dir = body.radial_up_shell.xyz;
+    let face = dominant_face_u32(up_dir);
     let cam_uv = tangent_axes_i32(body.cam_cell_1m.xyz, face);
-    let frac_uv = tangent_axes_f32(body.cam_frac_1m.xyz + p, face);
+    // Project p straight down along radial_up onto the ground plane so ALL trees, grass blades, and boulders
+    // stand 100% vertically upright along radial_up at every latitude/longitude (zero sideways logs or 45-deg tilt!)
+    let p_proj = p - up_dir * clamp(base_sdf, -0.35, 9.0);
+    let frac_uv = tangent_axes_f32(body.cam_frac_1m.xyz + p_proj, face);
     let seed = body.meta_u32.x;
     let max_h = max(body.cam_frac_1m.w, 1.0);
     let alt_frac = clamp((d_sphere - ocean_lvl) / max_h, 0.0, 1.0);
-    let lat = abs(radial_up.y);
+    let lat = abs(up_dir.y);
 
-    // Nested Level 3 & Level 4 cluster fields drive organic grouping (tree groves, rock scree piles, clearings)
-    let sub_n = value_noise_pow2_ge1(body.cam_cell_1m.xyz, body.cam_frac_1m.xyz + p, 6u, 1.0 / 64.0, seed + 809u);
-    let micro_cl = value_noise_pow2_ge1(body.cam_cell_1m.xyz, body.cam_frac_1m.xyz + p, 3u, 0.125, seed + 907u);
-    let grove_cluster = smoothstep(-0.12, 0.50, sub_n);
-    // Sharper scree/clearing contrast so stones naturally cluster in irregular patches instead of uniform carpets
+    // Nested Level 3 & Level 4 cluster fields drive organic grouping (tree groves, rock scree piles, grassy meadows)
+    let sub_n = value_noise_pow2_ge1(body.cam_cell_1m.xyz, body.cam_frac_1m.xyz + p_proj, 6u, 1.0 / 64.0, seed + 809u);
+    let micro_cl = value_noise_pow2_ge1(body.cam_cell_1m.xyz, body.cam_frac_1m.xyz + p_proj, 3u, 0.125, seed + 907u);
+    let grove_cluster = smoothstep(-0.10, 0.52, sub_n);
     let stone_cluster = smoothstep(-0.08, 0.56, micro_cl * 0.70 - sub_n * 0.30);
 
-    let ice_line = 1.0 - body.ocean_params.w * 0.95;
-    let ice_suppress = 1.0 - smoothstep(ice_line - 0.12, ice_line + 0.06, lat + alt_frac * 0.55);
-    let flora_local = body.biome_params.y * ice_suppress * (1.0 - smoothstep(0.45, 0.72, alt_frac)) * (0.24 + 0.95 * grove_cluster);
-    let rock_factor = clamp((1.0 - body.biome_params.x * 0.42 + alt_frac * 0.45) * (0.14 + 1.25 * stone_cluster), 0.06, 1.0);
+    // Temperate latitudes stay lush & ice-free on Habitable worlds; polar/alpine caps suppress flora smoothly
+    let ice_line = 0.94 - body.ocean_params.w * 0.62;
+    let ice_suppress = 1.0 - smoothstep(ice_line - 0.10, ice_line + 0.08, lat + alt_frac * 0.52);
+    let flora_local = body.biome_params.y * ice_suppress * (1.0 - smoothstep(0.42, 0.66, alt_frac)) * (0.30 + 0.88 * grove_cluster);
+    let meadow_local = body.biome_params.y * ice_suppress * (1.0 - smoothstep(0.44, 0.68, alt_frac)) * (0.55 + 0.45 * (1.0 - stone_cluster));
+    let rock_factor = clamp((1.0 - body.biome_params.x * 0.45 + alt_frac * 0.45) * (0.12 + 1.25 * stone_cluster), 0.05, 1.0);
 
     var d = base_sdf;
     var prop_id: f32 = 0.0;
     var prop_var: f32 = 0.0;
 
-    // --- Layer 12: Trees (16m warped 2D cell, clustered in organic groves) ---
-    let w_tree = smoothstep(6.2, 1.6, voxel_spacing);
-    if (w_tree > 0.005 && flora_local > 0.08 && base_sdf < 11.5 && base_sdf > -0.6) {
+    // --- Layer 12: Trees (16m cell, strictly contained inside edge_fade, upright along radial_up) ---
+    let w_tree = smoothstep(6.0, 1.5, voxel_spacing);
+    if (w_tree > 0.005 && flora_local > 0.10 && base_sdf < 9.0 && base_sdf > -0.45) {
         let pc = prop_cell_2d_ge1(cam_uv, frac_uv, 4u, 16.0, 0.0625);
-        let edge_fade = smoothstep(7.8, 5.6, max(abs(pc.duv.x), abs(pc.duv.y)));
+        let edge_fade = smoothstep(7.9, 5.6, max(abs(pc.duv.x), abs(pc.duv.y)));
         if (edge_fade > 0.001) {
             let h = hash2(pc.id.x, pc.id.y, seed + 1777u);
-            let thresh = 1.0 - clamp(0.58 * flora_local, 0.0, 0.78);
+            let thresh = 1.0 - clamp(0.54 * flora_local, 0.0, 0.72);
             if (h > thresh) {
-                let jx = (hash2(pc.id.x, pc.id.y, seed + 1789u) - 0.5) * 4.2;
-                let jy = (hash2(pc.id.x, pc.id.y, seed + 1801u) - 0.5) * 4.2;
+                // Keep jitter + canopy_r <= 5.2m < 5.6m inner edge_fade so canopies NEVER clip cell boundaries!
+                let jx = (hash2(pc.id.x, pc.id.y, seed + 1789u) - 0.5) * 4.4;
+                let jy = (hash2(pc.id.x, pc.id.y, seed + 1801u) - 0.5) * 4.4;
                 let off = pc.duv - vec2<f32>(jx, jy);
                 let r_h = length(off);
                 let size_v = clamp((h - thresh) / max(1.0 - thresh, 0.01), 0.0, 1.0);
                 let s_w = w_tree * edge_fade;
 
-                let trunk_h = (3.4 + size_v * 2.6) * w_tree;
-                let trunk_r = (0.34 + size_v * 0.22) * w_tree * clamp(1.0 - base_sdf / max(trunk_h * 1.8, 0.1), 0.5, 1.0);
+                let trunk_h = (2.6 + size_v * 2.0) * w_tree;
+                let trunk_r = (0.28 + size_v * 0.18) * w_tree * clamp(1.0 - base_sdf / max(trunk_h * 1.9, 0.1), 0.52, 1.0);
                 let dy_t = max(max(base_sdf - trunk_h, 0.0), -base_sdf);
                 let dr_t = r_h - trunk_r;
-                let d_trunk = (length(vec2<f32>(max(dr_t, 0.0), dy_t)) + min(max(dr_t, base_sdf - trunk_h), 0.0)) * 0.92;
+                let d_trunk = (length(vec2<f32>(max(dr_t, 0.0), dy_t)) + min(max(dr_t, base_sdf - trunk_h), 0.0)) * 0.78;
 
-                let canopy_r = (2.1 + size_v * 1.8) * w_tree;
-                let canopy_y = trunk_h + canopy_r * 0.62;
-                let c_dy = (base_sdf - canopy_y) * 1.05;
-                let bump = 0.15 * canopy_r * (sin(off.x * 2.0 + h * 19.0) * cos(off.y * 2.0 + base_sdf * 1.6));
-                let d_canopy = (sqrt(r_h * r_h + c_dy * c_dy) - canopy_r + bump) * 0.88;
+                let canopy_r = (1.5 + size_v * 1.2) * w_tree;
+                let canopy_y = trunk_h + canopy_r * 0.65;
+                let c_dy = (base_sdf - canopy_y) * 1.08;
+                let bump = 0.14 * canopy_r * (sin(off.x * 2.2 + h * 19.0) * cos(off.y * 2.2 + base_sdf * 1.8));
+                let d_canopy = (sqrt(r_h * r_h + c_dy * c_dy) - canopy_r + bump) * 0.78;
 
-                let dt_b = mix(base_sdf, smin_poly(d, d_trunk, 0.22 * w_tree), s_w);
+                let dt_b = mix(d, smin_poly(d, d_trunk, 0.20 * w_tree), s_w);
                 if (dt_b < d) {
                     d = dt_b;
                     if (d_trunk < base_sdf - 0.02 && d_trunk <= d_canopy) { prop_id = 1.0; prop_var = size_v; }
                 }
-                let dc_b = mix(base_sdf, smin_poly(d, d_canopy, 0.30 * w_tree), s_w);
+                let dc_b = mix(d, smin_poly(d, d_canopy, 0.26 * w_tree), s_w);
                 if (dc_b < d) {
                     d = dc_b;
                     if (d_canopy < base_sdf - 0.02 && d_canopy < d_trunk) { prop_id = 2.0; prop_var = size_v; }
@@ -625,7 +633,7 @@ fn evaluate_body_props_ex(
         if (ti < 2u) {
             detail = 0.11 * r * sin(rot_off.x * 3.8 + h * 13.0) * cos(rot_off.y * 3.8 + base_sdf * 3.0);
         }
-        let d_obj = (sqrt(r_h * r_h + dy * dy) - r + detail) * 0.86;
+        let d_obj = (sqrt(r_h * r_h + dy * dy) - r + detail) * 0.82;
         let d_bl = mix(d, smin_poly(d, d_obj, r * 0.20), edge_fade);
         if (d_bl < d) {
             d = d_bl;
@@ -636,35 +644,39 @@ fn evaluate_body_props_ex(
         }
     }
 
-    // --- Layer 19: Grass Blades (0.03125m warped 2D cell, clustered tufts with random jitter) ---
-    let w_grass = smoothstep(0.025, 0.006, voxel_spacing);
-    if (w_grass > 0.005 && flora_local > 0.06 && base_sdf < 0.065 && base_sdf > -0.008) {
+    // --- Layer 19: Lush Arching SDF Grass Field (MonterMan-inspired, hull-culled, upright along radial_up) ---
+    let w_grass = smoothstep(0.042, 0.008, voxel_spacing);
+    if (w_grass > 0.005 && meadow_local > 0.08 && base_sdf < 0.16 && base_sdf > -0.012) {
         let pc = prop_cell_2d_lt1(cam_uv, frac_uv, 32i, 0.03125, 32.0);
-        let edge_fade = smoothstep(0.015, 0.010, max(abs(pc.duv.x), abs(pc.duv.y)));
+        let edge_fade = smoothstep(0.0155, 0.0105, max(abs(pc.duv.x), abs(pc.duv.y)));
         if (edge_fade > 0.001) {
             let h = hash2(pc.id.x, pc.id.y, seed + 4549u);
-            let thresh = 1.0 - clamp(0.68 * flora_local, 0.0, 0.85);
+            // High lush density in vegetated meadows, thinning organically in rocky clearings
+            let thresh = 1.0 - clamp(0.90 * meadow_local, 0.0, 0.94);
             if (h > thresh) {
                 let v = clamp((h - thresh) / max(1.0 - thresh, 0.01), 0.0, 1.0);
-                let jx = (hash2(pc.id.x, pc.id.y, seed + 4553u) - 0.5) * 0.014;
-                let jy = (hash2(pc.id.x, pc.id.y, seed + 4559u) - 0.5) * 0.014;
-                let blade_h = (0.026 + v * 0.030) * w_grass;
+                let jx = (hash2(pc.id.x, pc.id.y, seed + 4553u) - 0.5) * 0.016;
+                let jy = (hash2(pc.id.x, pc.id.y, seed + 4559u) - 0.5) * 0.016;
+                let blade_h = (0.055 + v * 0.075) * w_grass;
                 let t_h = clamp(base_sdf / max(blade_h, 0.001), 0.0, 1.0);
-                let lean = vec2<f32>(
-                    (hash2(pc.id.x, pc.id.y, seed + 4561u) - 0.5) * 0.010 * t_h * t_h,
-                    (hash2(pc.id.x, pc.id.y, seed + 4567u) - 0.5) * 0.010 * t_h * t_h,
+                // Coherent wind sway + individual blade arch for lush rolling grass field silhouette
+                let rand_dir = vec2<f32>(
+                    hash2(pc.id.x, pc.id.y, seed + 4561u) - 0.5,
+                    hash2(pc.id.x, pc.id.y, seed + 4567u) - 0.5,
                 );
+                let lean = (vec2<f32>(0.55, 0.35) + rand_dir * 0.95) * (0.014 * t_h * t_h);
                 let r_h = length(pc.duv - vec2<f32>(jx, jy) - lean);
-                let blade_r = mix(0.0036, 0.0008, t_h) * w_grass;
+                let blade_r = mix(0.0042, 0.0005, t_h) * w_grass;
                 let dy_g = max(max(base_sdf - blade_h, 0.0), -base_sdf);
                 let dr_g = r_h - blade_r;
-                let d_g = (length(vec2<f32>(max(dr_g, 0.0), dy_g)) + min(max(dr_g, base_sdf - blade_h), 0.0)) * 0.88;
+                let d_g = (length(vec2<f32>(max(dr_g, 0.0), dy_g)) + min(max(dr_g, base_sdf - blade_h), 0.0)) * 0.78;
                 let d_bl = mix(d, min(d, d_g), edge_fade);
                 if (d_bl < d) {
                     d = d_bl;
                     if (d_g < base_sdf - 0.0002) {
                         prop_id = 9.0;
-                        prop_var = v;
+                        // Store root-to-tip height fraction for MonterMan-style root AO -> sunlit tip shading!
+                        prop_var = t_h;
                     }
                 }
             }
@@ -856,35 +868,55 @@ fn evaluate_body_material(
         rough = clamp(body.basin_rough.w + 0.08, 0.25, 0.92);
     } else {
         let beach_mask = (1.0 - smoothstep(0.0, 0.014, alt_rel)) * clamp(ocean_frac * 2.0 + dune_frac, 0.0, 1.0);
-        // 4-Level Nested Biome Hierarchy: Planetary -> Regional 16km -> Local Sub-Biome 256m -> Micro-Cluster 16m
+        // 4-Level Nested Biome Hierarchy + PlanetSmith-Style Continuous Weighted Influence Blending:
+        // Every biome contributes smoothly by climate weights (temp, moisture, elevation, slope) — zero harsh borders!
         let nb = eval_nested_biome(body, p, alt_rel, lat);
         let temp_l2 = nb.x;
         let moist_l2 = nb.y;
         let sub_veg_l3 = nb.z;
         let rock_cl_l4 = nb.w;
 
-        let aridity = clamp((1.0 - moist_l2) * (0.45 + 0.55 * temp_l2) * (0.4 + 0.8 * dune_frac), 0.0, 1.0);
-        let dune_mask = clamp(aridity * (1.0 - smoothstep(0.08, 0.38, alt_rel)) * (1.0 - smoothstep(0.28, 0.56, slope)) + beach_mask * 0.85, 0.0, 1.0);
-        let ice_line = 1.0 - ice_frac * 0.95;
-        let glacier_mask = clamp(smoothstep(ice_line - 0.14, ice_line + 0.05, lat + alt_rel * 0.72) + (1.0 - smoothstep(0.05, 0.24, temp_l2)) * ice_frac, 0.0, 1.0);
-        let flora_mask = flora_density
-            * smoothstep(0.004, 0.022, alt_rel)
-            * (1.0 - smoothstep(0.42, 0.68, alt_rel))
-            * (1.0 - smoothstep(0.48, 0.78, slope))
-            * (1.0 - glacier_mask)
-            * (0.35 + 0.90 * sub_veg_l3)
-            * (1.0 - dune_mask * 0.60);
+        // Data-driven 6-biome climate weights (Meadow, Forest, Savanna, Arid Dune, Alpine Rock, Polar/Glacier)
+        let ice_line = 0.94 - ice_frac * 0.62;
+        let glacier_raw = smoothstep(ice_line - 0.10, ice_line + 0.08, lat + max(alt_rel, 0.0) * 0.55)
+            + select(0.0, 0.85 * ice_frac, ice_frac > 0.65);
+        let w_glacier = clamp(glacier_raw, 0.0, 1.0) * smoothstep(0.02, 0.12, ice_frac);
+        let w_alpine = clamp(smoothstep(0.42, 0.72, alt_rel) + smoothstep(0.42, 0.76, slope) * 0.85 + smoothstep(0.76, 0.96, rock_cl_l4) * 0.25, 0.0, 1.0);
+        let veg_avail = flora_density * smoothstep(0.004, 0.020, alt_rel) * (1.0 - w_glacier) * (1.0 - smoothstep(0.45, 0.74, slope));
 
-        // Regional biome palette variation: warm golden savanna / deep boreal / lush meadow / dry steppe
-        let warm_savanna = mix(body.flora_col_pad.rgb, body.dune_col_pad.rgb * vec3<f32>(0.92, 0.98, 0.62), smoothstep(0.55, 0.90, temp_l2) * (1.0 - moist_l2) * 0.65);
-        let boreal_tint = mix(warm_savanna, body.flora_col_pad.rgb * vec3<f32>(0.72, 0.88, 0.96), (1.0 - smoothstep(0.18, 0.48, temp_l2)) * 0.55);
+        let w_meadow = veg_avail * (0.45 + 0.55 * sub_veg_l3) * smoothstep(0.22, 0.58, temp_l2) * smoothstep(0.25, 0.62, moist_l2);
+        let w_forest = veg_avail * smoothstep(0.32, 0.78, sub_veg_l3) * smoothstep(0.15, 0.45, temp_l2) * (1.0 - smoothstep(0.68, 0.92, temp_l2)) * smoothstep(0.42, 0.78, moist_l2);
+        let w_savanna = veg_avail * smoothstep(0.48, 0.85, temp_l2) * (1.0 - smoothstep(0.35, 0.72, moist_l2));
+        let w_arid = clamp((1.0 - moist_l2) * (0.35 + 0.65 * temp_l2) * (0.25 + 0.90 * dune_frac) + beach_mask * 0.90, 0.0, 1.0) * (1.0 - w_glacier);
+        let w_plain = 0.22;
 
-        col = mix(body.plain_albedo.rgb, body.dune_col_pad.rgb, dune_mask);
-        col = mix(col, boreal_tint, clamp(flora_mask * 1.25, 0.0, 0.95));
-        col = mix(col, body.ridge_dist.rgb, smoothstep(0.36, 0.68, alt_rel));
-        col = mix(col, body.peak_pad.rgb, smoothstep(0.68, 0.94, alt_rel));
-        // Level 4 rocky micro-clearings & steep rock strata
-        col = mix(col, body.ridge_dist.rgb * 0.86, clamp(smoothstep(0.46, 0.82, slope) * 0.75 + smoothstep(0.72, 0.95, rock_cl_l4) * 0.35, 0.0, 0.85));
+        // Distinct harmonized biome palettes derived from the planet's conserved parent colors
+        let col_meadow = body.flora_col_pad.rgb * vec3<f32>(0.92, 1.08, 0.72);
+        let col_forest = body.flora_col_pad.rgb * vec3<f32>(0.58, 0.78, 0.62);
+        let col_savanna = mix(body.flora_col_pad.rgb, body.dune_col_pad.rgb, 0.52) * vec3<f32>(0.95, 0.92, 0.68);
+        let col_arid = body.dune_col_pad.rgb;
+        let col_alpine = mix(body.ridge_dist.rgb, body.peak_pad.rgb, smoothstep(0.64, 0.92, alt_rel));
+        let col_glacier = body.ice_col_pad.rgb;
+
+        let w_sum = max(w_plain + w_meadow + w_forest + w_savanna + w_arid + w_alpine + w_glacier, 1e-4);
+        col = (body.plain_albedo.rgb * w_plain
+            + col_meadow * w_meadow * 2.2
+            + col_forest * w_forest * 2.4
+            + col_savanna * w_savanna * 1.6
+            + col_arid * w_arid * 1.4
+            + col_alpine * w_alpine * 1.5
+            + col_glacier * w_glacier * 2.6) / max(
+                w_plain + w_meadow * 2.2 + w_forest * 2.4 + w_savanna * 1.6 + w_arid * 1.4 + w_alpine * 1.5 + w_glacier * 2.6,
+                1e-4,
+            );
+
+        // Rich darkened grassy soil under dense meadow/forest so blades pop cleanly (MonterMan reference!)
+        let grass_soil_t = clamp((w_meadow + w_forest) / w_sum, 0.0, 1.0);
+        col = col * mix(1.0, 0.78, grass_soil_t * (1.0 - far_blend));
+        rough = mix(body.basin_rough.w, 0.88, grass_soil_t);
+        rough = mix(rough, 0.32, w_glacier);
+        spec_s = mix(0.18, 0.10, grass_soil_t);
+        spec_s = mix(spec_s, 0.36, w_glacier);
 
         // Layer 8: Inland Lake Water / Dry Salt Playa
         if (hit_voxel < 25000.0 && body.ridge_dist.w < 1.5e9) {
@@ -900,11 +932,6 @@ fn evaluate_body_material(
                 }
             }
         }
-
-        // Layer 9: Glaciers & Polar Ice
-        col = mix(col, body.ice_col_pad.rgb, glacier_mask * 0.92);
-        rough = mix(rough, 0.30, glacier_mask);
-        spec_s = mix(spec_s, 0.36, glacier_mask);
     }
 
     // 3. Per-Prop Material Classification (Layers 12..20)
@@ -951,8 +978,11 @@ fn evaluate_body_material(
                 col = mix(vec3<f32>(0.22, 0.16, 0.10), body.plain_albedo.rgb * 0.60, 0.40) * (0.88 + 0.24 * pvar);
                 rough = 0.82; spec_s = 0.12;
             } else if (pid < 9.5) {
-                col = body.flora_col_pad.rgb * vec3<f32>(1.05, 1.32, 0.85) * (0.86 + 0.28 * pvar);
-                rough = 0.78; spec_s = 0.14;
+                // MonterMan-inspired grass blade vertical AO: deep shadowed root -> vibrant sunlit yellow-green tip
+                let root_col = body.flora_col_pad.rgb * vec3<f32>(0.24, 0.34, 0.18);
+                let tip_col = body.flora_col_pad.rgb * vec3<f32>(1.18, 1.44, 0.66);
+                col = mix(root_col, tip_col, pow(clamp(pvar, 0.0, 1.0), 0.72));
+                rough = 0.74; spec_s = 0.18;
             } else {
                 col = mix(body.ridge_dist.rgb, body.dune_col_pad.rgb, 0.40) * (0.78 + 0.42 * pvar);
                 rough = 0.72; spec_s = 0.20;

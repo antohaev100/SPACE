@@ -284,7 +284,7 @@ pub fn dynamic_gen_distance(max_span: f64, pixel_angle: f64, px_threshold: f64) 
 #[inline]
 pub fn prop_envelope_m(voxel_spacing: f64, flora_density: f32) -> f64 {
     if voxel_spacing < 0.04 {
-        0.10 // Ant-scale: grass blades, pebbles, leaves, gravel
+        0.18 // Ant-scale: arching grass blades (up to 14cm), pebbles, leaves, gravel
     } else if voxel_spacing < 0.4 {
         0.45 // Surface micro: cobbles, leaves, shrubs
     } else if voxel_spacing < 3.0 {
@@ -566,12 +566,12 @@ fn generate_climate_and_palette(
         atmo_height_ratio,
     ) = match archetype {
         BodyArchetype::Habitable => (
-            rng.range(0.36, 0.64) as f32,
+            rng.range(0.36, 0.62) as f32,
             1.0_f32,
-            rng.range(0.14, 0.34) as f32,
+            rng.range(0.12, 0.24) as f32,
             rng.range(0.75, 1.0) as f32,
-            rng.range(0.62, 0.96) as f32,
-            rng.range(0.22, 0.44) as f32,
+            rng.range(0.68, 0.96) as f32,
+            rng.range(0.18, 0.38) as f32,
             rng.range(0.34, 0.44) as f32,
             rng.range(0.58, 0.70) as f32,
             rng.range(0.85, 1.15) as f32,
@@ -1890,37 +1890,50 @@ pub fn find_sunlit_land_point_on_body(
     let tangent = v3_norm(v3_cross(to_star, up_ref));
     let bitangent = v3_norm(v3_cross(to_star, tangent));
 
-    // Search sunlit hemisphere candidates for flat, sunlit, dry vegetated lowlands (ideal for vistas & ant-level!)
-    let mut chosen_up = v3_norm(v3_add(v3_scale(to_star, 0.58), v3_scale(tangent, 0.81)));
+    // Search strictly in the sunlit temperate belt (|cand.y| < 0.34) for wide, rolling, flat dry meadows!
+    let mut chosen_up = v3_norm(v3_add(v3_scale(to_star, 0.80), v3_scale(tangent, 0.58)));
     let mut best_score = f64::NEG_INFINITY;
-    for k in 0..48 {
-        let ang = (k as f64) * 0.130_9;
-        let lat = ((k % 7) as f64 - 3.0) * 0.11;
+    for k in 0..64 {
+        let lon = ((k % 16) as f64 / 15.0 - 0.5) * 1.35; // sunlit longitude band
+        let lat_band = ((k / 16) as f64 - 1.5) * 0.14;   // temperate latitudes [-0.21..+0.21]
         let cand = v3_norm(v3_add(
-            v3_add(v3_scale(to_star, 0.68), v3_scale(tangent, ang.cos() * 0.68)),
-            v3_scale(bitangent, ang.sin() * 0.42 + lat),
+            v3_add(
+                v3_scale(to_star, lon.cos()),
+                v3_scale(tangent, lon.sin()),
+            ),
+            v3_scale(bitangent, lat_band),
         ));
         let rel = v3_scale(cand, b_rad);
         let disp = evaluate_terrain_displacement(rel, b_rad, b_max_h, b_rough, &b_clim, b_seed, 10.0);
         let above = disp - b_clim.ocean_level_m;
-        // Measure local slope via 2 tangent probes (±18 m) so we avoid spawning on steep shadowed cliff walls
+        // Measure both local (±16 m) AND regional (±64 m) slope so we land on a wide rolling meadow, never a canyon wall
         let t1 = v3_norm(v3_cross(cand, up_ref));
         let t2 = v3_norm(v3_cross(cand, t1));
         let d1 = evaluate_terrain_displacement(
-            v3_scale(v3_norm(v3_add(rel, v3_scale(t1, 18.0))), b_rad),
+            v3_scale(v3_norm(v3_add(rel, v3_scale(t1, 16.0))), b_rad),
             b_rad, b_max_h, b_rough, &b_clim, b_seed, 10.0,
         );
         let d2 = evaluate_terrain_displacement(
-            v3_scale(v3_norm(v3_add(rel, v3_scale(t2, 18.0))), b_rad),
+            v3_scale(v3_norm(v3_add(rel, v3_scale(t2, 16.0))), b_rad),
             b_rad, b_max_h, b_rough, &b_clim, b_seed, 10.0,
         );
-        let slope = (((d1 - disp).abs().max((d2 - disp).abs())) / 18.0).min(2.0);
-        let lat_penalty = cand[1].abs() * 450.0;
-        let slope_penalty = slope * 900.0;
-        let score = if above > b_max_h * 0.05 && above < b_max_h * 0.28 {
-            1500.0 - (above - b_max_h * 0.13).abs() - lat_penalty - slope_penalty
-        } else if above > 12.0 {
-            350.0 + above.min(b_max_h * 0.40) - lat_penalty - slope_penalty
+        let d3 = evaluate_terrain_displacement(
+            v3_scale(v3_norm(v3_add(rel, v3_scale(t1, 64.0))), b_rad),
+            b_rad, b_max_h, b_rough, &b_clim, b_seed, 10.0,
+        );
+        let d4 = evaluate_terrain_displacement(
+            v3_scale(v3_norm(v3_add(rel, v3_scale(t2, 64.0))), b_rad),
+            b_rad, b_max_h, b_rough, &b_clim, b_seed, 10.0,
+        );
+        let slope_local = (((d1 - disp).abs().max((d2 - disp).abs())) / 16.0).min(2.0);
+        let slope_wide = (((d3 - disp).abs().max((d4 - disp).abs())) / 64.0).min(2.0);
+        let slope = slope_local.max(slope_wide * 1.15);
+        let lat_penalty = cand[1].abs() * 1400.0;
+        let slope_penalty = slope * 1200.0;
+        let score = if above > b_max_h * 0.04 && above < b_max_h * 0.24 {
+            2000.0 - (above - b_max_h * 0.11).abs() * 0.5 - lat_penalty - slope_penalty
+        } else if above > 15.0 {
+            400.0 + above.min(b_max_h * 0.35) - lat_penalty - slope_penalty
         } else {
             above - slope_penalty
         };

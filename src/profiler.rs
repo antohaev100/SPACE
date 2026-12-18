@@ -626,8 +626,8 @@ fn find_ant_surface_target(system: &SolarSystem) -> (crate::solar_system::Vec3, 
 
 fn setup_ant_scale_pose(system: &SolarSystem, state: &mut EngineState) {
     let (surface_pos, radial_up, horiz_sun) = find_ant_surface_target(system);
-    // Position at +0.16m (just above grass blade tips) looking slightly down across ground micro-props + sky horizon
-    let mut pos = v3_add(surface_pos, v3_scale(radial_up, 0.16));
+    // Position at +0.20m (just above arching 6-13cm grass field tips) looking across lush grass, stones, trees & blue sky!
+    let mut pos = v3_add(surface_pos, v3_scale(radial_up, 0.20));
     let side = v3_norm(crate::solar_system::v3_cross(radial_up, horiz_sun));
     // Nudge laterally if a boulder/cliff face sits immediately along our sightline
     for step_i in 0..4 {
@@ -635,15 +635,15 @@ fn setup_ant_scale_pose(system: &SolarSystem, state: &mut EngineState) {
         let probe_mid = v3_add(pos, v3_scale(horiz_sun, 2.2));
         let d_near = evaluate_solar_system_sdf(probe_near, system, 0.004).distance;
         let d_mid = evaluate_solar_system_sdf(probe_mid, system, 0.004).distance;
-        if d_near > 0.08 && d_mid > 0.08 {
+        if d_near > 0.10 && d_mid > 0.10 {
             break;
         }
         let shift = (step_i as f64 + 1.0) * 3.5;
         let cand = v3_add(surface_pos, v3_scale(side, shift));
         let d_c = evaluate_solar_system_sdf(cand, system, 0.002).distance;
-        pos = v3_add(cand, v3_scale(radial_up, 0.16 - d_c));
+        pos = v3_add(cand, v3_scale(radial_up, 0.20 - d_c));
     }
-    let look_dir = v3_norm(v3_add(v3_scale(horiz_sun, 0.96), v3_scale(radial_up, -0.26)));
+    let look_dir = v3_norm(v3_add(v3_scale(horiz_sun, 0.975), v3_scale(radial_up, -0.22)));
 
     state.position = pos;
     state.orientation = quat_look_at(look_dir, radial_up);
@@ -703,26 +703,28 @@ fn apply_body_orbit_to_ant_swoop(
     };
     let is_gas = arch == BodyArchetype::GasGiant;
     let is_oceanic = arch == BodyArchetype::Oceanic;
-    // Exponential altitude descent from 2.4 * R down to 0.14 m ant level (or upper cloud deck on GasGiant)
-    let h_start = b_rad * 2.4;
-    let h_end = if is_gas { b_rad * 0.018 } else { 0.14 };
+    // Exponential altitude descent from 1.9 * R down to 0.18 m ant level (or upper cloud deck on GasGiant)
+    let h_start = b_rad * 1.9;
+    let h_end = if is_gas { b_rad * 0.018 } else { 0.18 };
     let h = h_start * (h_end / h_start).powf(u);
 
-    // Sweeping orbital arc that starts fast around the body and smoothly slows to 0 at target_up
-    let arc_span = if is_oceanic { -0.52 } else { -0.96 };
-    let arc_theta = arc_span * (1.0 - u).powf(2.6);
+    // Sweeping sunlit orbital arc staying fully on the illuminated hemisphere (zero black night-side start frames!)
+    let arc_span = if is_oceanic { -0.34 } else { -0.46 };
+    let arc_theta = arc_span * (1.0 - u).powf(2.4);
+    // Bias sweep tangent slightly toward the sunlit hemisphere so dot(cur_up, sun_dir) stays > 0.55 throughout
+    let sunlit_tang = v3_norm(v3_add(v3_scale(orbit_tang, 0.82), v3_scale(horiz_sun, -0.57)));
     let cur_up = v3_norm(v3_add(
         v3_scale(target_up, arc_theta.cos()),
-        v3_scale(orbit_tang, arc_theta.sin()),
+        v3_scale(sunlit_tang, arc_theta.sin()),
     ));
     let cur_fwd = v3_norm(v3_sub(
-        v3_scale(orbit_tang, arc_theta.cos()),
+        v3_scale(sunlit_tang, arc_theta.cos()),
         v3_scale(target_up, arc_theta.sin()),
     ));
 
     // Always keep the swooping camera safely above finest local terrain/ocean SDF on every tick
     let mut pos = v3_add(b_pos, v3_scale(cur_up, target_r + h));
-    let min_clear = h.max(0.14);
+    let min_clear = h.max(0.18);
     for _ in 0..3 {
         let sdf_d = evaluate_solar_system_sdf(pos, system, 0.01).distance;
         if sdf_d >= min_clear {
@@ -731,11 +733,11 @@ fn apply_body_orbit_to_ant_swoop(
         pos = v3_add(pos, v3_scale(cur_up, (min_clear - sdf_d) * 1.15 + 0.5));
     }
 
-    // Look down across the sunlit planet globe + glowing atmospheric limb from high orbit, leveling smoothly into ant level
-    let t_tilt = ((u - 0.50) / 0.50).clamp(0.0, 1.0);
+    // Frame the sunlit planet globe + glowing atmospheric limb right in view at high orbit, leveling smoothly into ant level
+    let t_tilt = ((u - 0.52) / 0.48).clamp(0.0, 1.0);
     let tilt_smooth = t_tilt * t_tilt * (3.0 - 2.0 * t_tilt);
-    let look_high = v3_norm(v3_add(v3_scale(cur_up, -0.74), v3_scale(cur_fwd, 0.67)));
-    let look_ant = v3_norm(v3_add(v3_scale(horiz_sun, 0.94), v3_scale(cur_up, -0.32)));
+    let look_high = v3_norm(v3_add(v3_scale(cur_up, -0.92), v3_scale(cur_fwd, 0.39)));
+    let look_ant = v3_norm(v3_add(v3_scale(horiz_sun, 0.96), v3_scale(cur_up, -0.26)));
     let look_dir = v3_norm(v3_add(
         v3_scale(look_high, 1.0 - tilt_smooth),
         v3_scale(look_ant, tilt_smooth),

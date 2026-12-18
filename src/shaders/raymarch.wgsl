@@ -861,13 +861,20 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         // Dominant star lighting (up to 2 brightest stars, Spec §3.3)
         var direct = vec3<f32>(0.0);
         let star_count = min(frame.counts.x, 2u);
+        let r_up = body_radial_up(body, hit_p);
         let ndotv = max(dot(shade_n, -rd), 0.0);
         let fresnel = pow(1.0 - ndotv, 4.0);
+        // IQ's low-iter terrain normal Fresnel sheen for lush rolling meadows & hills
+        let terr_fresnel = pow(1.0 - max(dot(r_up, -rd), 0.0), 3.0);
+        var main_sun_dir = vec3<f32>(0.0, 1.0, 0.0);
         for (var si: u32 = 0u; si < star_count; si = si + 1u) {
             let s = stars[si];
             let to_star = s.rel_pos_radius.xyz - hit_p;
             let star_dist = max(length(to_star), 1.0);
             let light_dir = to_star / star_dist;
+            if (si == 0u) {
+                main_sun_dir = light_dir;
+            }
             let ndotl = max(dot(shade_n, light_dir), 0.0);
 
             let sun_peak = max(s.color_lum.r, max(s.color_lum.g, s.color_lum.b)) * s.color_lum.w * ndotl;
@@ -887,9 +894,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let shininess = mix(14.0, 180.0, clamp(1.0 - mat.roughness, 0.0, 1.0));
             let spec_f = mat.spec_strength * select(1.0, 0.48 + 0.95 * fresnel, mat.is_water > 0.5);
             let spec = pow(max(dot(shade_n, half_vec), 0.0), shininess) * spec_f;
-            let sun_radiance = s.color_lum.rgb * (s.color_lum.w * 1.85);
+            let sun_radiance = s.color_lum.rgb * (s.color_lum.w * 1.75);
             let water_sky_bounce = vec3<f32>(0.04, 0.11, 0.20) * (mat.is_water * fresnel * ndotl * 0.35);
-            direct = direct + sun_radiance * (albedo * ndotl + vec3<f32>(spec) + water_sky_bounce) * shadow;
+            // Soft grazing backlit velvet sheen on matte/grassy hills (IQ's low-iter terrain Fresnel)
+            let hill_sheen = albedo * (0.20 * terr_fresnel * (1.0 - mat.is_water) * max(dot(r_up, light_dir), 0.0));
+            direct = direct + sun_radiance * (albedo * ndotl + vec3<f32>(spec) + water_sky_bounce + hill_sheen) * shadow;
         }
 
         // Only trace 2-tap SDF AO in shadow/terminator where ambient fill is actually visible
@@ -897,7 +906,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         if (max(direct.r, max(direct.g, direct.b)) < 0.22 && mat.is_water < 0.5) {
             ao = compute_sdf_ao(target_kind, target_idx, hit_p, normal, hit_voxel, hit_level);
         }
-        let ambient = albedo * vec3<f32>(0.022, 0.026, 0.036) * ao;
+        // Atmospheric hemisphere sky fill light (keeps daytime shadows softly blue-lit; airless moons remain crisp & dark)
+        let day_sky = smoothstep(-0.14, 0.35, dot(r_up, main_sun_dir));
+        let hemi = 0.45 + 0.55 * max(dot(shade_n, r_up), 0.0);
+        let sky_fill = body.atmo_col_dens.rgb * (0.16 * clamp(body.atmo_col_dens.w, 0.0, 1.2) * day_sky * hemi);
+        let ambient = albedo * (vec3<f32>(0.024, 0.028, 0.038) + sky_fill) * ao;
         let lit_col = apply_atmosphere_body(direct + ambient, rd, t_hit, true, body);
         return vec4<f32>(lit_col, 1.0);
     }
