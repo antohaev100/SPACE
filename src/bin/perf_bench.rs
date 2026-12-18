@@ -530,8 +530,8 @@ fn save_png_rgba8(path: &Path, w: u32, h: u32, rgba: &[u8]) -> Result<(), String
     let mut encoder = png::Encoder::new(writer, w, h);
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
-    encoder.set_compression(png::Compression::Fast);
-    encoder.set_filter(png::FilterType::NoFilter);
+    encoder.set_compression(png::Compression::Default);
+    encoder.set_filter(png::FilterType::Paeth);
     let mut png_writer = encoder
         .write_header()
         .map_err(|e| format!("PNG header error: {e}"))?;

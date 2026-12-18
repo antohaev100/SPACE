@@ -10,6 +10,7 @@ Config lookup order:
 """
 
 import argparse
+import concurrent.futures
 import io
 import json
 import os
@@ -160,6 +161,7 @@ def main() -> None:
             print(f"Warning: bundle download failed ({exc}), falling back to individual files", file=sys.stderr)
 
         if not used_bundle:
+            rels: list[str] = []
             for sc in report.get("scenarios", []):
                 for block_key in ("visual", "debug"):
                     block = sc.get(block_key)
@@ -173,11 +175,18 @@ def main() -> None:
                     ):
                         rel = block.get(img_key)
                         if rel:
-                            try:
-                                download_artifact(url, token, rel, out_dir)
-                                downloaded += 1
-                            except Exception as exc:
-                                print(f"Warning: failed downloading {rel}: {exc}", file=sys.stderr)
+                            rels.append(rel)
+
+            def _fetch(rel_path: str) -> bool:
+                try:
+                    download_artifact(url, token, rel_path, out_dir)
+                    return True
+                except Exception as exc:
+                    print(f"Warning: failed downloading {rel_path}: {exc}", file=sys.stderr)
+                    return False
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+                downloaded = sum(1 for ok in pool.map(_fetch, rels) if ok)
         print(f"Saved report.json + {downloaded} PNG artifact(s) -> {out_dir}/")
 
     sys.exit(int(res.get("exit_code", 1)))
