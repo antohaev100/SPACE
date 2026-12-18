@@ -639,21 +639,14 @@ fn smooth_ridge(n: f64) -> f64 {
     (0.515 - (n * n + 0.006).sqrt()) * 1.75
 }
 
-/// Evaluates the unclamped sum of the 6 large-amplitude octaves (4 macro + fine 0..1, wl >= 1024m)
-/// at camera-local coordinates in f64 for cancellation-free GPU horizon & ant-scale precision.
-pub fn evaluate_large_terrain_displacement(
+#[inline]
+fn evaluate_macro_only_f64(
     local_pos: Vec3,
     radius: f64,
     max_terrain_height: f64,
-    roughness: f64,
     body_seed: u32,
 ) -> f64 {
-    if max_terrain_height <= 0.0 {
-        return 0.0;
-    }
-    let mut total: f64 = 0.0;
-    let rough_boost = 0.75 + roughness * 0.55;
-
+    let mut total = 0.0;
     let mut wl = (radius * 0.42).max(16384.0);
     let mut amp = max_terrain_height * 0.55;
     for oct in 0..4u32 {
@@ -668,22 +661,57 @@ pub fn evaluate_large_terrain_displacement(
         wl *= 0.40;
         amp *= 0.53;
     }
-
-    wl = 4096.0;
-    amp = max_terrain_height * 0.032 * rough_boost;
-    for f_oct in 0..2u32 {
-        let inv_wl = 1.0 / wl;
-        let n = value_noise_3d(
-            local_pos[0] * inv_wl,
-            local_pos[1] * inv_wl,
-            local_pos[2] * inv_wl,
-            body_seed.wrapping_add((f_oct + 4).wrapping_mul(97)),
-        );
-        total += smooth_ridge(n) * amp;
-        wl *= 0.25;
-        amp *= 0.26;
-    }
     total
+}
+
+/// Evaluates the unclamped 4-octave macro terrain displacement (wl >= 171km) and its f64 gradient
+/// at camera-local coordinates once per frame so close-range GPU raymarching skips macro noise completely.
+pub fn evaluate_macro_terrain_and_grad(
+    local_pos: Vec3,
+    radius: f64,
+    max_terrain_height: f64,
+    body_seed: u32,
+) -> (f64, [f32; 3]) {
+    if max_terrain_height <= 0.0 {
+        return (0.0, [0.0; 3]);
+    }
+    let val = evaluate_macro_only_f64(local_pos, radius, max_terrain_height, body_seed);
+    let h = 0.25;
+    let inv_2h = 0.5 / h;
+    let gx = (evaluate_macro_only_f64(
+        [local_pos[0] + h, local_pos[1], local_pos[2]],
+        radius,
+        max_terrain_height,
+        body_seed,
+    ) - evaluate_macro_only_f64(
+        [local_pos[0] - h, local_pos[1], local_pos[2]],
+        radius,
+        max_terrain_height,
+        body_seed,
+    )) * inv_2h;
+    let gy = (evaluate_macro_only_f64(
+        [local_pos[0], local_pos[1] + h, local_pos[2]],
+        radius,
+        max_terrain_height,
+        body_seed,
+    ) - evaluate_macro_only_f64(
+        [local_pos[0], local_pos[1] - h, local_pos[2]],
+        radius,
+        max_terrain_height,
+        body_seed,
+    )) * inv_2h;
+    let gz = (evaluate_macro_only_f64(
+        [local_pos[0], local_pos[1], local_pos[2] + h],
+        radius,
+        max_terrain_height,
+        body_seed,
+    ) - evaluate_macro_only_f64(
+        [local_pos[0], local_pos[1], local_pos[2] - h],
+        radius,
+        max_terrain_height,
+        body_seed,
+    )) * inv_2h;
+    (val, [gx as f32, gy as f32, gz as f32])
 }
 
 /// Early-stop octave-clamped multi-scale terrain displacement in meters (Spec §3.2).

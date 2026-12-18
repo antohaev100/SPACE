@@ -258,7 +258,7 @@ fn eval_displacement_dbg(body: BodyGpu, p: vec3<f32>, d_sphere: f32, voxel_spaci
         if ((f_oct + 4u) >= max_octs || wl < min_wl) {
             break;
         }
-        if (abs(d_sphere - total) > amp * 3.6) {
+        if (abs(d_sphere - total) > amp * 4.5) {
             break;
         }
         let fade = select(smoothstep(min_wl, fade_upper, wl), 1.0, disable_fade);
@@ -300,21 +300,30 @@ fn eval_body_sdf_dbg(body: BodyGpu, p: vec3<f32>, voxel_spacing: f32) -> vec3<f3
     let radius = body.rel_pos_radius.w;
     let max_h = body.cam_frac_1m.w;
     let disable_fade = (debug.flags & 2u) != 0u;
-    let near_shell = cam_shell <= radius * 0.25 && dot(p, p) <= cam_dist * cam_dist * 0.04;
 
-    if (near_shell && voxel_spacing < 64.0 && cam_dist < 1.5e9 && !disable_fade && debug.max_octave_override < 0) {
+    if (cam_dist < 1.5e9 && cam_shell <= radius * 0.25 && dot(p, p) < 10000.0 && voxel_spacing < 2.0 && !disable_fade && debug.max_octave_override < 0) {
         let sph_delta = precise_sphere_delta(body, p);
-        let d_sph = cam_shell + sph_delta;
-        if (abs(d_sph) >= max_h * 1.35) {
-            return vec3<f32>(d_sph, 0.0, 1.0);
+        if (abs(cam_shell + sph_delta) >= max_h * 1.12) {
+            return vec3<f32>(cam_shell + sph_delta, 0.0, 1.0);
         }
-        let d = evaluate_body_sdf_net(body, p, sph_delta, voxel_spacing);
+        let macro_delta = dot(body.macro_grad_shell.xyz, p);
+        let d_net = body.macro_grad_shell.w + sph_delta - macro_delta;
+        var d = d_net;
+        if (max_h > 0.0) {
+            let disp_fine = evaluate_body_fine_octaves(body, p, d_net, voxel_spacing);
+            let total_disp = body.far_tint.w + macro_delta + disp_fine;
+            d = select(
+                (cam_shell + sph_delta) - clamp(total_disp, -max_h, max_h),
+                d_net - disp_fine,
+                abs(total_disp) <= max_h,
+            );
+        }
         let d_props = evaluate_body_props(body, p, d, voxel_spacing);
-        return vec3<f32>(d_props, 10.0, 1.0);
+        return vec3<f32>(d_props, 11.0, 1.0);
     }
 
     let d_sphere = precise_sphere_sdf(body, p);
-    if (abs(d_sphere) >= max_h * 1.35) {
+    if (abs(d_sphere) >= max_h * 1.12) {
         return vec3<f32>(d_sphere, 0.0, 1.0);
     }
     let disp_info = eval_displacement_dbg(body, p, d_sphere, voxel_spacing);
@@ -695,7 +704,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let b = planets[i];
         let ang_diam = (2.0 * b.rel_pos_radius.w) / max(b.ridge_dist.w, 1.0);
         if (ang_diam < 0.75 * pixel_angle) { continue; }
-        let bound_r = b.rel_pos_radius.w + b.cam_frac_1m.w * 1.35;
+        let bound_r = b.rel_pos_radius.w + b.cam_frac_1m.w * 1.12;
         let hit = ray_sphere_intersect(b.rel_pos_radius.xyz, bound_r, rd);
         if (hit.y > 0.0) {
             let t0 = max(0.0, hit.x);
@@ -711,7 +720,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let b = moons[i];
         let ang_diam = (2.0 * b.rel_pos_radius.w) / max(b.ridge_dist.w, 1.0);
         if (ang_diam < 0.75 * pixel_angle) { continue; }
-        let bound_r = b.rel_pos_radius.w + b.cam_frac_1m.w * 1.35;
+        let bound_r = b.rel_pos_radius.w + b.cam_frac_1m.w * 1.12;
         let hit = ray_sphere_intersect(b.rel_pos_radius.xyz, bound_r, rd);
         if (hit.y > 0.0) {
             let t0 = max(0.0, hit.x);
@@ -745,7 +754,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         var target_body: BodyGpu;
         if (target_kind == 1u) { target_body = planets[target_idx]; } else { target_body = moons[target_idx]; }
         let max_h = target_body.cam_frac_1m.w;
-        let max_shell = max_h * 1.35;
+        let max_shell = max_h * 1.12;
         var t = t_enter;
         var cost: u32 = 0u;
         var min_d: f32 = 1e30;
@@ -779,7 +788,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             while (k < CLIPMAP_LEVELS) {
                 let lmeta = level_metas[k];
                 let s_l = lmeta.rel_origin_voxel.w;
-                if (debug.forced_level < 0 && s_l > target_voxel * 4.2) {
+                if (debug.forced_level < 0 && s_l > target_voxel * 2.2) {
                     break;
                 }
                 let b_l = s_l * 8.0;

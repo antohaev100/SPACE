@@ -293,13 +293,16 @@ fn trace_shadow(
             return mix(1.0, 0.04, shadow_fade);
         }
         shade = min(shade, clamp(8.0 * d / t, 0.04, 1.0));
-        t = t + max(d * 0.82, base_eps * 3.0);
+        if (t + d > max_t) {
+            break;
+        }
+        t = t + max(d * 0.85, base_eps * 3.0);
     }
 
     return mix(1.0, shade, shadow_fade);
 }
 
-/// 3-tap SDF ambient occlusion along surface normal (brick-accelerated with smooth altitude fade).
+/// 2-tap SDF ambient occlusion for shadowed terrain pixels (brick-accelerated with smooth altitude fade).
 fn compute_sdf_ao(
     kind: u32,
     idx: u32,
@@ -313,16 +316,16 @@ fn compute_sdf_ao(
         return 1.0;
     }
     var occ: f32 = 0.0;
-    var weight: f32 = 0.55;
-    let h_base = max(scale * 2.5, 0.004);
-    for (var i: u32 = 1u; i <= 3u; i = i + 1u) {
+    var weight: f32 = 0.62;
+    let h_base = max(scale * 3.0, 0.005);
+    for (var i: u32 = 1u; i <= 2u; i = i + 1u) {
         let h = h_base * f32(i * i);
         let tap_s = max(scale, h * 0.25);
         let d = sample_level_or_exact(kind, idx, hit_level, p + n * h, tap_s);
         occ = occ + weight * max(0.0, (h - d) / h);
-        weight = weight * 0.55;
+        weight = weight * 0.50;
     }
-    let ao_raw = clamp(1.0 - occ * 0.85, 0.15, 1.0);
+    let ao_raw = clamp(1.0 - occ * 0.90, 0.15, 1.0);
     return mix(1.0, ao_raw, ao_fade);
 }
 
@@ -406,7 +409,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             if ((2.0 * b.rel_pos_radius.w) / max(b.ridge_dist.w, 1.0) < 0.75 * pixel_angle) {
                 continue;
             }
-            let bound_r = b.rel_pos_radius.w + b.cam_frac_1m.w * 1.35;
+            let bound_r = b.rel_pos_radius.w + b.cam_frac_1m.w * 1.12;
             let hit = ray_sphere_intersect(b.rel_pos_radius.xyz, bound_r, rd);
             if (hit.y > 0.0) {
                 let t0 = max(0.0, hit.x);
@@ -427,7 +430,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             if ((2.0 * b.rel_pos_radius.w) / max(b.ridge_dist.w, 1.0) < 0.75 * pixel_angle) {
                 continue;
             }
-            let bound_r = b.rel_pos_radius.w + b.cam_frac_1m.w * 1.35;
+            let bound_r = b.rel_pos_radius.w + b.cam_frac_1m.w * 1.12;
             let hit = ray_sphere_intersect(b.rel_pos_radius.xyz, bound_r, rd);
             if (hit.y > 0.0) {
                 let t0 = max(0.0, hit.x);
@@ -452,7 +455,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         // Load only the 4 scalars needed during marching (avoids keeping a 160-byte BodyGpu live in registers!)
         let body_center = select(moons[best_idx].rel_pos_radius.xyz, planets[best_idx].rel_pos_radius.xyz, best_kind == 1u);
         let max_h = select(moons[best_idx].cam_frac_1m.w, planets[best_idx].cam_frac_1m.w, best_kind == 1u);
-        let max_shell = max_h * 1.35;
+        let max_shell = max_h * 1.12;
         let t_limit = min(t_exit, nearest_star_t);
         var t = t_enter;
 
@@ -487,8 +490,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             while (k < CLIPMAP_LEVELS) {
                 let lmeta = level_metas[k];
                 let s_l = lmeta.rel_origin_voxel.w;
-                if (s_l > target_voxel * 4.2) {
-                    break; // Keep bricks within optimal ~1-4 px/voxel range without coarse orbit banding
+                if (s_l > target_voxel * 2.2) {
+                    break; // Keep bricks sharp (~1-2.2 px/voxel) without coarse foreground blurring
                 }
                 let b_l = s_l * 8.0;
                 let grid_span = b_l * 32.0;
@@ -573,7 +576,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             // Analytical + octave-clamped SDF fallback beyond populated clipmaps (Spec §2.3 & §5)
             if (!handled_by_clipmap) {
                 // Fast bounding-shell skip: well above max terrain height, advance via exact sphere SDF (0 noise octaves!)
-                if (d_sph > max_h * 1.04) {
+                if (d_sph > max_h * 1.02) {
                     cost = cost + 1u;
                     t = t + max((d_sph - max_h) * 0.94, eps);
                 } else {
@@ -593,8 +596,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                         min_brick_idx = 0xFFFFFFFFu;
                         min_level = CLIPMAP_LEVELS;
                     }
-                    // Adaptive Lipschitz relaxation: fast across open valleys, safe over steep ridges
-                    let relax = select(0.62, 0.88, d > eps * 8.0);
+                    // Adaptive Lipschitz relaxation: fast across open sky/valleys, safe over ridges
+                    let relax = select(0.68, 0.92, d > eps * 10.0);
                     t = t + max(d * relax, eps * 0.65);
                 }
             }
@@ -640,7 +643,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
 
         let albedo = evaluate_body_albedo(body, hit_p, normal, t_hit);
-        let ao = compute_sdf_ao(target_kind, target_idx, hit_p, normal, hit_voxel, hit_level);
 
         // Dominant star lighting (up to 2 brightest stars, Spec §3.3)
         var direct = vec3<f32>(0.0);
@@ -670,7 +672,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             direct = direct + sun_radiance * (albedo * ndotl + vec3<f32>(spec)) * shadow;
         }
 
-        // Dark-side fill: SDF AO + minimal cool ambient tint (Spec §3.3)
+        // Only trace 2-tap SDF AO in shadow/terminator where ambient fill is actually visible
+        var ao: f32 = 1.0;
+        if (max(direct.r, max(direct.g, direct.b)) < 0.22) {
+            ao = compute_sdf_ao(target_kind, target_idx, hit_p, normal, hit_voxel, hit_level);
+        }
         let ambient = albedo * vec3<f32>(0.018, 0.022, 0.032) * ao;
         return vec4<f32>(direct + ambient, 1.0);
     }

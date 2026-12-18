@@ -635,9 +635,9 @@ impl ClipmapManager {
                         continue;
                     }
 
-                    // Exact f64 SDF evaluation at brick center (conservative margin for steep terrain ridges)
+                    // Exact f64 SDF evaluation at brick center (conservative Lipschitz margin for steep terrain ridges)
                     let sample = evaluate_solar_system_sdf(center, system, s_l);
-                    let thresh = half_diag * 1.45;
+                    let thresh = half_diag * 2.4;
                     if sample.distance > thresh {
                         self.levels[l].grid.as_mut().unwrap()[slot] = GPU_CELL_EMPTY;
                         pointer_updates.push(DirtyPointerUpdate {

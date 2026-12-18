@@ -4,7 +4,7 @@ use crate::clipmap::{CLIPMAP_LEVELS, ClipmapManager, toroidal_mod};
 #[cfg(any(target_arch = "wasm32", feature = "native_bench"))]
 use crate::clipmap::{ClipmapUpdateOutput, MAX_BRICKS_PER_FRAME, MAX_POINTER_UPDATES_PER_FRAME};
 use crate::solar_system::{
-    SolarSystem, Vec3, evaluate_large_terrain_displacement, quat_basis, v3_len, v3_norm, v3_sub,
+    SolarSystem, Vec3, evaluate_macro_terrain_and_grad, quat_basis, v3_len, v3_norm, v3_sub,
 };
 use crate::state::EngineState;
 
@@ -64,6 +64,7 @@ pub struct BodyGpu {
     pub ridge_dist: [f32; 4],
     pub peak_pad: [f32; 4],
     pub far_tint: [f32; 4],
+    pub macro_grad_shell: [f32; 4],
 }
 
 #[repr(C)]
@@ -182,18 +183,12 @@ pub fn pack_scene(
         let cam_shell = cam_dist - p.radius;
         let radial_up = v3_norm(cam_local);
         let (cell, frac) = split_1m_i32_frac(cam_local);
-        let cam_large_disp = if cam_dist < 1.5e9 {
-            evaluate_large_terrain_displacement(
-                cam_local,
-                p.radius,
-                p.max_terrain_height,
-                p.terrain_roughness as f64,
-                p.seed,
-            )
+        let (cam_macro_disp, cam_macro_grad) = if cam_dist < 1.5e9 {
+            evaluate_macro_terrain_and_grad(cam_local, p.radius, p.max_terrain_height, p.seed)
         } else {
-            0.0
+            (0.0, [0.0; 3])
         };
-        let cam_net_shell = (cam_shell - cam_large_disp) as f32;
+        let cam_net_shell = (cam_shell - cam_macro_disp) as f32;
 
         planets[i] = BodyGpu {
             rel_pos_radius: [
@@ -229,12 +224,18 @@ pub fn pack_scene(
                 p.palette.ridge[2],
                 cam_dist as f32,
             ],
-            peak_pad: [p.palette.peak[0], p.palette.peak[1], p.palette.peak[2], cam_net_shell],
+            peak_pad: [p.palette.peak[0], p.palette.peak[1], p.palette.peak[2], 0.0],
             far_tint: [
                 p.palette.far_tint[0],
                 p.palette.far_tint[1],
                 p.palette.far_tint[2],
-                cam_large_disp as f32,
+                cam_macro_disp as f32,
+            ],
+            macro_grad_shell: [
+                cam_macro_grad[0],
+                cam_macro_grad[1],
+                cam_macro_grad[2],
+                cam_net_shell,
             ],
         };
     }
@@ -247,18 +248,12 @@ pub fn pack_scene(
         let cam_shell = cam_dist - m.radius;
         let radial_up = v3_norm(cam_local);
         let (cell, frac) = split_1m_i32_frac(cam_local);
-        let cam_large_disp = if cam_dist < 1.5e9 {
-            evaluate_large_terrain_displacement(
-                cam_local,
-                m.radius,
-                m.max_terrain_height,
-                m.terrain_roughness as f64,
-                m.seed,
-            )
+        let (cam_macro_disp, cam_macro_grad) = if cam_dist < 1.5e9 {
+            evaluate_macro_terrain_and_grad(cam_local, m.radius, m.max_terrain_height, m.seed)
         } else {
-            0.0
+            (0.0, [0.0; 3])
         };
-        let cam_net_shell = (cam_shell - cam_large_disp) as f32;
+        let cam_net_shell = (cam_shell - cam_macro_disp) as f32;
 
         moons[i] = BodyGpu {
             rel_pos_radius: [
@@ -294,12 +289,18 @@ pub fn pack_scene(
                 m.palette.ridge[2],
                 cam_dist as f32,
             ],
-            peak_pad: [m.palette.peak[0], m.palette.peak[1], m.palette.peak[2], cam_net_shell],
+            peak_pad: [m.palette.peak[0], m.palette.peak[1], m.palette.peak[2], 0.0],
             far_tint: [
                 m.palette.far_tint[0],
                 m.palette.far_tint[1],
                 m.palette.far_tint[2],
-                cam_large_disp as f32,
+                cam_macro_disp as f32,
+            ],
+            macro_grad_shell: [
+                cam_macro_grad[0],
+                cam_macro_grad[1],
+                cam_macro_grad[2],
+                cam_net_shell,
             ],
         };
     }
@@ -2369,7 +2370,7 @@ mod tests {
     fn gpu_struct_sizes_are_16_byte_aligned() {
         assert_eq!(std::mem::size_of::<FrameUniformsGpu>(), 96);
         assert_eq!(std::mem::size_of::<StarGpu>(), 32);
-        assert_eq!(std::mem::size_of::<BodyGpu>(), 160);
+        assert_eq!(std::mem::size_of::<BodyGpu>(), 176);
         assert_eq!(std::mem::size_of::<LevelMetaGpu>(), 32);
         assert_eq!(std::mem::size_of::<BrickJobGpu>(), 32);
         assert_eq!(std::mem::size_of::<PointerUpdateGpu>(), 8);
