@@ -99,9 +99,9 @@ Then open `http://127.0.0.1:8088/` (or `http://127.0.0.1:8088/?bench=1` in a `-D
 | --- | --- |
 | **Click canvas** | Pointer-lock mouselook (`Esc` to release) |
 | **`W` `A` `S` `D`** | Move horizontally (great-circle constant altitude on planets; free forward/strafe in space) |
-| **`Space` / `Ctrl`** | Move up / down (radial up/down on planets; camera up/down in space) |
+| **`Space` / `C`** | Move up / down (radial up/down on planets; camera up/down in space) |
 | **`Q` / `E`** | Roll left / right (Space 6-DOF mode only) |
-| **`Shift`** | Double flight speed on each press (up to `10¹³×`) |
+| **`Shift` / `Ctrl`** | Double (`2×`) / halve (`0.5×`) flight speed on each press |
 | **Mouse Wheel** | Fine-tune flight speed |
 | **`Z` / `X`** (or **`-` / `=`**) | Shrink / grow player scale continuously |
 | **`N`** | Toggle terrain collision / noclip |

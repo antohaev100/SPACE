@@ -34,7 +34,7 @@ mod wasm_app {
     use crate::renderer::WebGpuRenderer;
     use crate::solar_system::{SolarSystem, parse_seed_input, v3_len};
     use crate::state::{
-        EngineState, InputState, default_or_saved_state, format_scale, format_speed_mult,
+        EngineState, InputState, NavFrame, default_or_saved_state, format_scale, format_speed_mult,
     };
 
     struct App {
@@ -52,6 +52,8 @@ mod wasm_app {
         hud_timer: f64,
         el_fps: Option<web_sys::Element>,
         el_nav_mode: Option<web_sys::Element>,
+        el_alt_label: Option<web_sys::Element>,
+        el_alt: Option<web_sys::Element>,
         el_scale: Option<web_sys::Element>,
         el_speed: Option<web_sys::Element>,
         el_levels: Option<web_sys::Element>,
@@ -98,6 +100,19 @@ mod wasm_app {
             }
             if let Some(el) = &self.el_nav_mode {
                 el.set_text_content(Some(&self.state.nav_mode_label(&self.system)));
+            }
+            if let (Some(lbl), Some(val)) = (&self.el_alt_label, &self.el_alt) {
+                match self.state.nav_frame {
+                    NavFrame::Planet { .. } => {
+                        lbl.set_text_content(Some("Altitude"));
+                        val.set_text_content(Some(&format_scale(self.state.surface_distance.max(0.0))));
+                    }
+                    NavFrame::Space => {
+                        let (name, dist) = self.state.closest_body_distance(&self.system);
+                        lbl.set_text_content(Some("Closest Body"));
+                        val.set_text_content(Some(&format!("{} ({name})", format_scale(dist))));
+                    }
+                }
             }
             if let Some(el) = &self.el_scale {
                 el.set_text_content(Some(&format_scale(self.state.player_scale)));
@@ -465,6 +480,8 @@ mod wasm_app {
             hud_timer: 1.0,
             el_fps: doc.get_element_by_id("hud-fps"),
             el_nav_mode: doc.get_element_by_id("hud-nav-mode"),
+            el_alt_label: doc.get_element_by_id("hud-alt-label"),
+            el_alt: doc.get_element_by_id("hud-alt"),
             el_scale: doc.get_element_by_id("hud-scale"),
             el_speed: doc.get_element_by_id("hud-speed"),
             el_levels: doc.get_element_by_id("hud-levels"),
@@ -574,8 +591,10 @@ mod wasm_app {
                         a.input.up = true;
                         e.prevent_default();
                     }
-                    "ControlLeft" | "ControlRight" => {
-                        a.input.down = true;
+                    "KeyC" => a.input.down = true,
+                    "ControlLeft" | "ControlRight" if !e.repeat() => {
+                        a.state.halve_speed();
+                        a.update_hud();
                         e.prevent_default();
                     }
                     "ShiftLeft" | "ShiftRight" if !e.repeat() => {
@@ -639,7 +658,7 @@ mod wasm_app {
                     "KeyA" => a.input.left = false,
                     "KeyD" => a.input.right = false,
                     "Space" => a.input.up = false,
-                    "ControlLeft" | "ControlRight" => a.input.down = false,
+                    "KeyC" => a.input.down = false,
                     "KeyQ" => a.input.roll_left = false,
                     "KeyE" => a.input.roll_right = false,
                     "KeyZ" | "Minus" => a.input.shrink = false,

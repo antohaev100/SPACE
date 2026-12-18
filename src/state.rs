@@ -46,7 +46,7 @@ pub struct InputState {
     pub left: bool,
     pub right: bool,
     pub up: bool,   // Space
-    pub down: bool, // Ctrl
+    pub down: bool, // C
     pub roll_left: bool,
     pub roll_right: bool,
     pub shrink: bool,
@@ -265,6 +265,40 @@ impl EngineState {
     pub fn double_speed(&mut self) {
         self.speed_multiplier =
             (self.speed_multiplier * 2.0).clamp(MIN_SPEED_MULTIPLIER, MAX_SPEED_MULTIPLIER);
+    }
+
+    /// Halves flight speed multiplier on each Ctrl press down to MIN_SPEED_MULTIPLIER.
+    pub fn halve_speed(&mut self) {
+        self.speed_multiplier =
+            (self.speed_multiplier * 0.5).clamp(MIN_SPEED_MULTIPLIER, MAX_SPEED_MULTIPLIER);
+    }
+
+    /// Returns `(body_name, surface_distance_m)` for the closest celestial body in the system.
+    pub fn closest_body_distance(&self, system: &SolarSystem) -> (&'static str, f64) {
+        let mut best_name = "Space";
+        let mut best_dist = f64::INFINITY;
+        for s in &system.stars {
+            let d = (v3_len(v3_sub(self.position, s.position)) - s.radius).max(0.0);
+            if d < best_dist {
+                best_dist = d;
+                best_name = s.name;
+            }
+        }
+        for p in &system.planets {
+            let d = (v3_len(v3_sub(self.position, p.position)) - p.radius).max(0.0);
+            if d < best_dist {
+                best_dist = d;
+                best_name = p.name;
+            }
+        }
+        for m in &system.moons {
+            let d = (v3_len(v3_sub(self.position, m.position)) - m.radius).max(0.0);
+            if d < best_dist {
+                best_dist = d;
+                best_name = m.name;
+            }
+        }
+        (best_name, best_dist)
     }
 
     pub fn adjust_speed_multiplier(&mut self, wheel_delta_y: f64) {
@@ -698,6 +732,10 @@ mod tests {
         assert_eq!(st.speed_multiplier, 2.0);
         st.double_speed();
         assert_eq!(st.speed_multiplier, 4.0);
+        st.halve_speed();
+        assert_eq!(st.speed_multiplier, 2.0);
+        st.halve_speed();
+        assert_eq!(st.speed_multiplier, 1.0);
         for _ in 0..50 {
             st.double_speed();
         }
