@@ -112,9 +112,9 @@ export WGPU_BACKEND=vulkan
 
 ---
 
-## 5. Cell 4 — Run Performance, Visual & Debug Harness
+## 5. Cell 4 — Full 3-Pass Suite (`Perf` + `Visual` + `Debug`)
 
-### A. Full 3-Pass Suite (`Perf` + `Visual` + `Debug`)
+Run this to execute all 8 scenarios across Perf, Visual, and Auto Debug passes:
 
 ```python
 %%bash
@@ -137,7 +137,11 @@ export WGPU_BACKEND=vulkan
   --tag colab_latest
 ```
 
-### B. Fast Performance-Only Loop (Zero Readback Overhead)
+---
+
+## 6. Cell 5 — Fast Performance-Only Loop (Optional, Zero Readbacks)
+
+Use this when you only want fast GPU/CPU timing numbers without rendering contact sheets or debug matrices:
 
 ```python
 %%bash
@@ -155,7 +159,11 @@ export WGPU_BACKEND=vulkan
   --compare ./perf_results/baseline.json
 ```
 
-### C. Single Scenario Deep Debug Capture
+---
+
+## 7. Cell 6 — Single-Scenario Deep Debug Capture (Optional)
+
+Use this to inspect specific scenarios and specific debug views without running the whole suite:
 
 ```python
 %%bash
@@ -176,7 +184,7 @@ export WGPU_BACKEND=vulkan
 
 ---
 
-## 6. Cell 5 — Inspect `report.json` & View Contact Sheets / Debug Matrices Inline
+## 8. Cell 7 — Inspect `report.json` & View Contact Sheets / Debug Matrices Inline
 
 Run this Python cell to print hardware/perf metrics and display the rendered `contact_sheet.png`, `debug_matrix.png`, and diff heatmaps directly in your Colab notebook:
 
@@ -228,7 +236,7 @@ for sc in report["scenarios"]:
 
 ---
 
-## 7. Optional — Keep Artifacts or Save Back to Google Drive
+## 9. Optional — Keep Artifacts or Save Back to Google Drive
 
 To preserve artifacts across Colab session resets:
 
