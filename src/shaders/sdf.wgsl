@@ -40,7 +40,7 @@ const BRICK_RES: u32 = 8u;
 const ATLAS_BRICKS_PER_AXIS: u32 = 32u;
 const ATLAS_MAX_BRICKS: u32 = ATLAS_BRICKS_PER_AXIS * ATLAS_BRICKS_PER_AXIS * ATLAS_BRICKS_PER_AXIS;
 const ATLAS_TEXEL_DIM: f32 = 256.0;
-const BRICK_NORM_RANGE_FACTOR: f32 = 2.5; // ±2.5 * s(L) gives ~3x finer r8snorm quantization than ±half_diag (Spec §4)
+const BRICK_NORM_RANGE_FACTOR: f32 = 2.0; // ±2.0 * s(L) maximizes r8snorm precision around surface crossing (Spec §4)
 
 const GPU_CELL_UNINIT: u32 = 0u;
 const GPU_CELL_EMPTY: u32 = 1u;
@@ -55,6 +55,11 @@ fn hash3_u32(ix: i32, iy: i32, iz: i32, seed: u32) -> u32 {
         + bitcast<u32>(iz) * 2147483647u
         + seed * 1274126177u;
     h = (h ^ (h >> 13u)) * 1274126177u;
+    return h ^ (h >> 16u);
+}
+
+fn hash_mix(h_in: u32) -> u32 {
+    let h = (h_in ^ (h_in >> 13u)) * 1274126177u;
     return h ^ (h >> 16u);
 }
 
@@ -79,14 +84,25 @@ fn value_noise_split(base_cell: vec3<i32>, local_f: vec3<f32>, seed: u32) -> f32
     // Quintic C2 fade + Perlin gradient noise eliminates cubic-Hermite lattice waffle lines
     let u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
 
-    let n000 = grad3_dot(hash3_u32(ic.x, ic.y, ic.z, seed), f);
-    let n100 = grad3_dot(hash3_u32(ic.x + 1, ic.y, ic.z, seed), f - vec3<f32>(1.0, 0.0, 0.0));
-    let n010 = grad3_dot(hash3_u32(ic.x, ic.y + 1, ic.z, seed), f - vec3<f32>(0.0, 1.0, 0.0));
-    let n110 = grad3_dot(hash3_u32(ic.x + 1, ic.y + 1, ic.z, seed), f - vec3<f32>(1.0, 1.0, 0.0));
-    let n001 = grad3_dot(hash3_u32(ic.x, ic.y, ic.z + 1, seed), f - vec3<f32>(0.0, 0.0, 1.0));
-    let n101 = grad3_dot(hash3_u32(ic.x + 1, ic.y, ic.z + 1, seed), f - vec3<f32>(1.0, 0.0, 1.0));
-    let n011 = grad3_dot(hash3_u32(ic.x, ic.y + 1, ic.z + 1, seed), f - vec3<f32>(0.0, 1.0, 1.0));
-    let n111 = grad3_dot(hash3_u32(ic.x + 1, ic.y + 1, ic.z + 1, seed), f - vec3<f32>(1.0, 1.0, 1.0));
+    let sx0 = bitcast<u32>(ic.x) * 374761393u + seed * 1274126177u;
+    let sx1 = sx0 + 374761393u;
+    let sy0 = bitcast<u32>(ic.y) * 668265263u;
+    let sy1 = sy0 + 668265263u;
+    let sz0 = bitcast<u32>(ic.z) * 2147483647u;
+    let sz1 = sz0 + 2147483647u;
+    let yz00 = sy0 + sz0;
+    let yz10 = sy1 + sz0;
+    let yz01 = sy0 + sz1;
+    let yz11 = sy1 + sz1;
+
+    let n000 = grad3_dot(hash_mix(sx0 + yz00), f);
+    let n100 = grad3_dot(hash_mix(sx1 + yz00), f - vec3<f32>(1.0, 0.0, 0.0));
+    let n010 = grad3_dot(hash_mix(sx0 + yz10), f - vec3<f32>(0.0, 1.0, 0.0));
+    let n110 = grad3_dot(hash_mix(sx1 + yz10), f - vec3<f32>(1.0, 1.0, 0.0));
+    let n001 = grad3_dot(hash_mix(sx0 + yz01), f - vec3<f32>(0.0, 0.0, 1.0));
+    let n101 = grad3_dot(hash_mix(sx1 + yz01), f - vec3<f32>(1.0, 0.0, 1.0));
+    let n011 = grad3_dot(hash_mix(sx0 + yz11), f - vec3<f32>(0.0, 1.0, 1.0));
+    let n111 = grad3_dot(hash_mix(sx1 + yz11), f - vec3<f32>(1.0, 1.0, 1.0));
 
     let nx00 = mix(n000, n100, u.x);
     let nx10 = mix(n010, n110, u.x);
@@ -182,6 +198,7 @@ fn evaluate_body_fine_octaves(
 
     var fine: f32 = 0.0;
     var wl: f32 = 4096.0;
+    var inv_wl: f32 = 1.0 / 4096.0;
     var amp: f32 = max_h * 0.032 * rough_boost;
     for (var f_oct: u32 = 0u; f_oct < 11u; f_oct = f_oct + 1u) {
         if (wl < min_wl) {
@@ -196,7 +213,7 @@ fn evaluate_body_fine_octaves(
         var base_cell = vec3<i32>(0);
         var local_f: vec3<f32>;
         if (!use_split) {
-            local_f = local_macro / wl;
+            local_f = local_macro * inv_wl;
         } else if (f_oct <= 6u) {
             let shift = 12u - f_oct * 2u;
             let mask = (1i << shift) - 1i;
@@ -210,7 +227,7 @@ fn evaluate_body_fine_octaves(
                 cam_cell.y & mask,
                 cam_cell.z & mask,
             );
-            local_f = (vec3<f32>(r) + cam_frac_p) / wl;
+            local_f = (vec3<f32>(r) + cam_frac_p) * inv_wl;
         } else {
             let mul_shift = (f_oct - 6u) * 2u;
             let inv_wl_i = 1i << mul_shift;
@@ -223,6 +240,7 @@ fn evaluate_body_fine_octaves(
         fine = fine + shaped * amp * fade;
 
         wl = wl * 0.25;
+        inv_wl = inv_wl * 4.0;
         amp = amp * 0.26;
     }
     return fine;
@@ -275,13 +293,18 @@ fn evaluate_body_props(body: BodyGpu, p: vec3<f32>, base_sdf: f32, voxel_spacing
         }
 
         let h = hash3(cx.x, cx.y, cx.z, seed + 911u * (i + 1u));
-        if (h > 0.84 && abs(base_sdf) < cell * 0.55) {
+        let band = max(base_sdf * 1.15, -base_sdf * 0.70);
+        if (h > 0.84 && band < cell * 0.30) {
+            // Smooth C1 vertical attenuation anchors rocks into terrain without slicing caps mid-air
+            let surf_fade = 1.0 - smoothstep(cell * 0.05, cell * 0.30, band);
+            let w = fade * surf_fade;
             let local_off = (frac_in_cell - 0.5) * cell;
-            let rock_r = cell * (0.14 + (h - 0.84) * 0.55) * fade;
+            let rock_r = cell * (0.14 + (h - 0.84) * 0.55) * w;
             let rock_d = length(local_off) - rock_r;
             let k = rock_r * 0.35 + 1e-5;
             let t = clamp(0.5 + 0.5 * (d - rock_d) / k, 0.0, 1.0);
-            d = mix(d, rock_d, t) - k * t * (1.0 - t);
+            let smin_d = mix(d, rock_d, t) - k * t * (1.0 - t);
+            d = mix(d, smin_d, w);
         }
     }
 
@@ -325,6 +348,7 @@ fn evaluate_single_body_sdf_at_sph(
         let macro_q = vec3<i32>(cam_cell.x >> 12u, cam_cell.y >> 12u, cam_cell.z >> 12u);
         let macro_r = vec3<f32>(vec3<i32>(cam_cell.x & 4095, cam_cell.y & 4095, cam_cell.z & 4095)) + cam_frac_p;
         var wl: f32 = max(radius * 0.42, 16384.0);
+        var inv_wl: f32 = 1.0 / wl;
         var amp: f32 = max_h * 0.55;
         for (var oct: u32 = 0u; oct < 4u; oct = oct + 1u) {
             if (wl < min_wl) {
@@ -334,16 +358,17 @@ fn evaluate_single_body_sdf_at_sph(
             let fade = smoothstep(min_wl, fade_upper, wl);
             var n: f32;
             if (use_split) {
-                let qf = vec3<f32>(macro_q) * (4096.0 / wl);
+                let qf = vec3<f32>(macro_q) * (4096.0 * inv_wl);
                 let q_fl = floor(qf);
                 let base_c = vec3<i32>(q_fl);
-                let local_f = (qf - q_fl) + (macro_r / wl);
+                let local_f = (qf - q_fl) + (macro_r * inv_wl);
                 n = value_noise_split(base_c, local_f, seed + oct * 97u);
             } else {
-                n = value_noise_split(vec3<i32>(0), local_macro / wl, seed + oct * 97u);
+                n = value_noise_split(vec3<i32>(0), local_macro * inv_wl, seed + oct * 97u);
             }
             total = total + smooth_ridge(n) * amp * fade;
             wl = wl * 0.40;
+            inv_wl = inv_wl * 2.5;
             amp = amp * 0.53;
         }
         d_after_macro = d_sphere - total;

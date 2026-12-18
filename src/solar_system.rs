@@ -812,15 +812,19 @@ pub fn evaluate_surface_props_sdf(
             cz_f as i64 as i32,
             body_seed.wrapping_add(911 * (i as u32 + 1)),
         );
-        if h > 0.84 && base_terrain_sdf.abs() < cell * 0.55 {
+        let band = (base_terrain_sdf * 1.15).max(-base_terrain_sdf * 0.70);
+        if h > 0.84 && band < cell * 0.30 {
+            let surf_fade = 1.0 - smoothstep(cell * 0.05, cell * 0.30, band);
+            let w = fade * surf_fade;
             let fx = (local_pos[0] * inv_cell - cx_f - 0.5) * cell;
             let fy = (local_pos[1] * inv_cell - cy_f - 0.5) * cell;
             let fz = (local_pos[2] * inv_cell - cz_f - 0.5) * cell;
-            let rock_r = cell * (0.14 + (h - 0.84) * 0.55) * fade;
+            let rock_r = cell * (0.14 + (h - 0.84) * 0.55) * w;
             let rock_d = (fx * fx + fy * fy + fz * fz).sqrt() - rock_r;
             let k = rock_r * 0.35 + 1e-5;
             let t = (0.5 + 0.5 * (d - rock_d) / k).clamp(0.0, 1.0);
-            d = d * (1.0 - t) + rock_d * t - k * t * (1.0 - t);
+            let smin_d = d * (1.0 - t) + rock_d * t - k * t * (1.0 - t);
+            d = d * (1.0 - w) + smin_d * w;
         }
     }
 

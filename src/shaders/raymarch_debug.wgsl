@@ -370,8 +370,8 @@ fn estimate_normal_dbg(
         let s_l = lmeta.rel_origin_voxel.w;
         let b_l = s_l * 8.0;
         let local_frac = fract((p - lmeta.rel_origin_voxel.xyz) / b_l);
-        let h_frac = 0.65 / 8.0;
-        if (all(local_frac > vec3<f32>(0.085)) && all(local_frac < vec3<f32>(0.915))) {
+        let h_frac = 0.95 / 8.0;
+        if (all(local_frac > vec3<f32>(0.125)) && all(local_frac < vec3<f32>(0.875))) {
             let d1 = sample_brick_sdf(hit_brick_idx, local_frac + k1 * h_frac, s_l);
             let d2 = sample_brick_sdf(hit_brick_idx, local_frac + k2 * h_frac, s_l);
             let d3 = sample_brick_sdf(hit_brick_idx, local_frac + k3 * h_frac, s_l);
@@ -379,7 +379,7 @@ fn estimate_normal_dbg(
             let g = k1 * d1 + k2 * d2 + k3 * d3 + k4 * d4;
             if (dot(g, g) > 1e-12) { return normalize(g); }
         } else {
-            let h = s_l * 0.65;
+            let h = s_l * 0.95;
             let d1 = sample_level_or_exact_dbg(kind, idx, hit_level, p + k1 * h, s_l);
             let d2 = sample_level_or_exact_dbg(kind, idx, hit_level, p + k2 * h, s_l);
             let d3 = sample_level_or_exact_dbg(kind, idx, hit_level, p + k3 * h, s_l);
@@ -840,7 +840,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                         air_clearance = 0.0;
                         handled_by_clipmap = true;
                         break;
-                    } else if (debug.forced_level >= 0 || s_l <= target_voxel * 2.2) {
+                    } else if (debug.forced_level >= 0 || s_l <= target_voxel * 1.85) {
                         if (ptr == GPU_CELL_SOLID) {
                             hit_surface = true;
                             hit_tier = 1u;
@@ -943,7 +943,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                     }
                     if (r_dot > 0.0 && d > max_h * 0.055 + 20.0) {
                         let r_len = max(body_radius + d_sph, 1.0);
-                        if (r_dot > 0.22 * r_len || (d > max_h * 0.14 + 40.0 && r_dot > 0.12 * r_len)) {
+                        if (r_dot > 0.22 * r_len || (d > max_h * 0.075 + 30.0 && r_dot > 0.14 * r_len)) {
                             break;
                         }
                     }

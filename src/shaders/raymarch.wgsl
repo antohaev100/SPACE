@@ -176,10 +176,9 @@ fn estimate_normal(
         let s_l = lmeta.rel_origin_voxel.w;
         let b_l = s_l * 8.0;
         let local_frac = fract((p - lmeta.rel_origin_voxel.xyz) / b_l);
-        // 0.65 voxels = 0.08125 brick fraction. Interior hits stay strictly inside hit_brick_idx
-        // and skip 4x pointer-grid indirections.
-        let h_frac = 0.65 / 8.0;
-        if (all(local_frac > vec3<f32>(0.085)) && all(local_frac < vec3<f32>(0.915))) {
+        // 0.95 voxels averages across a full texel interval so 8-bit trilinear kinks never stripe smooth slopes.
+        let h_frac = 0.95 / 8.0;
+        if (all(local_frac > vec3<f32>(0.125)) && all(local_frac < vec3<f32>(0.875))) {
             let d1 = sample_brick_sdf(hit_brick_idx, local_frac + k1 * h_frac, s_l);
             let d2 = sample_brick_sdf(hit_brick_idx, local_frac + k2 * h_frac, s_l);
             let d3 = sample_brick_sdf(hit_brick_idx, local_frac + k3 * h_frac, s_l);
@@ -189,7 +188,7 @@ fn estimate_normal(
                 return normalize(g);
             }
         } else {
-            let h = s_l * 0.65;
+            let h = s_l * 0.95;
             let d1 = sample_level_or_exact(kind, idx, hit_level, p + k1 * h, s_l);
             let d2 = sample_level_or_exact(kind, idx, hit_level, p + k2 * h, s_l);
             let d3 = sample_level_or_exact(kind, idx, hit_level, p + k3 * h, s_l);
@@ -543,7 +542,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                         air_clearance = 0.0;
                         handled_by_clipmap = true;
                         break;
-                    } else if (s_l <= target_voxel * 2.2) {
+                    } else if (s_l <= target_voxel * 1.85) {
                         if (ptr == GPU_CELL_SOLID) {
                             hit_surface = true;
                             t_hit = max(0.0, t - s_l * 0.5);
@@ -641,7 +640,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                     // Conservative climbing-sky exit: once radially climbing faster than max macro slope and above all fine peaks
                     if (r_dot > 0.0 && d > max_h * 0.055 + 20.0) {
                         let r_len = max(body_radius + d_sph, 1.0);
-                        if (r_dot > 0.22 * r_len || (d > max_h * 0.14 + 40.0 && r_dot > 0.12 * r_len)) {
+                        if (r_dot > 0.22 * r_len || (d > max_h * 0.075 + 30.0 && r_dot > 0.14 * r_len)) {
                             break;
                         }
                     }
