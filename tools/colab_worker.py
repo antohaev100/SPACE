@@ -25,10 +25,46 @@ import time
 
 REPO_DIR = pathlib.Path(os.environ.get("SPACE_REPO_DIR", "/content/SPACE")).resolve()
 ARTIFACTS_DIR = REPO_DIR / "run_artifacts"
+DRIVE_TUNNEL_DIR = pathlib.Path(
+    os.environ.get("SPACE_DRIVE_TUNNEL_DIR", "/content/drive/MyDrive/colab_tunnel")
+)
 PORT = int(os.environ.get("COLAB_WORKER_PORT", "8765"))
 TOKEN = os.environ.get("COLAB_TOKEN") or secrets.token_urlsafe(24)
 
 RUN_LOCK = threading.Lock()
+
+
+def build_artifacts_tar_gz() -> bytes | None:
+    if not ARTIFACTS_DIR.is_dir():
+        return None
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz", compresslevel=1) as tf:
+        for item in sorted(ARTIFACTS_DIR.rglob("*")):
+            if item.is_file() and item.suffix in (".png", ".json"):
+                tf.add(item, arcname=item.relative_to(ARTIFACTS_DIR).as_posix())
+    return buf.getvalue()
+
+
+def write_drive_tunnel_bundle() -> str | None:
+    if not DRIVE_TUNNEL_DIR.is_dir():
+        return None
+    data = build_artifacts_tar_gz()
+    if data is None:
+        return None
+    now = time.time()
+    # Best-effort cleanup of stale bundles older than 10 minutes
+    for stale in DRIVE_TUNNEL_DIR.glob("artifacts_*.tar.gz"):
+        try:
+            if now - stale.stat().st_mtime > 600:
+                stale.unlink()
+        except Exception:
+            pass
+    name = f"artifacts_{int(now * 1000)}.tar.gz"
+    tmp_path = DRIVE_TUNNEL_DIR / f".{name}.tmp"
+    final_path = DRIVE_TUNNEL_DIR / name
+    tmp_path.write_bytes(data)
+    os.replace(tmp_path, final_path)
+    return name
 
 
 def colab_gpu_env() -> dict:
@@ -97,20 +133,17 @@ class WorkerHandler(http.server.BaseHTTPRequestHandler):
                     "commit": sha.strip(),
                     "gpu": gpu.strip(),
                     "repo": str(REPO_DIR),
+                    "drive_tunnel_ready": DRIVE_TUNNEL_DIR.is_dir(),
+                    "drive_tunnel_dir": str(DRIVE_TUNNEL_DIR),
                 },
             )
             return
 
         if self.path == "/artifacts.tar.gz":
-            if not ARTIFACTS_DIR.is_dir():
+            data = build_artifacts_tar_gz()
+            if data is None:
                 self._send_json(404, {"error": "No artifacts directory"})
                 return
-            buf = io.BytesIO()
-            with tarfile.open(fileobj=buf, mode="w:gz", compresslevel=1) as tf:
-                for item in sorted(ARTIFACTS_DIR.rglob("*")):
-                    if item.is_file() and item.suffix in (".png", ".json"):
-                        tf.add(item, arcname=item.relative_to(ARTIFACTS_DIR).as_posix())
-            data = buf.getvalue()
             self.send_response(200)
             self.send_header("Content-Type", "application/gzip")
             self.send_header("Content-Length", str(len(data)))
@@ -216,6 +249,12 @@ class WorkerHandler(http.server.BaseHTTPRequestHandler):
                 except Exception:
                     report_json = None
 
+            drive_artifact = None
+            try:
+                drive_artifact = write_drive_tunnel_bundle()
+            except Exception as exc:
+                err = f"{err}\nWarning: failed writing Drive tunnel bundle: {exc}".lstrip()
+
             self._send_json(
                 200,
                 {
@@ -224,6 +263,7 @@ class WorkerHandler(http.server.BaseHTTPRequestHandler):
                     "stdout": out,
                     "stderr": err,
                     "report": report_json,
+                    "drive_artifact": drive_artifact,
                 },
             )
 

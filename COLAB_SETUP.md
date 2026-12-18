@@ -96,11 +96,20 @@ cargo build --profile bench-native --bin perf_bench --features native_bench
 
 ---
 
-## 4. Cell 3 — Start Remote API Worker & Cloudflare Tunnel
+## 4. Cell 3 — Mount Google Drive (`colab_tunnel`) & Start Remote API Worker
 
-Run this cell and **leave it running**. It prints a temporary `https://<random>.trycloudflare.com` URL and a fresh Bearer `TOKEN`:
+Run this cell and **leave it running**. It mounts Google Drive so large PNG bundles transfer through Google Drive API (instead of the throttled `trycloudflare.com` tunnel), while `report.json` (~10 KB) stays on the instant HTTP response:
 
 ```python
+import os
+from google.colab import drive
+
+drive.mount("/content/drive")
+tunnel_dir = "/content/drive/MyDrive/colab_tunnel"
+os.makedirs(tunnel_dir, exist_ok=True)
+os.environ["SPACE_DRIVE_TUNNEL_DIR"] = tunnel_dir
+
+!git -C /content/SPACE pull --ff-only
 !python3 /content/SPACE/tools/colab_worker.py
 ```
 
@@ -117,7 +126,24 @@ Copy the JSON block printed by Cell 3 into `.colab.env.json` in your local `SPAC
 
 ---
 
-## 5. Running Tests Automatically from Local Terminal / Antigravity
+## 5. Local Google Drive API Setup (One-Time, Optional but Much Faster)
+
+Instead of pushing ~21 MB of PNGs over the throttled `trycloudflare.com` tunnel (~105 KB/s), `colab_worker.py` writes a single `artifacts_<timestamp>.tar.gz` into your `colab_tunnel` Drive folder. `colab_client.py` downloads it directly from Google Drive API, extracts it into `colab_artifacts/`, and **permanently deletes it** from Drive (skipping Trash).
+
+1. **Install the Python packages locally:**
+   ```powershell
+   pip install google-api-python-client google-auth-httplib2 google-auth-oauthlib
+   ```
+2. **Save your credentials JSON in the repo root as `.gdrive_credentials.json`** (already in `.gitignore`):
+   - `c:\Users\AntonHaevaker\Desktop\projects\SPACE\.gdrive_credentials.json`
+   - Both credential types are auto-detected:
+     - **OAuth 2.0 Client ID (Desktop app):** First run opens a browser consent prompt once and caches `.gdrive_token.json` (gitignored) so future runs are fully automatic.
+     - **Service Account JSON:** No browser prompt needed, **but you must share the `colab_tunnel` Drive folder with the service account email (`client_email` in the JSON) as Editor.**
+3. **Fallback:** If `.gdrive_credentials.json` is missing or Drive fails, `colab_client.py` automatically falls back to `/artifacts.tar.gz` (or parallel `/artifact/<path>`) over the Cloudflare tunnel.
+
+---
+
+## 6. Running Tests Automatically from Local Terminal / Antigravity
 
 Once `.colab.env.json` is saved, any local command runs directly on your **Colab GPU** and downloads `report.json` + all PNGs into `./colab_artifacts/`:
 

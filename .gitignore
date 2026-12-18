@@ -3,4 +3,6 @@
 /run_artifacts
 /colab_artifacts
 .colab.env.json
+.gdrive_credentials.json
+.gdrive_token.json
 Cargo.lock
