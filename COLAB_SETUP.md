@@ -28,10 +28,30 @@ echo "=== 2. Installing Vulkan ICD & utilities ==="
 sudo apt-get update -qq
 sudo apt-get install -y -qq vulkan-tools libvulkan1 mesa-vulkan-drivers pkg-config
 
-echo "=== 3. Checking Vulkan ICD Discovery ==="
-vulkaninfo --summary | grep -E "deviceName|driverName|apiVersion" || true
+echo "=== 3. Registering headless NVIDIA Vulkan ICD (libEGL_nvidia.so.0) ==="
+NV_EGL=$(ldconfig -p | awk '/libEGL_nvidia\.so\.0/{print $NF; exit}')
+if [ -z "$NV_EGL" ]; then
+  NV_EGL=$(find /usr/lib64-nvidia /usr -name "libEGL_nvidia.so.0" 2>/dev/null | head -n 1)
+fi
+if [ -n "$NV_EGL" ]; then
+  sudo mkdir -p /etc/vulkan/icd.d
+  sudo tee /etc/vulkan/icd.d/nvidia_icd.json >/dev/null <<EOF
+{
+    "file_format_version" : "1.0.0",
+    "ICD" : {
+        "library_path" : "$NV_EGL",
+        "api_version" : "1.3.0"
+    }
+}
+EOF
+fi
 
-echo "=== 4. Installing Rust toolchain (if missing) ==="
+echo "=== 4. Checking Vulkan ICD Discovery ==="
+LD_LIBRARY_PATH=/usr/lib64-nvidia:${LD_LIBRARY_PATH:-} \
+VK_ICD_FILENAMES=/etc/vulkan/icd.d/nvidia_icd.json \
+  vulkaninfo --summary | grep -E "deviceType|deviceName|driverName|apiVersion" || true
+
+echo "=== 5. Installing Rust toolchain (if missing) ==="
 if ! command -v cargo >/dev/null 2>&1; then
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
 fi
@@ -40,10 +60,7 @@ rustc --version
 cargo --version
 ```
 
-> **Tip (NVIDIA Vulkan on Colab):** If `vulkaninfo --summary` only lists `llvmpipe` (software Mesa) instead of your NVIDIA T4/L4/A100, inspect `/usr/share/vulkan/icd.d` and `/etc/vulkan/icd.d` and point `VK_ICD_FILENAMES` at `nvidia_icd.json` before running `perf_bench`:
-> ```bash
-> export VK_ICD_FILENAMES=$(ls /usr/share/vulkan/icd.d/nvidia_icd.json /etc/vulkan/icd.d/nvidia_icd.json 2>/dev/null | head -n 1)
-> ```
+> **Note (Headless Colab Vulkan):** Colab containers do not ship `nvidia_icd.json` by default and have no X11 `DISPLAY`, so `libEGL_nvidia.so.0` (rather than `libGLX_nvidia.so.0`) is required as the Vulkan ICD, along with `LD_LIBRARY_PATH=/usr/lib64-nvidia` and `VK_ICD_FILENAMES=/etc/vulkan/icd.d/nvidia_icd.json`.
 
 ---
 
@@ -77,6 +94,8 @@ Run this once on a known-good commit to populate `golden_refs/<scenario_id>/cont
 %%bash
 set -e
 cd /content/SPACE
+export LD_LIBRARY_PATH=/usr/lib64-nvidia:${LD_LIBRARY_PATH:-}
+export VK_ICD_FILENAMES=/etc/vulkan/icd.d/nvidia_icd.json
 export WGPU_BACKEND=vulkan
 
 ./target/bench-native/perf_bench \
@@ -101,6 +120,8 @@ export WGPU_BACKEND=vulkan
 %%bash
 set -e
 cd /content/SPACE
+export LD_LIBRARY_PATH=/usr/lib64-nvidia:${LD_LIBRARY_PATH:-}
+export VK_ICD_FILENAMES=/etc/vulkan/icd.d/nvidia_icd.json
 export WGPU_BACKEND=vulkan
 
 ./target/bench-native/perf_bench \
@@ -122,6 +143,8 @@ export WGPU_BACKEND=vulkan
 %%bash
 set -e
 cd /content/SPACE
+export LD_LIBRARY_PATH=/usr/lib64-nvidia:${LD_LIBRARY_PATH:-}
+export VK_ICD_FILENAMES=/etc/vulkan/icd.d/nvidia_icd.json
 export WGPU_BACKEND=vulkan
 
 ./target/bench-native/perf_bench \
@@ -137,6 +160,8 @@ export WGPU_BACKEND=vulkan
 ```python
 %%bash
 cd /content/SPACE
+export LD_LIBRARY_PATH=/usr/lib64-nvidia:${LD_LIBRARY_PATH:-}
+export VK_ICD_FILENAMES=/etc/vulkan/icd.d/nvidia_icd.json
 export WGPU_BACKEND=vulkan
 
 ./target/bench-native/perf_bench \
