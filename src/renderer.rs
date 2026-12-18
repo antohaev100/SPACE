@@ -73,6 +73,7 @@ pub struct BodyGpu {
     pub flora_col_pad: [f32; 4],
     pub ice_col_pad: [f32; 4],
     pub dune_col_pad: [f32; 4],
+    pub atmo_col_dens: [f32; 4],
 }
 
 #[repr(C)]
@@ -270,8 +271,19 @@ pub fn pack_scene(
                 p.climate.archetype.as_u32() as f32,
             ],
             flora_col_pad: [p.palette.flora[0], p.palette.flora[1], p.palette.flora[2], 0.0],
-            ice_col_pad: [p.palette.ice[0], p.palette.ice[1], p.palette.ice[2], 0.0],
+            ice_col_pad: [
+                p.palette.ice[0],
+                p.palette.ice[1],
+                p.palette.ice[2],
+                p.climate.atmo_height_m as f32,
+            ],
             dune_col_pad: [p.palette.dune[0], p.palette.dune[1], p.palette.dune[2], 0.0],
+            atmo_col_dens: [
+                p.palette.atmo_color[0],
+                p.palette.atmo_color[1],
+                p.palette.atmo_color[2],
+                p.climate.atmo_density,
+            ],
         };
     }
 
@@ -362,8 +374,19 @@ pub fn pack_scene(
                 m.climate.archetype.as_u32() as f32,
             ],
             flora_col_pad: [m.palette.flora[0], m.palette.flora[1], m.palette.flora[2], 0.0],
-            ice_col_pad: [m.palette.ice[0], m.palette.ice[1], m.palette.ice[2], 0.0],
+            ice_col_pad: [
+                m.palette.ice[0],
+                m.palette.ice[1],
+                m.palette.ice[2],
+                m.climate.atmo_height_m as f32,
+            ],
             dune_col_pad: [m.palette.dune[0], m.palette.dune[1], m.palette.dune[2], 0.0],
+            atmo_col_dens: [
+                m.palette.atmo_color[0],
+                m.palette.atmo_color[1],
+                m.palette.atmo_color[2],
+                m.climate.atmo_density,
+            ],
         };
     }
 
@@ -2873,7 +2896,7 @@ mod tests {
     fn gpu_struct_sizes_are_16_byte_aligned() {
         assert_eq!(std::mem::size_of::<FrameUniformsGpu>(), 96);
         assert_eq!(std::mem::size_of::<StarGpu>(), 32);
-        assert_eq!(std::mem::size_of::<BodyGpu>(), 272);
+        assert_eq!(std::mem::size_of::<BodyGpu>(), 288);
         assert_eq!(std::mem::size_of::<LevelMetaGpu>(), 32);
         assert_eq!(std::mem::size_of::<BrickJobGpu>(), 32);
         assert_eq!(std::mem::size_of::<PointerUpdateGpu>(), 8);

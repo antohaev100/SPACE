@@ -240,7 +240,7 @@ impl DemoScenarioId {
             Self::PlanetFlyHighFast => "8. Planet Fly: High & Fast (256x)",
             Self::SpaceToAntDescent => "9. Habitable Swoop: Orbit to Ant (4mm)",
             Self::InterstellarCruise => "10. Interstellar: Multi-Star Stream",
-            Self::PlanetArchetypesSwoop => "11. Planets Swoop: Desert/Ocean/Glacial",
+            Self::PlanetArchetypesSwoop => "11. Planets Swoop: Desert/Ocean/Ice/Gas",
             Self::MoonArchetypesSwoop => "12. Moons Swoop: Rocky & Habitable",
         }
     }
@@ -274,7 +274,7 @@ impl DemoScenarioId {
             Self::PlanetFlyHighFast => 45,
             Self::SpaceToAntDescent => 76,
             Self::InterstellarCruise => 60,
-            Self::PlanetArchetypesSwoop => 90,
+            Self::PlanetArchetypesSwoop => 96,
             Self::MoonArchetypesSwoop => 64,
         }
     }
@@ -293,8 +293,8 @@ impl DemoScenarioId {
         let m = tick - warm;
         match self {
             Self::PlanetArchetypesSwoop => {
-                let seg = meas / 3;
-                m == seg || m == seg * 2
+                let seg = meas / 4;
+                m == seg || m == seg * 2 || m == seg * 3
             }
             Self::MoonArchetypesSwoop => {
                 let seg = meas / 2;
@@ -382,7 +382,7 @@ impl DemoScenarioId {
                 state.speed_multiplier = 4.0;
             }
             Self::PlanetFlyLowFast => {
-                setup_planet_height_m_pose(system, state, 80.0, 2.0, 32.0, -0.10);
+                setup_planet_height_m_pose(system, state, 155.0, 2.0, 32.0, -0.10);
             }
             Self::PlanetFlyHighFast => {
                 setup_planet_altitude_pose(system, state, 0.02, 200.0, 256.0, -0.32);
@@ -672,9 +672,17 @@ fn apply_body_orbit_to_ant_swoop(
     let orbit_tang = v3_norm(v3_cross(target_up, horiz_sun));
 
     let u = u_raw.clamp(0.0, 1.0);
-    // Exponential altitude descent from 2.4 * R down to 0.05 m (ant level)
+    let is_gas = match kind {
+        BodyKind::Planet => system
+            .planets
+            .get(body_idx)
+            .map(|p| p.climate.archetype == BodyArchetype::GasGiant)
+            .unwrap_or(false),
+        _ => false,
+    };
+    // Exponential altitude descent from 2.4 * R down to 0.05 m ant level (or upper cloud deck on GasGiant)
     let h_start = b_rad * 2.4;
-    let h_end = 0.05;
+    let h_end = if is_gas { b_rad * 0.018 } else { 0.05 };
     let h = h_start * (h_end / h_start).powf(u);
 
     // Sweeping orbital arc that starts fast around the body (-1.05 rad) and smoothly slows to 0 at target_up
@@ -689,7 +697,6 @@ fn apply_body_orbit_to_ant_swoop(
     ));
 
     // Always keep the swooping camera safely above finest local terrain/ocean SDF on every tick
-    // so sweeping across tall mountain ranges NEVER clips underground!
     let mut pos = v3_add(b_pos, v3_scale(cur_up, target_r + h));
     let min_clear = h.max(0.08);
     for _ in 0..3 {
@@ -700,10 +707,10 @@ fn apply_body_orbit_to_ant_swoop(
         pos = v3_add(pos, v3_scale(cur_up, (min_clear - sdf_d) * 1.15 + 0.5));
     }
 
-    // Look down toward the sweeping globe from high orbit, smoothly leveling forward to ant horizon
-    let t_tilt = ((u - 0.50) / 0.50).clamp(0.0, 1.0);
+    // Look across the atmospheric horizon & sweeping globe from high orbit, leveling smoothly into ant level
+    let t_tilt = ((u - 0.48) / 0.52).clamp(0.0, 1.0);
     let tilt_smooth = t_tilt * t_tilt * (3.0 - 2.0 * t_tilt);
-    let look_high = v3_norm(v3_add(v3_scale(cur_up, -0.82), v3_scale(cur_fwd, 0.57)));
+    let look_high = v3_norm(v3_add(v3_scale(cur_up, -0.58), v3_scale(cur_fwd, 0.81)));
     let look_ant = v3_norm(v3_add(v3_scale(horiz_sun, 0.88), v3_scale(cur_up, -0.46)));
     let look_dir = v3_norm(v3_add(
         v3_scale(look_high, 1.0 - tilt_smooth),
@@ -788,7 +795,7 @@ fn apply_interstellar_cruise_pose(
 }
 
 /// Grouped Planet Archetypes Swoop (11_planet_archetypes_swoop):
-/// Sweeps AridDesert, Oceanic, and Glacial planets from fast high orbit down to ant level in one benchmark.
+/// Sweeps AridDesert, Oceanic, Glacial, and GasGiant planets from fast high orbit down to ant/cloud level.
 fn apply_planet_archetypes_swoop_pose(
     system: &SolarSystem,
     state: &mut EngineState,
@@ -800,6 +807,7 @@ fn apply_planet_archetypes_swoop_pose(
         BodyArchetype::AridDesert,
         BodyArchetype::Oceanic,
         BodyArchetype::Glacial,
+        BodyArchetype::GasGiant,
     ];
     if tick < warmup {
         let idx = system.find_planet_by_archetype(archetypes[0]);
@@ -807,8 +815,8 @@ fn apply_planet_archetypes_swoop_pose(
         return;
     }
     let m = tick - warmup;
-    let seg_len = (measure / 3).max(1);
-    let seg_idx = (m / seg_len).min(2) as usize;
+    let seg_len = (measure / 4).max(1);
+    let seg_idx = (m / seg_len).min(3) as usize;
     let local_t = m - (seg_idx as u32) * seg_len;
     let u = (local_t as f64 / seg_len.saturating_sub(1).max(1) as f64).clamp(0.0, 1.0);
     let idx = system.find_planet_by_archetype(archetypes[seg_idx]);

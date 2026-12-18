@@ -489,6 +489,111 @@ fn compute_sdf_ao_dbg(kind: u32, idx: u32, p: vec3<f32>, n: vec3<f32>, scale: f3
     return mix(1.0, clamp(1.0 - occ * 0.85, 0.15, 1.0), ao_fade);
 }
 
+fn apply_atmosphere_body_dbg(
+    base_col: vec3<f32>,
+    rd: vec3<f32>,
+    hit_t: f32,
+    hit_surface: bool,
+    b: BodyGpu,
+) -> vec3<f32> {
+    let dens = b.atmo_col_dens.w;
+    let atmo_h = b.ice_col_pad.w;
+    if (dens <= 0.01 || atmo_h <= 1.0) {
+        return base_col;
+    }
+    let rad = b.rel_pos_radius.w;
+    let hit = ray_sphere_intersect(b.rel_pos_radius.xyz, rad + atmo_h, rd);
+    if (hit.y <= 0.0) {
+        return base_col;
+    }
+    let t0 = max(0.0, hit.x);
+    let t1 = select(hit.y, min(hit.y, hit_t), hit_surface);
+    if (t1 <= t0) {
+        return base_col;
+    }
+    var star_dir = vec3<f32>(0.0, 1.0, 0.0);
+    var star_col = vec3<f32>(1.0, 0.96, 0.88);
+    if (frame.counts.x > 0u) {
+        let s = stars[0];
+        star_dir = normalize(s.rel_pos_radius.xyz - rd * (0.5 * (t0 + t1)));
+        star_col = s.color_lum.rgb * clamp(s.color_lum.w, 0.7, 1.8);
+    }
+    let seg_len = t1 - t0;
+    let h_scale = max(atmo_h * 0.24, 1.0);
+    let dt = seg_len / 3.0;
+    var optical: f32 = 0.0;
+    var sun_acc: f32 = 0.0;
+    var sunset_acc: f32 = 0.0;
+    let use_prec = b.ridge_dist.w < rad * 1.25 && t1 < rad * 0.25;
+    for (var i: u32 = 0u; i < 3u; i = i + 1u) {
+        let ps = rd * (t0 + (f32(i) + 0.5) * dt);
+        var alt: f32;
+        var up: vec3<f32>;
+        if (use_prec) {
+            alt = b.radial_up_shell.w + precise_sphere_delta(b, ps);
+            up = b.radial_up_shell.xyz;
+        } else {
+            let v = ps - b.rel_pos_radius.xyz;
+            let vl = max(length(v), 1.0);
+            alt = vl - rad;
+            up = v / vl;
+        }
+        let d_alt = exp(-max(alt, 0.0) / h_scale);
+        let ndotl = dot(up, star_dir);
+        optical = optical + d_alt;
+        sun_acc = sun_acc + d_alt * smoothstep(-0.22, 0.35, ndotl);
+        sunset_acc = sunset_acc + d_alt * exp(-abs(ndotl - 0.04) * 5.5);
+    }
+    let norm_opt = (optical * dt / max(h_scale * 2.6, 1.0)) * dens;
+    let sun_frac = sun_acc / max(optical, 1e-5);
+    let sunset_frac = sunset_acc / max(optical, 1e-5);
+    let mu = max(dot(rd, star_dir), 0.0);
+    let mie = pow(mu, 10.0) * 0.55 + pow(mu, 48.0) * 0.85;
+    let atmo_rgb = b.atmo_col_dens.rgb;
+    let sky_tint = mix(atmo_rgb, vec3<f32>(0.95, 0.44, 0.18), clamp(sunset_frac * 0.62, 0.0, 0.65));
+    let scatter_amt = 1.0 - exp(-norm_opt * 1.05);
+    let transmittance = exp(-norm_opt * select(0.55, 0.38, hit_surface));
+    let inscatter = (sky_tint * (0.78 + 0.25 * mu) + star_col * mie * 0.45) * star_col * (sun_frac * scatter_amt);
+    let night_glow = atmo_rgb * (0.015 * scatter_amt * (1.0 - sun_frac));
+    return base_col * transmittance + inscatter + night_glow;
+}
+
+fn apply_scene_atmosphere_dbg(base_col: vec3<f32>, rd: vec3<f32>, hit_t: f32, hit_surface: bool) -> vec3<f32> {
+    var best_dist: f32 = 1e30;
+    var best_kind: u32 = 0u;
+    var best_idx: u32 = 0u;
+    for (var i: u32 = 0u; i < frame.counts.y; i = i + 1u) {
+        let b = planets[i];
+        if (b.atmo_col_dens.w <= 0.01) { continue; }
+        let r_atmo = b.rel_pos_radius.w + b.ice_col_pad.w;
+        if ((2.0 * r_atmo) / max(b.ridge_dist.w, 1.0) < 0.75 * frame.pixel_angle_res_time.x) { continue; }
+        let hit = ray_sphere_intersect(b.rel_pos_radius.xyz, r_atmo, rd);
+        if (hit.y > 0.0 && hit.x < best_dist) {
+            best_dist = max(0.0, hit.x);
+            best_kind = 1u;
+            best_idx = i;
+        }
+    }
+    for (var i: u32 = 0u; i < frame.counts.z; i = i + 1u) {
+        let b = moons[i];
+        if (b.atmo_col_dens.w <= 0.01) { continue; }
+        let r_atmo = b.rel_pos_radius.w + b.ice_col_pad.w;
+        if ((2.0 * r_atmo) / max(b.ridge_dist.w, 1.0) < 0.75 * frame.pixel_angle_res_time.x) { continue; }
+        let hit = ray_sphere_intersect(b.rel_pos_radius.xyz, r_atmo, rd);
+        if (hit.y > 0.0 && hit.x < best_dist) {
+            best_dist = max(0.0, hit.x);
+            best_kind = 2u;
+            best_idx = i;
+        }
+    }
+    if (best_kind == 1u) {
+        return apply_atmosphere_body_dbg(base_col, rd, hit_t, hit_surface, planets[best_idx]);
+    } else if (best_kind == 2u) {
+        return apply_atmosphere_body_dbg(base_col, rd, hit_t, hit_surface, moons[best_idx]);
+    }
+    return base_col;
+}
+
 fn deep_space_backdrop(rd: vec3<f32>) -> vec3<f32> {
     let scaled = rd * 260.0;
     let cell = floor(scaled);
@@ -1064,8 +1169,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
         // Dispatch full-screen view mode (0..17, debug_spec.md §2)
         if (debug.mode == 0u || debug.mode == 17u) {
-            let ambient = albedo * vec3<f32>(0.018, 0.022, 0.032) * ao;
-            out_col = direct_lit + ambient;
+            let ambient = albedo * vec3<f32>(0.022, 0.026, 0.036) * ao;
+            out_col = apply_atmosphere_body_dbg(direct_lit + ambient, rd, t_hit, true, body);
         } else if (debug.mode == 1u) {
             // Mode 1: LOD Level Map
             out_col = select(vec3<f32>(0.24, 0.36, 0.56), level_color(hit_level), hit_tier == 1u);
@@ -1218,6 +1323,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                     }
                 }
             }
+            out_col = apply_scene_atmosphere_dbg(out_col, rd, 1e30, false);
         } else if (debug.mode == 3u) {
             out_col = vec3<f32>(0.03, 0.04, 0.09);
         } else if (debug.mode == 4u) {

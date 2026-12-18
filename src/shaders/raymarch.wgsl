@@ -352,6 +352,131 @@ fn compute_sdf_ao(
     return mix(1.0, ao_raw, ao_fade);
 }
 
+/// Analytical Rayleigh + Mie atmosphere scattering (sky dome, orbital limb glow & aerial perspective).
+/// Evaluated ONCE per pixel after raymarching (<0.3ms GPU cost) for any planet/moon with atmo_density > 0.
+fn apply_atmosphere_body(
+    base_col: vec3<f32>,
+    rd: vec3<f32>,
+    hit_t: f32,
+    hit_surface: bool,
+    b: BodyGpu,
+) -> vec3<f32> {
+    let dens = b.atmo_col_dens.w;
+    let atmo_h = b.ice_col_pad.w;
+    if (dens <= 0.01 || atmo_h <= 1.0) {
+        return base_col;
+    }
+    let rad = b.rel_pos_radius.w;
+    let r_atmo = rad + atmo_h;
+    let hit = ray_sphere_intersect(b.rel_pos_radius.xyz, r_atmo, rd);
+    if (hit.y <= 0.0) {
+        return base_col;
+    }
+    let t0 = max(0.0, hit.x);
+    let t1 = select(hit.y, min(hit.y, hit_t), hit_surface);
+    if (t1 <= t0) {
+        return base_col;
+    }
+
+    // Dominant star direction & color for sunlit sky / sunset terminator / limb glow
+    var star_dir = vec3<f32>(0.0, 1.0, 0.0);
+    var star_col = vec3<f32>(1.0, 0.96, 0.88);
+    if (frame.counts.x > 0u) {
+        let s = stars[0];
+        let mid_p = rd * (0.5 * (t0 + t1));
+        star_dir = normalize(s.rel_pos_radius.xyz - mid_p);
+        star_col = s.color_lum.rgb * clamp(s.color_lum.w, 0.7, 1.8);
+    }
+
+    let seg_len = t1 - t0;
+    let h_scale = max(atmo_h * 0.24, 1.0);
+    let dt = seg_len / 3.0;
+    var optical: f32 = 0.0;
+    var sun_acc: f32 = 0.0;
+    var sunset_acc: f32 = 0.0;
+    let cam_dist = b.ridge_dist.w;
+    let use_prec = cam_dist < rad * 1.25 && t1 < rad * 0.25;
+
+    for (var i: u32 = 0u; i < 3u; i = i + 1u) {
+        let ts = t0 + (f32(i) + 0.5) * dt;
+        let ps = rd * ts;
+        var alt: f32;
+        var up: vec3<f32>;
+        if (use_prec) {
+            alt = b.radial_up_shell.w + precise_sphere_delta(b, ps);
+            up = b.radial_up_shell.xyz;
+        } else {
+            let v = ps - b.rel_pos_radius.xyz;
+            let vl = max(length(v), 1.0);
+            alt = vl - rad;
+            up = v / vl;
+        }
+        let d_alt = exp(-max(alt, 0.0) / h_scale);
+        let ndotl = dot(up, star_dir);
+        let day = smoothstep(-0.22, 0.35, ndotl);
+        let sunset = exp(-abs(ndotl - 0.04) * 5.5);
+        optical = optical + d_alt;
+        sun_acc = sun_acc + d_alt * day;
+        sunset_acc = sunset_acc + d_alt * sunset;
+    }
+
+    // Scale optical depth smoothly relative to scale height so surface skies & orbital rims both look crisp
+    let norm_opt = (optical * dt / max(h_scale * 2.6, 1.0)) * dens;
+    let sun_frac = sun_acc / max(optical, 1e-5);
+    let sunset_frac = sunset_acc / max(optical, 1e-5);
+
+    let mu = max(dot(rd, star_dir), 0.0);
+    let mie = pow(mu, 10.0) * 0.55 + pow(mu, 48.0) * 0.85;
+    let atmo_rgb = b.atmo_col_dens.rgb;
+    let sunset_rgb = vec3<f32>(0.95, 0.44, 0.18);
+    let sky_tint = mix(atmo_rgb, sunset_rgb, clamp(sunset_frac * 0.62, 0.0, 0.65));
+
+    let scatter_amt = 1.0 - exp(-norm_opt * 1.05);
+    let transmittance = exp(-norm_opt * select(0.55, 0.38, hit_surface));
+    let inscatter = (sky_tint * (0.78 + 0.25 * mu) + star_col * mie * 0.45) * star_col * (sun_frac * scatter_amt);
+    // Subtle night-side airglow so dark skies stay rich
+    let night_glow = atmo_rgb * (0.015 * scatter_amt * (1.0 - sun_frac));
+    return base_col * transmittance + inscatter + night_glow;
+}
+
+fn apply_scene_atmosphere(base_col: vec3<f32>, rd: vec3<f32>, hit_t: f32, hit_surface: bool) -> vec3<f32> {
+    var col = base_col;
+    // Apply atmosphere for the closest atmospheric planet/moon whose shell intersects this ray
+    var best_dist: f32 = 1e30;
+    var best_kind: u32 = 0u;
+    var best_idx: u32 = 0u;
+    for (var i: u32 = 0u; i < frame.counts.y; i = i + 1u) {
+        let b = planets[i];
+        if (b.atmo_col_dens.w <= 0.01) { continue; }
+        let r_atmo = b.rel_pos_radius.w + b.ice_col_pad.w;
+        if ((2.0 * r_atmo) / max(b.ridge_dist.w, 1.0) < 0.75 * frame.pixel_angle_res_time.x) { continue; }
+        let hit = ray_sphere_intersect(b.rel_pos_radius.xyz, r_atmo, rd);
+        if (hit.y > 0.0 && hit.x < best_dist) {
+            best_dist = max(0.0, hit.x);
+            best_kind = 1u;
+            best_idx = i;
+        }
+    }
+    for (var i: u32 = 0u; i < frame.counts.z; i = i + 1u) {
+        let b = moons[i];
+        if (b.atmo_col_dens.w <= 0.01) { continue; }
+        let r_atmo = b.rel_pos_radius.w + b.ice_col_pad.w;
+        if ((2.0 * r_atmo) / max(b.ridge_dist.w, 1.0) < 0.75 * frame.pixel_angle_res_time.x) { continue; }
+        let hit = ray_sphere_intersect(b.rel_pos_radius.xyz, r_atmo, rd);
+        if (hit.y > 0.0 && hit.x < best_dist) {
+            best_dist = max(0.0, hit.x);
+            best_kind = 2u;
+            best_idx = i;
+        }
+    }
+    if (best_kind == 1u) {
+        col = apply_atmosphere_body(col, rd, hit_t, hit_surface, planets[best_idx]);
+    } else if (best_kind == 2u) {
+        col = apply_atmosphere_body(col, rd, hit_t, hit_surface, moons[best_idx]);
+    }
+    return col;
+}
+
 /// Subtle deterministic pinpoint starfield backdrop (circular stars, no blocky grid squares).
 fn deep_space_backdrop(rd: vec3<f32>) -> vec3<f32> {
     let scaled = rd * 260.0;
@@ -773,10 +898,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             ao = compute_sdf_ao(target_kind, target_idx, hit_p, normal, hit_voxel, hit_level);
         }
         let ambient = albedo * vec3<f32>(0.022, 0.026, 0.036) * ao;
-        return vec4<f32>(direct + ambient, 1.0);
+        let lit_col = apply_atmosphere_body(direct + ambient, rd, t_hit, true, body);
+        return vec4<f32>(lit_col, 1.0);
     }
 
-    // 5. Deep space backdrop (plus subtle solar corona glow near resolved stars)
+    // 5. Deep space backdrop + atmospheric sky dome / orbital limb glow + solar corona
     var sky = deep_space_backdrop(rd);
     for (var si: u32 = 0u; si < frame.counts.x; si = si + 1u) {
         let s = stars[si];
@@ -786,7 +912,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         if (ang_r * 2.0 >= 0.75 * pixel_angle) {
             let cos_a = dot(rd, dir);
             if (cos_a > 0.0) {
-                // Fast small-angle chord approximation avoids expensive acos() per star
                 let ang = 2.0 * sqrt(max(0.0, 0.5 * (1.0 - min(cos_a, 1.0))));
                 let ratio = ang / max(ang_r, 1e-6);
                 let corona = exp(-max(0.0, ratio - 1.0) * 3.2) * 0.65 + exp(-max(0.0, ratio - 1.0) * 0.45) * 0.08;
@@ -794,6 +919,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             }
         }
     }
+    sky = apply_scene_atmosphere(sky, rd, 1e30, false);
 
     return vec4<f32>(sky, 1.0);
 }
