@@ -258,7 +258,7 @@ fn eval_displacement_dbg(body: BodyGpu, p: vec3<f32>, d_sphere: f32, voxel_spaci
         if ((f_oct + 4u) >= max_octs || wl < min_wl) {
             break;
         }
-        if (abs(d_sphere - total) > amp * 4.5) {
+        if (abs(d_sphere - total) > amp * 3.2) {
             break;
         }
         let fade = select(smoothstep(min_wl, fade_upper, wl), 1.0, disable_fade);
@@ -763,6 +763,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         var min_brick_idx: u32 = 0xFFFFFFFFu;
         var min_level: u32 = CLIPMAP_LEVELS;
         var min_tier: u32 = 2u;
+        var prev_t: f32 = t_enter;
+        var prev_d: f32 = 1e30;
+        var prev_was_analytic = false;
+        var air_clearance: f32 = 0.0;
 
         for (var iter: u32 = 0u; iter < 320u; iter = iter + 1u) {
             if (cost >= 760u || t > t_exit || t > nearest_star_t) { break; }
@@ -788,7 +792,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             while (k < CLIPMAP_LEVELS) {
                 let lmeta = level_metas[k];
                 let s_l = lmeta.rel_origin_voxel.w;
-                if (debug.forced_level < 0 && s_l > target_voxel * 2.2) {
+                if (debug.forced_level < 0 && s_l > target_voxel * 6.0) {
                     break;
                 }
                 let b_l = s_l * 8.0;
@@ -830,50 +834,56 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                             }
                         }
                         t = t_cur;
+                        prev_was_analytic = false;
+                        air_clearance = 0.0;
                         handled_by_clipmap = true;
                         break;
-                    } else if (ptr == GPU_CELL_SOLID) {
-                        hit_surface = true;
-                        hit_tier = 1u;
-                        t_hit = max(0.0, t - s_l * 0.5);
-                        hit_level = k;
-                        hit_toroidal_slot = t_xyz;
-                        hit_brick_uvw = (rel - vec3<f32>(cell) * b_l) / b_l;
-                        hit_brick_sdf = -s_l;
-                        handled_by_clipmap = true;
-                        break;
-                    } else if (ptr >= GPU_CELL_BRICK_OFFSET) {
-                        cost = cost + 2u;
-                        let brick_idx = ptr - GPU_CELL_BRICK_OFFSET;
-                        let local_frac = (rel - vec3<f32>(cell) * b_l) / b_l;
-                        let d = sample_brick_sdf(brick_idx, local_frac, s_l);
-                        let brick_eps = max(eps * 0.45, s_l * 0.04);
-                        if (d < brick_eps) {
+                    } else if (debug.forced_level >= 0 || s_l <= target_voxel * 2.2) {
+                        if (ptr == GPU_CELL_SOLID) {
                             hit_surface = true;
                             hit_tier = 1u;
-                            t_hit = max(0.0, t + min(d, 0.0) * 0.55);
-                            hit_brick_idx = brick_idx;
+                            t_hit = max(0.0, t - s_l * 0.5);
                             hit_level = k;
-                            hit_brick_uvw = local_frac;
-                            hit_brick_sdf = d;
                             hit_toroidal_slot = t_xyz;
+                            hit_brick_uvw = (rel - vec3<f32>(cell) * b_l) / b_l;
+                            hit_brick_sdf = -s_l;
+                            handled_by_clipmap = true;
+                            break;
+                        } else if (ptr >= GPU_CELL_BRICK_OFFSET) {
+                            cost = cost + 2u;
+                            let brick_idx = ptr - GPU_CELL_BRICK_OFFSET;
+                            let local_frac = (rel - vec3<f32>(cell) * b_l) / b_l;
+                            let d = sample_brick_sdf(brick_idx, local_frac, s_l);
+                            let brick_eps = max(eps * 0.45, s_l * 0.04);
+                            if (d < brick_eps) {
+                                hit_surface = true;
+                                hit_tier = 1u;
+                                t_hit = max(0.0, t + min(d, 0.0) * 0.55);
+                                hit_brick_idx = brick_idx;
+                                hit_level = k;
+                                hit_brick_uvw = local_frac;
+                                hit_brick_sdf = d;
+                                hit_toroidal_slot = t_xyz;
+                                handled_by_clipmap = true;
+                                break;
+                            }
+                            if (d < min_d) {
+                                min_d = d;
+                                min_eps = brick_eps;
+                                min_t = t;
+                                min_brick_idx = brick_idx;
+                                min_level = k;
+                                min_tier = 1u;
+                            }
+                            let local_in_cell = local_frac * b_l;
+                            let max_cell_step = cell_exit_distance(local_in_cell, rd, b_l) + max(s_l * 0.05, 1e-4);
+                            let relax = select(0.62, 0.78, d > s_l * 1.1);
+                            t = t + min(max(d * relax, brick_eps * 0.6), max_cell_step);
+                            prev_was_analytic = false;
+                            air_clearance = 0.0;
                             handled_by_clipmap = true;
                             break;
                         }
-                        if (d < min_d) {
-                            min_d = d;
-                            min_eps = brick_eps;
-                            min_t = t;
-                            min_brick_idx = brick_idx;
-                            min_level = k;
-                            min_tier = 1u;
-                        }
-                        let local_in_cell = local_frac * b_l;
-                        let max_cell_step = cell_exit_distance(local_in_cell, rd, b_l) + max(s_l * 0.05, 1e-4);
-                        let relax = select(0.62, 0.85, d > s_l * 1.1);
-                        t = t + min(max(d * relax, brick_eps * 0.6), max_cell_step);
-                        handled_by_clipmap = true;
-                        break;
                     }
                 }
                 if (debug.forced_level >= 0) { break; }
@@ -886,18 +896,50 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 if (!allow_analytical) {
                     cost = cost + 4u;
                     t = t + max(target_voxel * 4.0, 0.05);
+                    prev_was_analytic = false;
+                    air_clearance = 0.0;
                     continue;
                 }
-                if (d_sph > max_h * 1.04) {
+                if (d_sph > max_h * 1.02) {
                     cost = cost + 1u;
                     t = t + max((d_sph - max_h) * 0.94, eps);
+                    prev_was_analytic = false;
+                    air_clearance = max(d_sph - max_h, 0.0);
                 } else {
                     cost = cost + 6u;
-                    let d = eval_body_sdf_dbg(target_body, p, target_voxel).x;
+                    let eval_voxel = max(target_voxel, select(0.0, air_clearance * 0.08, air_clearance > 4.0));
+                    let d = eval_body_sdf_dbg(target_body, p, eval_voxel).x;
                     if (d < eps) {
+                        var th = max(0.0, t + min(d, 0.0) * 0.55);
+                        if (d < -eps * 0.5 && prev_was_analytic && prev_d > 0.0 && t > prev_t) {
+                            var ta = prev_t;
+                            var da = prev_d;
+                            var tb = t;
+                            var db = d;
+                            for (var bs: u32 = 0u; bs < 4u; bs = bs + 1u) {
+                                let frac = clamp(da / max(da - db, 1e-6), 0.15, 0.85);
+                                let tm = mix(ta, tb, frac);
+                                let dm = eval_body_sdf_dbg(target_body, rd * tm, max(0.001, tm * pixel_angle)).x;
+                                if (abs(dm) <= eps * 0.5) {
+                                    tb = tm;
+                                    break;
+                                }
+                                if (dm >= 0.0) {
+                                    ta = tm;
+                                    da = dm;
+                                } else {
+                                    tb = tm;
+                                    db = dm;
+                                }
+                                th = mix(ta, tb, 0.5);
+                            }
+                            if (abs(db) <= eps * 0.5) {
+                                th = tb;
+                            }
+                        }
                         hit_surface = true;
                         hit_tier = 2u;
-                        t_hit = max(0.0, t + min(d, 0.0) * 0.55);
+                        t_hit = th;
                         break;
                     }
                     if (d < min_d) {
@@ -908,7 +950,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                         min_level = CLIPMAP_LEVELS;
                         min_tier = 2u;
                     }
-                    let relax = select(0.62, 0.88, d > eps * 8.0);
+                    prev_t = t;
+                    prev_d = d;
+                    prev_was_analytic = true;
+                    air_clearance = max(d, 0.0);
+                    let relax = select(0.64, 0.74, d > eps * 10.0);
                     t = t + max(d * relax, eps * 0.65);
                 }
             }

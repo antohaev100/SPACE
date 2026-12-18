@@ -122,17 +122,15 @@ fn cell_exit_distance(local_in_cell: vec3<f32>, rd: vec3<f32>, brick_size: f32) 
 
 /// Evaluates the procedural SDF of a specific body (kind 1 = planet, 2 = moon).
 fn eval_target_body(kind: u32, idx: u32, p: vec3<f32>, voxel_spacing: f32) -> f32 {
-    if (kind == 1u) {
-        return evaluate_single_body_sdf(planets[idx], p, voxel_spacing);
-    }
-    return evaluate_single_body_sdf(moons[idx], p, voxel_spacing);
+    var b: BodyGpu;
+    if (kind == 1u) { b = planets[idx]; } else { b = moons[idx]; }
+    return evaluate_single_body_sdf(b, p, voxel_spacing);
 }
 
 fn eval_target_sphere_sdf(kind: u32, idx: u32, p: vec3<f32>) -> f32 {
-    if (kind == 1u) {
-        return precise_sphere_sdf(planets[idx], p);
-    }
-    return precise_sphere_sdf(moons[idx], p);
+    var b: BodyGpu;
+    if (kind == 1u) { b = planets[idx]; } else { b = moons[idx]; }
+    return precise_sphere_sdf(b, p);
 }
 
 fn safe_normalize_or(g: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
@@ -467,6 +465,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         var min_t: f32 = t_enter;
         var min_brick_idx: u32 = 0xFFFFFFFFu;
         var min_level: u32 = CLIPMAP_LEVELS;
+        var prev_t: f32 = t_enter;
+        var prev_d: f32 = 1e30;
+        var prev_was_analytic = false;
+        var air_clearance: f32 = 0.0;
 
         for (var iter: u32 = 0u; iter < 320u; iter = iter + 1u) {
             if (cost >= 760u || t > t_limit) {
@@ -483,15 +485,16 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let min_l = u32(clamp(floor(log2(target_voxel * 1000.0)), 0.0, 53.0));
             let eps = max(0.0005, target_voxel * 0.55);
 
-            // Find innermost populated clipmap level containing p without jumping to overly coarse bricks
+            // Find innermost populated clipmap level containing p: allow EMPTY DDA up to 6x voxel,
+            // keep SOLID / BRICK strict at <= 2.2x voxel so surface bricks never blur.
             var k = next_populated_level(occ_lo, occ_hi, min_l);
             var handled_by_clipmap = false;
 
             while (k < CLIPMAP_LEVELS) {
                 let lmeta = level_metas[k];
                 let s_l = lmeta.rel_origin_voxel.w;
-                if (s_l > target_voxel * 2.2) {
-                    break; // Keep bricks sharp (~1-2.2 px/voxel) without coarse foreground blurring
+                if (s_l > target_voxel * 6.0) {
+                    break;
                 }
                 let b_l = s_l * 8.0;
                 let grid_span = b_l * 32.0;
@@ -524,47 +527,53 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                             }
                         }
                         t = t_cur;
+                        prev_was_analytic = false;
+                        air_clearance = 0.0;
                         handled_by_clipmap = true;
                         break;
-                    } else if (ptr == GPU_CELL_SOLID) {
-                        hit_surface = true;
-                        t_hit = max(0.0, t - s_l * 0.5);
-                        target_kind = best_kind;
-                        target_idx = best_idx;
-                        handled_by_clipmap = true;
-                        break;
-                    } else if (ptr >= GPU_CELL_BRICK_OFFSET) {
-                        // Allocated 8x8x8 r8snorm brick: single hardware trilinear textureSampleLevel
-                        cost = cost + 2u;
-                        let brick_idx = ptr - GPU_CELL_BRICK_OFFSET;
-                        let local_frac = (rel - vec3<f32>(cell) * b_l) / b_l;
-                        let d = sample_brick_sdf(brick_idx, local_frac, s_l);
-                        let brick_eps = max(eps * 0.45, s_l * 0.04);
-                        if (d < brick_eps) {
+                    } else if (s_l <= target_voxel * 2.2) {
+                        if (ptr == GPU_CELL_SOLID) {
                             hit_surface = true;
-                            t_hit = max(0.0, t + min(d, 0.0) * 0.55);
-                            hit_brick_idx = brick_idx;
-                            hit_level = k;
+                            t_hit = max(0.0, t - s_l * 0.5);
                             target_kind = best_kind;
                             target_idx = best_idx;
                             handled_by_clipmap = true;
                             break;
+                        } else if (ptr >= GPU_CELL_BRICK_OFFSET) {
+                            // Allocated 8x8x8 r8snorm brick: single hardware trilinear textureSampleLevel
+                            cost = cost + 2u;
+                            let brick_idx = ptr - GPU_CELL_BRICK_OFFSET;
+                            let local_frac = (rel - vec3<f32>(cell) * b_l) / b_l;
+                            let d = sample_brick_sdf(brick_idx, local_frac, s_l);
+                            let brick_eps = max(eps * 0.45, s_l * 0.04);
+                            if (d < brick_eps) {
+                                hit_surface = true;
+                                t_hit = max(0.0, t + min(d, 0.0) * 0.55);
+                                hit_brick_idx = brick_idx;
+                                hit_level = k;
+                                target_kind = best_kind;
+                                target_idx = best_idx;
+                                handled_by_clipmap = true;
+                                break;
+                            }
+                            if (d < min_d) {
+                                min_d = d;
+                                min_eps = brick_eps;
+                                min_t = t;
+                                min_brick_idx = brick_idx;
+                                min_level = k;
+                            }
+                            let local_in_cell = local_frac * b_l;
+                            let max_cell_step = cell_exit_distance(local_in_cell, rd, b_l) + max(s_l * 0.05, 1e-4);
+                            let relax = select(0.62, 0.78, d > s_l * 1.1);
+                            t = t + min(max(d * relax, brick_eps * 0.6), max_cell_step);
+                            prev_was_analytic = false;
+                            air_clearance = 0.0;
+                            handled_by_clipmap = true;
+                            break;
                         }
-                        if (d < min_d) {
-                            min_d = d;
-                            min_eps = brick_eps;
-                            min_t = t;
-                            min_brick_idx = brick_idx;
-                            min_level = k;
-                        }
-                        let local_in_cell = local_frac * b_l;
-                        let max_cell_step = cell_exit_distance(local_in_cell, rd, b_l) + max(s_l * 0.05, 1e-4);
-                        let relax = select(0.62, 0.85, d > s_l * 1.1);
-                        t = t + min(max(d * relax, brick_eps * 0.6), max_cell_step);
-                        handled_by_clipmap = true;
-                        break;
                     }
-                    // GPU_CELL_UNINIT (0): not streamed yet -> fall through to coarser level or analytical fallback
+                    // GPU_CELL_UNINIT (0) or coarse brick (>2.2x voxel): fall through to analytical fallback
                 }
                 k = next_populated_level(occ_lo, occ_hi, k + 1u);
             }
@@ -579,12 +588,43 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 if (d_sph > max_h * 1.02) {
                     cost = cost + 1u;
                     t = t + max((d_sph - max_h) * 0.94, eps);
+                    prev_was_analytic = false;
+                    air_clearance = max(d_sph - max_h, 0.0);
                 } else {
                     cost = cost + 6u;
-                    let d = eval_target_body(best_kind, best_idx, p, target_voxel);
+                    let eval_voxel = max(target_voxel, select(0.0, air_clearance * 0.08, air_clearance > 4.0));
+                    let d = eval_target_body(best_kind, best_idx, p, eval_voxel);
                     if (d < eps) {
+                        var th = max(0.0, t + min(d, 0.0) * 0.55);
+                        if (d < -eps * 0.5 && prev_was_analytic && prev_d > 0.0 && t > prev_t) {
+                            // Refine overshoots caused by >1 Lipschitz ridge slopes back onto zero level set
+                            var ta = prev_t;
+                            var da = prev_d;
+                            var tb = t;
+                            var db = d;
+                            for (var bs: u32 = 0u; bs < 4u; bs = bs + 1u) {
+                                let frac = clamp(da / max(da - db, 1e-6), 0.15, 0.85);
+                                let tm = mix(ta, tb, frac);
+                                let dm = eval_target_body(best_kind, best_idx, rd * tm, max(0.001, tm * pixel_angle));
+                                if (abs(dm) <= eps * 0.5) {
+                                    tb = tm;
+                                    break;
+                                }
+                                if (dm >= 0.0) {
+                                    ta = tm;
+                                    da = dm;
+                                } else {
+                                    tb = tm;
+                                    db = dm;
+                                }
+                                th = mix(ta, tb, 0.5);
+                            }
+                            if (abs(db) <= eps * 0.5) {
+                                th = tb;
+                            }
+                        }
                         hit_surface = true;
-                        t_hit = max(0.0, t + min(d, 0.0) * 0.55);
+                        t_hit = th;
                         target_kind = best_kind;
                         target_idx = best_idx;
                         break;
@@ -596,8 +636,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                         min_brick_idx = 0xFFFFFFFFu;
                         min_level = CLIPMAP_LEVELS;
                     }
-                    // Adaptive Lipschitz relaxation: fast across open sky/valleys, safe over ridges
-                    let relax = select(0.68, 0.92, d > eps * 10.0);
+                    prev_t = t;
+                    prev_d = d;
+                    prev_was_analytic = true;
+                    air_clearance = max(d, 0.0);
+                    // Lipschitz-safe relaxation (terrain ridges max |grad| ~1.35 => <=0.74 prevents overshoots)
+                    let relax = select(0.64, 0.74, d > eps * 10.0);
                     t = t + max(d * relax, eps * 0.65);
                 }
             }

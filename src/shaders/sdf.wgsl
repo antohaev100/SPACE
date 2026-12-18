@@ -187,7 +187,7 @@ fn evaluate_body_fine_octaves(
         if (wl < min_wl) {
             break;
         }
-        if (abs(d_after_macro - fine) > amp * 4.5) {
+        if (abs(d_after_macro - fine) > amp * 3.2) {
             break;
         }
         let fade = smoothstep(min_wl, fade_upper, wl);
@@ -226,51 +226,6 @@ fn evaluate_body_fine_octaves(
         amp = amp * 0.26;
     }
     return fine;
-}
-
-/// Early-stop octave-clamped procedural terrain displacement (matches src/solar_system.rs).
-fn evaluate_body_displacement(body: BodyGpu, p: vec3<f32>, d_sphere: f32, voxel_spacing: f32) -> f32 {
-    let max_h = body.cam_frac_1m.w;
-    if (max_h <= 0.0) {
-        return 0.0;
-    }
-
-    let min_wl = max(0.002, 2.8 * voxel_spacing);
-    let fade_upper = min_wl * 2.0;
-    let radius = body.rel_pos_radius.w;
-    let seed = body.meta_u32.x;
-    let local_macro = p - body.rel_pos_radius.xyz;
-    let cam_cell = body.cam_cell_1m.xyz;
-    let cam_frac_p = body.cam_frac_1m.xyz + p;
-    let use_split = body.ridge_dist.w < 1.5e9;
-
-    var total: f32 = 0.0;
-    let macro_q = vec3<i32>(cam_cell.x >> 12u, cam_cell.y >> 12u, cam_cell.z >> 12u);
-    let macro_r = vec3<f32>(vec3<i32>(cam_cell.x & 4095, cam_cell.y & 4095, cam_cell.z & 4095)) + cam_frac_p;
-    var wl: f32 = max(radius * 0.42, 16384.0);
-    var amp: f32 = max_h * 0.55;
-    for (var oct: u32 = 0u; oct < 4u; oct = oct + 1u) {
-        if (wl < min_wl) {
-            return clamp(total, -max_h, max_h);
-        }
-        let fade = smoothstep(min_wl, fade_upper, wl);
-        var n: f32;
-        if (use_split) {
-            let qf = vec3<f32>(macro_q) * (4096.0 / wl);
-            let q_fl = floor(qf);
-            let base_c = vec3<i32>(q_fl);
-            let local_f = (qf - q_fl) + (macro_r / wl);
-            n = value_noise_split(base_c, local_f, seed + oct * 97u);
-        } else {
-            n = value_noise_split(vec3<i32>(0), local_macro / wl, seed + oct * 97u);
-        }
-        total = total + smooth_ridge(n) * amp * fade;
-        wl = wl * 0.40;
-        amp = amp * 0.53;
-    }
-
-    total = total + evaluate_body_fine_octaves(body, p, d_sphere - total, voxel_spacing);
-    return clamp(total, -max_h, max_h);
 }
 
 /// Optional deterministic cell-based scattered props hook gated by voxel spacing s(L) (Spec §3.2).
@@ -338,35 +293,75 @@ fn evaluate_single_body_sdf(body: BodyGpu, p: vec3<f32>, voxel_spacing: f32) -> 
     let cam_dist = body.ridge_dist.w;
     let radius = body.rel_pos_radius.w;
     let max_h = body.cam_frac_1m.w;
+    let use_split = cam_dist < 1.5e9;
 
-    // Fast close-range path (|p| < 100m inside 0.2*R shell): skips all 4 macro octaves via exact f64 grad
-    // and cancels 12km cam_shell in cam_net_shell, eliminating ant-scale f32 normal confetti at 0 extra cost.
-    if (cam_dist < 1.5e9 && cam_shell <= radius * 0.25 && dot(p, p) < 10000.0 && voxel_spacing < 2.0) {
-        let sph_delta = precise_sphere_delta(body, p);
-        if (abs(cam_shell + sph_delta) >= max_h * 1.12) {
-            return cam_shell + sph_delta;
-        }
-        let macro_delta = dot(body.macro_grad_shell.xyz, p);
-        let d_net = body.macro_grad_shell.w + sph_delta - macro_delta;
-        if (max_h <= 0.0) {
-            return d_net;
-        }
-        let disp_fine = evaluate_body_fine_octaves(body, p, d_net, voxel_spacing);
-        let total_disp = body.far_tint.w + macro_delta + disp_fine;
-        let d = select(
-            (cam_shell + sph_delta) - clamp(total_disp, -max_h, max_h),
-            d_net - disp_fine,
-            abs(total_disp) <= max_h,
-        );
-        return evaluate_body_props(body, p, d, voxel_spacing);
+    var sph_delta: f32 = 0.0;
+    var d_sphere: f32;
+    if (use_split) {
+        sph_delta = precise_sphere_delta(body, p);
+        d_sphere = cam_shell + sph_delta;
+    } else {
+        d_sphere = length(p - body.rel_pos_radius.xyz) - radius;
     }
-
-    let d_sphere = precise_sphere_sdf(body, p);
-    if (abs(d_sphere) >= max_h * 1.12) {
+    if (abs(d_sphere) >= max_h * 1.12 || max_h <= 0.0) {
         return d_sphere;
     }
-    let disp = evaluate_body_displacement(body, p, d_sphere, voxel_spacing);
-    let d = d_sphere - disp;
+
+    let min_wl = max(0.002, 2.8 * voxel_spacing);
+    let fade_upper = min_wl * 2.0;
+    let seed = body.meta_u32.x;
+    let cam_cell = body.cam_cell_1m.xyz;
+    let cam_frac_p = body.cam_frac_1m.xyz + p;
+
+    var total: f32 = 0.0;
+    var d_after_macro: f32;
+    var skip_fine = false;
+    let fast_close = use_split && cam_shell <= radius * 0.25 && dot(p, p) < 10000.0 && voxel_spacing < 2.0;
+
+    if (fast_close) {
+        let macro_delta = dot(body.macro_grad_shell.xyz, p);
+        total = body.far_tint.w + macro_delta;
+        d_after_macro = body.macro_grad_shell.w + sph_delta - macro_delta;
+    } else {
+        let local_macro = p - body.rel_pos_radius.xyz;
+        let macro_q = vec3<i32>(cam_cell.x >> 12u, cam_cell.y >> 12u, cam_cell.z >> 12u);
+        let macro_r = vec3<f32>(vec3<i32>(cam_cell.x & 4095, cam_cell.y & 4095, cam_cell.z & 4095)) + cam_frac_p;
+        var wl: f32 = max(radius * 0.42, 16384.0);
+        var amp: f32 = max_h * 0.55;
+        for (var oct: u32 = 0u; oct < 4u; oct = oct + 1u) {
+            if (wl < min_wl) {
+                skip_fine = true;
+                break;
+            }
+            let fade = smoothstep(min_wl, fade_upper, wl);
+            var n: f32;
+            if (use_split) {
+                let qf = vec3<f32>(macro_q) * (4096.0 / wl);
+                let q_fl = floor(qf);
+                let base_c = vec3<i32>(q_fl);
+                let local_f = (qf - q_fl) + (macro_r / wl);
+                n = value_noise_split(base_c, local_f, seed + oct * 97u);
+            } else {
+                n = value_noise_split(vec3<i32>(0), local_macro / wl, seed + oct * 97u);
+            }
+            total = total + smooth_ridge(n) * amp * fade;
+            wl = wl * 0.40;
+            amp = amp * 0.53;
+        }
+        d_after_macro = d_sphere - total;
+    }
+
+    var disp_fine: f32 = 0.0;
+    if (!skip_fine) {
+        disp_fine = evaluate_body_fine_octaves(body, p, d_after_macro, voxel_spacing);
+    }
+
+    let total_disp = total + disp_fine;
+    let d = select(
+        d_sphere - clamp(total_disp, -max_h, max_h),
+        d_after_macro - disp_fine,
+        fast_close && abs(total_disp) <= max_h,
+    );
     return evaluate_body_props(body, p, d, voxel_spacing);
 }
 
