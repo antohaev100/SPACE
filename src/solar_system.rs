@@ -1392,9 +1392,8 @@ pub fn evaluate_terrain_displacement(
                 body_seed.wrapping_add(873),
             );
             let dune_strength = (climate.dune_frac as f64).clamp(0.05, 1.0);
-            let phase = (local_pos[0] * 0.78 + local_pos[2] * 0.62) * (std::f64::consts::TAU / 16.0)
-                + n_w * 2.2;
-            // Asymmetric windward/leeward sand dune crest
+            // Exact integer-periodic 16m phase matches GPU bit-masked `(cam_cell & 15) + cam_frac` with zero seams
+            let phase = (local_pos[0] + local_pos[2]) * (std::f64::consts::TAU / 16.0) + n_w * 2.2;
             let dune_wave = phase.sin() + 0.32 * (2.0 * phase - 0.6).sin();
             total += (n_w * 0.45 + dune_wave * 0.55 * dune_strength)
                 * (max_terrain_height * 0.00045).clamp(0.45, 3.2)

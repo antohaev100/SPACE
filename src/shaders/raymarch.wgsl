@@ -120,6 +120,21 @@ fn cell_exit_distance(local_in_cell: vec3<f32>, rd: vec3<f32>, brick_size: f32) 
     return max(t_exit, 0.0);
 }
 
+/// Evaluates terrain + ocean SDF (skipping micro prop loops) for fast shadow/AO analytical fallback.
+fn eval_target_terrain_only(kind: u32, idx: u32, p: vec3<f32>, voxel_spacing: f32) -> f32 {
+    var b: BodyGpu;
+    if (kind == 1u) { b = planets[idx]; } else { b = moons[idx]; }
+    var sph_delta: f32 = 0.0;
+    var d_sphere: f32;
+    if (b.ridge_dist.w < 1.5e9) {
+        sph_delta = precise_sphere_delta(b, p);
+        d_sphere = b.radial_up_shell.w + sph_delta;
+    } else {
+        d_sphere = length(p - b.rel_pos_radius.xyz) - b.rel_pos_radius.w;
+    }
+    return evaluate_single_body_terrain_only(b, p, d_sphere, sph_delta, voxel_spacing);
+}
+
 /// Evaluates the procedural SDF of a specific body (kind 1 = planet, 2 = moon).
 fn eval_target_body(kind: u32, idx: u32, p: vec3<f32>, voxel_spacing: f32) -> f32 {
     var b: BodyGpu;
@@ -189,11 +204,11 @@ fn estimate_normal(
             }
         } else {
             let h = s_l * 0.95;
-            let d1 = sample_level_or_exact(kind, idx, hit_level, p + k1 * h, s_l);
-            let d2 = sample_level_or_exact(kind, idx, hit_level, p + k2 * h, s_l);
-            let d3 = sample_level_or_exact(kind, idx, hit_level, p + k3 * h, s_l);
-            let d4 = sample_level_or_exact(kind, idx, hit_level, p + k4 * h, s_l);
-            let g = k1 * d1 + k2 * d2 + k3 * d3 + k4 * d4;
+            let dirs = array<vec3<f32>, 4>(k1, k2, k3, k4);
+            var g = vec3<f32>(0.0);
+            for (var ti: u32 = 0u; ti < 4u; ti = ti + 1u) {
+                g = g + dirs[ti] * sample_level_or_exact(kind, idx, hit_level, p + dirs[ti] * h, s_l);
+            }
             if (dot(g, g) > 1e-12) {
                 return normalize(g);
             }
@@ -201,11 +216,12 @@ fn estimate_normal(
     }
 
     let eps = max(0.0005, voxel_spacing * 0.45);
-    let d1 = eval_target_body(kind, idx, p + k1 * eps, voxel_spacing);
-    let d2 = eval_target_body(kind, idx, p + k2 * eps, voxel_spacing);
-    let d3 = eval_target_body(kind, idx, p + k3 * eps, voxel_spacing);
-    let d4 = eval_target_body(kind, idx, p + k4 * eps, voxel_spacing);
-    return safe_normalize_or(k1 * d1 + k2 * d2 + k3 * d3 + k4 * d4, radial_fb);
+    let dirs = array<vec3<f32>, 4>(k1, k2, k3, k4);
+    var grad = vec3<f32>(0.0);
+    for (var ti: u32 = 0u; ti < 4u; ti = ti + 1u) {
+        grad = grad + dirs[ti] * eval_target_body(kind, idx, p + dirs[ti] * eps, voxel_spacing);
+    }
+    return safe_normalize_or(grad, radial_fb);
 }
 
 /// Secondary shadow ray toward dominant star through clipmap hierarchy + analytical fallback (Spec §3.3 & §5).
@@ -291,7 +307,7 @@ fn trace_shadow(
         }
 
         if (!handled) {
-            d = eval_target_body(self_kind, self_idx, p, sample_s);
+            d = eval_target_terrain_only(self_kind, self_idx, p, sample_s);
         } else if (d > 1e20) {
             continue;
         }

@@ -688,14 +688,16 @@ fn apply_body_orbit_to_ant_swoop(
         v3_scale(target_up, arc_theta.sin()),
     ));
 
-    // Always keep the swooping camera safely above local terrain/ocean SDF on every tick
-    // so sweeping across tall mountain ranges at mid-orbit NEVER clips underground!
+    // Always keep the swooping camera safely above finest local terrain/ocean SDF on every tick
+    // so sweeping across tall mountain ranges NEVER clips underground!
     let mut pos = v3_add(b_pos, v3_scale(cur_up, target_r + h));
-    let sample_s = (h * 0.15).clamp(0.001, 256.0);
-    let sdf_d = evaluate_solar_system_sdf(pos, system, sample_s).distance;
-    let min_clear = h.max(0.06);
-    if sdf_d < min_clear {
-        pos = v3_add(pos, v3_scale(cur_up, min_clear - sdf_d));
+    let min_clear = h.max(0.08);
+    for _ in 0..3 {
+        let sdf_d = evaluate_solar_system_sdf(pos, system, 0.01).distance;
+        if sdf_d >= min_clear {
+            break;
+        }
+        pos = v3_add(pos, v3_scale(cur_up, (min_clear - sdf_d) * 1.15 + 0.5));
     }
 
     // Look down toward the sweeping globe from high orbit, smoothly leveling forward to ant horizon
