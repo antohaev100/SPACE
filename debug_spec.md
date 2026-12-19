@@ -4,9 +4,10 @@
 
 All debug visualizations are driven by a single uniform buffer (`DebugConfig`) and an optional 1-pixel readback storage buffer (`DebugProbeOut`).
 
-* **Runtime Switching:** Full-screen view modes are mutually exclusive (`mode: u32`); overlays are composable (`overlay_flags: u32` bitmask) and can layer over any view mode, including `Final Lit`.
+* **Runtime Switching:** Full-screen view modes are mutually exclusive (`mode: u32`, currently `0..26`); overlays are composable (`overlay_flags: u32` bitmask) and can layer over any view mode, including `Final Lit`.
 * **Performance Safety:** Overlay branches check `debug.overlay_flags != 0u` before doing extra math. When `mode == 0` and `overlay_flags == 0`, the fragment shader executes only the production path.
 * **No Separate Geometry Pass:** All 3D overlays (wireframes, level bounds, slice planes, collision spheres) are evaluated procedurally inside the existing fullscreen ray-marcher—keeping the engine strictly depth-buffer-free and triangle-free.
+* **Instrumentation Scope:** Performance view modes and the click probe run the debug raymarch pipeline. Their counters explain work in that diagnostic shader, but are not exact timings and can differ from the production pipeline. Use production-pass GPU timestamps and controlled benchmark variants for timing comparisons.
 
 ---
 
@@ -32,6 +33,9 @@ All debug visualizations are driven by a single uniform buffer (`DebugConfig`) a
 | `15` | Shading | **Shadows Only** | Isolated soft-shadow visibility factor (`0.0` occluded to `1.0` lit). |
 | `16` | Shading | **Ambient Occlusion Only** | Isolated short-range normal-tap SDF occlusion factor. |
 | `17` | Shading | **HDR Luminance (False Color)** | Logarithmic false-color map of pre-tonemap linear radiance to tune star/planet sub-pixel brightness and bloom thresholds. |
+| `24` | Perf | **Primary Brick Samples** | Heatmap of primary-ray brick SDF lookups per pixel. |
+| `25` | Perf | **Primary Full SDF Evaluations** | Heatmap of full procedural body-SDF calls made during primary traversal, including analytic hit refinement. |
+| `26` | Perf | **Primary Terrain-Only SDF Evaluations** | Heatmap of cheaper terrain-only analytic calls during primary traversal. |
 
 ---
 
@@ -67,7 +71,10 @@ State toggles exposed in the debug drawer that alter engine behavior temporarily
 * Hit tier (`Brick` / `Analytical` / `Sub-Pixel` / `Miss`) and body buffer ID (Star / Planet / Moon).
 * Active level `L`, voxel spacing `s(L)`, brick atlas index, and local UVW.
 * Primary steps, shadow steps, DDA skips, and bitmask jumps.
+* Body bounding-sphere hits; primary brick, full SDF, and terrain-only SDF sample counts; normal-estimation brick/exact SDF samples; shadow rays and their brick/analytic samples; AO SDF taps; primary cost and whether the cost or iteration budget was reached.
 * Exact `f64` world position, planet-local altitude, brick SDF value vs. exact SDF value, and number of noise octaves evaluated.
+
+The added counts are workload diagnostics, not GPU duration measurements. They are collected by the debug shader for the selected pixel; for frame-wide timing, use timestamp queries, and for locating work across the image use the corresponding heatmaps.
 
 
 
@@ -96,7 +103,7 @@ Collapsible overlay panels rendered in lightweight HTML/Canvas2D:
 
 ```wgsl
 struct DebugConfig {
-    mode: u32,                // 0 = Final Lit, 1..17 = View Modes
+    mode: u32,                // 0 = Final Lit, 1..26 = View Modes
     overlay_flags: u32,       // Bitmask (Bits 0..8)
     heatmap_max: f32,         // Upper bound for step/error/skip heatmaps
     slice_plane_dist: f32,    // Distance from camera for Mode 11 (Iso-Surface Slice)
@@ -126,6 +133,21 @@ struct DebugProbeOut {
 
     normal: vec3<f32>,
     sdf_exact: f32,
+    brick_uvw: vec3<f32>,
+    octaves_evaluated: u32,
+
+    body_bounds_hits: u32,
+    primary_brick_samples: u32,
+    primary_full_sdf_evals: u32,
+    primary_terrain_sdf_evals: u32,
+    normal_brick_samples: u32,
+    normal_analytic_sdf_evals: u32,
+    shadow_rays: u32,
+    shadow_brick_samples: u32,
+    shadow_analytic_sdf_evals: u32,
+    ao_sdf_samples: u32,
+    primary_cost: u32,
+    exit_flags: u32,          // Bit 0: cost budget; Bit 1: outer iteration cap
 };
 
 ```

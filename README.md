@@ -88,7 +88,7 @@ Strips all debug shaders, overlays, profiler timers, and `TIMESTAMP_QUERY` reque
 ```
 
 ### 2. Debug & Profiler Build
-Enables the Debug Drawer (`` ` ``), 18 view modes, 3D/2D overlays, click-to-probe, brick atlas slice inspector, live CPU/GPU stacked charts, and the `?bench=1` browser demo:
+Enables the Debug Drawer (`` ` ``), 27 view modes, 3D/2D overlays, click-to-probe, brick atlas slice inspector, live CPU/GPU stacked charts, and the `?bench=1` browser demo:
 ```powershell
 .\build.ps1 -DebugVis
 ```
@@ -123,9 +123,9 @@ Then open `http://127.0.0.1:8088/` (or `http://127.0.0.1:8088/?bench=1` in a `-D
 ## Debug Visualization Suite (`debug_vis`)
 
 See [debug_spec.md](debug_spec.md) for the full specification. Highlights include:
-- **18 View Modes:** Final Lit, LOD Level Map, Pixel-to-Voxel Ratio, Render Tier Split, Primary/Shadow/DDA/Bitmask Heatmaps, Surface Normals, Brick-Local UVW, Brick vs. Exact SDF Error, SDF Iso-Surface Slice, Slope & Altitude, Albedo/Direct/Shadows/AO Only, and HDR Luminance.
+- **27 View Modes:** Existing LOD, traversal, geometry, shading, and procgen views, plus per-pixel primary brick-sample, full-SDF-evaluation, and terrain-only-SDF-evaluation heatmaps.
 - **Composable 3D & 2D Overlays:** Brick grid wireframe, clipmap level boundaries, toroidal wrap seams, recently baked bricks, precision split grid, sub-pixel reticles, CPU collision & gradient, dominant light vector, and octave cutoff contour.
-- **Click-to-Probe & 3D Brick Atlas Z-Slice Inspector:** Inspect exact hit tier, level, brick ID, step counts, and SDF error under any pixel.
+- **Click-to-Probe & 3D Brick Atlas Z-Slice Inspector:** Inspect hit tier, level, brick ID, step counts, SDF/brick/shadow/AO sample counts, traversal budget, and SDF error under any pixel.
 
 ---
 
