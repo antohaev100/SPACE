@@ -56,7 +56,7 @@ struct DebugViewSpec {
     overlay_flags: u32,
 }
 
-const ALL_DEBUG_VIEWS: [DebugViewSpec; 18] = [
+const ALL_DEBUG_VIEWS: [DebugViewSpec; 21] = [
     DebugViewSpec { id: "mode_1_lod_level", mode: 1, overlay_flags: 0 },
     DebugViewSpec { id: "mode_2_pixel_ratio", mode: 2, overlay_flags: 0 },
     DebugViewSpec { id: "mode_3_tier_split", mode: 3, overlay_flags: 0 },
@@ -73,6 +73,9 @@ const ALL_DEBUG_VIEWS: [DebugViewSpec; 18] = [
     DebugViewSpec { id: "mode_21_prop_ids", mode: 21, overlay_flags: 0 },
     DebugViewSpec { id: "mode_22_slope_relief", mode: 22, overlay_flags: 0 },
     DebugViewSpec { id: "mode_23_layer_lod", mode: 23, overlay_flags: 0 },
+    DebugViewSpec { id: "mode_24_brick_samples", mode: 24, overlay_flags: 0 },
+    DebugViewSpec { id: "mode_25_primary_full_sdf", mode: 25, overlay_flags: 0 },
+    DebugViewSpec { id: "mode_26_primary_terrain_sdf", mode: 26, overlay_flags: 0 },
     DebugViewSpec {
         id: "ovl_clipmap_grid",
         mode: 0,
@@ -544,6 +547,9 @@ fn views_for_profile(profile: &str, sc: DemoScenarioId) -> Vec<DebugViewSpec> {
         "raymarch" => vec![
             "mode_4_primary_steps",
             "mode_6_dda_skips",
+            "mode_24_brick_samples",
+            "mode_25_primary_full_sdf",
+            "mode_26_primary_terrain_sdf",
             "mode_8_normals",
             "mode_15_shadows",
             "mode_13_albedo",

@@ -3,9 +3,9 @@ use bytemuck::{Pod, Zeroable};
 use crate::clipmap::CLIPMAP_LEVELS;
 use crate::solar_system::Vec3;
 
-pub const DEBUG_MODE_COUNT: u32 = 24;
+pub const DEBUG_MODE_COUNT: u32 = 27;
 
-pub const DEBUG_MODE_NAMES: [&str; 24] = [
+pub const DEBUG_MODE_NAMES: [&str; 27] = [
     "0: Final Lit",
     "1: LOD Level Map",
     "2: Pixel-to-Voxel Ratio",
@@ -30,6 +30,9 @@ pub const DEBUG_MODE_NAMES: [&str; 24] = [
     "21: ProcGen Prop Class IDs",
     "22: ProcGen Slope & Relief",
     "23: ProcGen Active Layer LOD",
+    "24: Primary Brick Samples",
+    "25: Primary Full SDF Evaluations",
+    "26: Primary Terrain-Only SDF Evaluations",
 ];
 
 // Composable overlay bitmask flags (debug_spec.md §3)
@@ -110,6 +113,19 @@ pub struct DebugProbeOutGpu {
 
     pub brick_uvw: [f32; 3],
     pub octaves_evaluated: u32,
+
+    pub body_bounds_hits: u32,
+    pub primary_brick_samples: u32,
+    pub primary_full_sdf_evals: u32,
+    pub primary_terrain_sdf_evals: u32,
+    pub normal_brick_samples: u32,
+    pub normal_analytic_sdf_evals: u32,
+    pub shadow_rays: u32,
+    pub shadow_brick_samples: u32,
+    pub shadow_analytic_sdf_evals: u32,
+    pub ao_sdf_samples: u32,
+    pub primary_cost: u32,
+    pub exit_flags: u32,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -287,8 +303,9 @@ mod tests {
 
     #[test]
     fn debug_gpu_structs_are_16_byte_aligned() {
+        assert_eq!(DEBUG_MODE_NAMES.len() as u32, DEBUG_MODE_COUNT);
         assert_eq!(std::mem::size_of::<DebugConfigGpu>(), 80);
-        assert_eq!(std::mem::size_of::<DebugProbeOutGpu>(), 80);
+        assert_eq!(std::mem::size_of::<DebugProbeOutGpu>(), 128);
     }
 
     #[test]

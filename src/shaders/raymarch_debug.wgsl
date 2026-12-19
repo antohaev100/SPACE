@@ -1,9 +1,9 @@
-// Fullscreen debug ray-marcher implementing all 18 view modes, 3D overlays, overrides, and pixel probe
+// Fullscreen debug ray-marcher implementing all debug modes, 3D overlays, overrides, and pixel probe
 // (debug_spec.md §§1–6). Compiled ONLY when Cargo feature `debug_vis` is enabled.
 // Concatenated after sdf.wgsl in renderer.rs.
 
 struct DebugConfig {
-    mode: u32,                // 0 = Final Lit, 1..17 = View Modes
+    mode: u32,                // 0 = Final Lit, 1..26 = View Modes
     overlay_flags: u32,       // Bitmask (Bits 0..8)
     heatmap_max: f32,         // Upper bound for step/error/skip heatmaps
     slice_plane_dist: f32,    // Distance from camera for Mode 11 (Iso-Surface Slice)
@@ -40,6 +40,25 @@ struct DebugProbeOut {
 
     brick_uvw: vec3<f32>,
     octaves_evaluated: u32,
+
+    body_bounds_hits: u32,
+    primary_brick_samples: u32,
+    primary_full_sdf_evals: u32,
+    primary_terrain_sdf_evals: u32,
+    normal_brick_samples: u32,
+    normal_analytic_sdf_evals: u32,
+    shadow_rays: u32,
+    shadow_brick_samples: u32,
+    shadow_analytic_sdf_evals: u32,
+    ao_sdf_samples: u32,
+    primary_cost: u32,
+    exit_flags: u32,
+};
+
+struct NormalDebugResult {
+    normal: vec3<f32>,
+    brick_samples: u32,
+    analytic_sdf_evals: u32,
 };
 
 @group(0) @binding(0) var<uniform> frame: FrameUniforms;
@@ -165,7 +184,7 @@ fn sample_brick_sdf(brick_idx: u32, local_frac: vec3<f32>, voxel_spacing: f32) -
     return d_norm * (BRICK_NORM_RANGE_FACTOR * voxel_spacing);
 }
 
-fn sample_level_or_exact_dbg(kind: u32, idx: u32, level: u32, p: vec3<f32>, voxel_spacing: f32) -> f32 {
+fn sample_level_or_exact_dbg(kind: u32, idx: u32, level: u32, p: vec3<f32>, voxel_spacing: f32) -> vec2<f32> {
     if (level < CLIPMAP_LEVELS && (debug.tier_mask & 1u) != 0u) {
         let lmeta = level_metas[level];
         let s_l = lmeta.rel_origin_voxel.w;
@@ -177,11 +196,11 @@ fn sample_level_or_exact_dbg(kind: u32, idx: u32, level: u32, p: vec3<f32>, voxe
             let ptr = pointer_grids[level * GRID_SLOTS_PER_LEVEL + t_xyz.z * 1024u + t_xyz.y * 32u + t_xyz.x];
             if (ptr >= GPU_CELL_BRICK_OFFSET) {
                 let local_frac = (rel - vec3<f32>(cell) * b_l) / b_l;
-                return sample_brick_sdf(ptr - GPU_CELL_BRICK_OFFSET, local_frac, s_l);
+                return vec2<f32>(sample_brick_sdf(ptr - GPU_CELL_BRICK_OFFSET, local_frac, s_l), 0.0);
             }
         }
     }
-    return eval_target_body_dbg(kind, idx, p, voxel_spacing);
+    return vec2<f32>(eval_target_body_dbg(kind, idx, p, voxel_spacing), 1.0);
 }
 
 fn cell_exit_distance(local_in_cell: vec3<f32>, rd: vec3<f32>, brick_size: f32) -> f32 {
@@ -358,13 +377,15 @@ fn estimate_normal_dbg(
     voxel_spacing: f32,
     hit_brick_idx: u32,
     hit_level: u32,
-) -> vec3<f32> {
+) -> NormalDebugResult {
     let k1 = vec3<f32>(1.0, -1.0, -1.0);
     let k2 = vec3<f32>(-1.0, -1.0, 1.0);
     let k3 = vec3<f32>(-1.0, 1.0, -1.0);
     let k4 = vec3<f32>(1.0, 1.0, 1.0);
     let body_center = select(moons[idx].rel_pos_radius.xyz, planets[idx].rel_pos_radius.xyz, kind == 1u);
     let radial_fb = p - body_center;
+    var brick_samples = 0u;
+    var analytic_sdf_evals = 0u;
 
     if (hit_brick_idx < ATLAS_MAX_BRICKS && hit_level < CLIPMAP_LEVELS) {
         let lmeta = level_metas[hit_level];
@@ -377,16 +398,23 @@ fn estimate_normal_dbg(
             let d2 = sample_brick_sdf(hit_brick_idx, local_frac + k2 * h_frac, s_l);
             let d3 = sample_brick_sdf(hit_brick_idx, local_frac + k3 * h_frac, s_l);
             let d4 = sample_brick_sdf(hit_brick_idx, local_frac + k4 * h_frac, s_l);
+            brick_samples = brick_samples + 4u;
             let g = k1 * d1 + k2 * d2 + k3 * d3 + k4 * d4;
-            if (dot(g, g) > 1e-12) { return normalize(g); }
+            if (dot(g, g) > 1e-12) {
+                return NormalDebugResult(normalize(g), brick_samples, analytic_sdf_evals);
+            }
         } else {
             let h = s_l * 0.95;
             let d1 = sample_level_or_exact_dbg(kind, idx, hit_level, p + k1 * h, s_l);
             let d2 = sample_level_or_exact_dbg(kind, idx, hit_level, p + k2 * h, s_l);
             let d3 = sample_level_or_exact_dbg(kind, idx, hit_level, p + k3 * h, s_l);
             let d4 = sample_level_or_exact_dbg(kind, idx, hit_level, p + k4 * h, s_l);
-            let g = k1 * d1 + k2 * d2 + k3 * d3 + k4 * d4;
-            if (dot(g, g) > 1e-12) { return normalize(g); }
+            analytic_sdf_evals = analytic_sdf_evals + u32(d1.y + d2.y + d3.y + d4.y);
+            brick_samples = brick_samples + 4u - u32(d1.y + d2.y + d3.y + d4.y);
+            let g = k1 * d1.x + k2 * d2.x + k3 * d3.x + k4 * d4.x;
+            if (dot(g, g) > 1e-12) {
+                return NormalDebugResult(normalize(g), brick_samples, analytic_sdf_evals);
+            }
         }
     }
 
@@ -395,10 +423,14 @@ fn estimate_normal_dbg(
     let d2 = eval_target_body_dbg(kind, idx, p + k2 * eps, voxel_spacing);
     let d3 = eval_target_body_dbg(kind, idx, p + k3 * eps, voxel_spacing);
     let d4 = eval_target_body_dbg(kind, idx, p + k4 * eps, voxel_spacing);
-    return safe_normalize_or_dbg(k1 * d1 + k2 * d2 + k3 * d3 + k4 * d4, radial_fb);
+    return NormalDebugResult(
+        safe_normalize_or_dbg(k1 * d1 + k2 * d2 + k3 * d3 + k4 * d4, radial_fb),
+        brick_samples,
+        analytic_sdf_evals + 4u,
+    );
 }
 
-/// Returns vec2(shadow_factor, steps_taken).
+/// Returns vec4(shadow_factor, steps_taken, brick_samples, analytic_sdf_evals).
 fn trace_shadow_dbg(
     origin: vec3<f32>,
     light_dir: vec3<f32>,
@@ -408,29 +440,31 @@ fn trace_shadow_dbg(
     base_eps: f32,
     occ_lo: u32,
     occ_hi: u32,
-) -> vec2<f32> {
+) -> vec4<f32> {
     for (var i: u32 = 0u; i < frame.counts.y; i = i + 1u) {
         if (self_kind == 1u && i == self_idx) { continue; }
         let b = planets[i];
         let hit = ray_sphere_intersect(b.rel_pos_radius.xyz - origin, b.rel_pos_radius.w, light_dir);
-        if (hit.y > 0.0 && hit.x < star_dist) { return vec2<f32>(0.03, 1.0); }
+        if (hit.y > 0.0 && hit.x < star_dist) { return vec4<f32>(0.03, 1.0, 0.0, 0.0); }
     }
     for (var i: u32 = 0u; i < frame.counts.z; i = i + 1u) {
         if (self_kind == 2u && i == self_idx) { continue; }
         let b = moons[i];
         let hit = ray_sphere_intersect(b.rel_pos_radius.xyz - origin, b.rel_pos_radius.w, light_dir);
-        if (hit.y > 0.0 && hit.x < star_dist) { return vec2<f32>(0.03, 1.0); }
+        if (hit.y > 0.0 && hit.x < star_dist) { return vec4<f32>(0.03, 1.0, 0.0, 0.0); }
     }
 
     let shadow_fade = 1.0 - smoothstep(140.0, 260.0, base_eps);
     if (shadow_fade <= 0.001) {
-        return vec2<f32>(1.0, 0.0);
+        return vec4<f32>(1.0, 0.0, 0.0, 0.0);
     }
 
     var shade: f32 = 1.0;
     var t: f32 = max(base_eps * 6.0, 0.015);
     let max_t = min(star_dist, max(base_eps * 180.0, 2000.0));
     var steps_done: u32 = 0u;
+    var brick_samples: u32 = 0u;
+    var analytic_sdf_evals: u32 = 0u;
 
     for (var step: u32 = 0u; step < 12u; step = step + 1u) {
         if (t > max_t) { break; }
@@ -457,10 +491,11 @@ fn trace_shadow_dbg(
                     if (ptr >= GPU_CELL_BRICK_OFFSET) {
                         let local_frac = (rel - vec3<f32>(cell) * b_l) / b_l;
                         d = sample_brick_sdf(ptr - GPU_CELL_BRICK_OFFSET, local_frac, s_l);
+                        brick_samples = brick_samples + 1u;
                         handled = true;
                         break;
                     } else if (ptr == GPU_CELL_SOLID) {
-                        return vec2<f32>(mix(1.0, 0.04, shadow_fade), f32(steps_done));
+                        return vec4<f32>(mix(1.0, 0.04, shadow_fade), f32(steps_done), f32(brick_samples), f32(analytic_sdf_evals));
                     } else if (ptr == GPU_CELL_EMPTY) {
                         let local_in_cell = rel - vec3<f32>(cell) * b_l;
                         let step_exit = cell_exit_distance(local_in_cell, light_dir, b_l);
@@ -475,32 +510,35 @@ fn trace_shadow_dbg(
         }
         if (!handled) {
             d = eval_target_body_dbg(self_kind, self_idx, p, sample_s);
+            analytic_sdf_evals = analytic_sdf_evals + 1u;
         } else if (d > 1e20) {
             continue;
         }
         if (d < 0.0) {
-            return vec2<f32>(mix(1.0, 0.04, shadow_fade), f32(steps_done));
+            return vec4<f32>(mix(1.0, 0.04, shadow_fade), f32(steps_done), f32(brick_samples), f32(analytic_sdf_evals));
         }
         shade = min(shade, clamp(8.0 * d / t, 0.04, 1.0));
         t = t + max(d * 0.72, base_eps * 2.5);
     }
 
-    return vec2<f32>(mix(1.0, shade, shadow_fade), f32(steps_done));
+    return vec4<f32>(mix(1.0, shade, shadow_fade), f32(steps_done), f32(brick_samples), f32(analytic_sdf_evals));
 }
 
-fn compute_sdf_ao_dbg(kind: u32, idx: u32, p: vec3<f32>, n: vec3<f32>, scale: f32) -> f32 {
+fn compute_sdf_ao_dbg(kind: u32, idx: u32, p: vec3<f32>, n: vec3<f32>, scale: f32) -> vec2<f32> {
     let ao_fade = 1.0 - smoothstep(110.0, 210.0, scale);
-    if (ao_fade <= 0.001) { return 1.0; }
+    if (ao_fade <= 0.001) { return vec2<f32>(1.0, 0.0); }
     var occ: f32 = 0.0;
     var weight: f32 = 0.55;
     let h_base = max(scale * 2.5, 0.004);
+    var samples: u32 = 0u;
     for (var i: u32 = 1u; i <= 3u; i = i + 1u) {
         let h = h_base * f32(i * i);
         let d = eval_target_body_dbg(kind, idx, p + n * h, max(scale, h * 0.25));
+        samples = samples + 1u;
         occ = occ + weight * max(0.0, (h - d) / h);
         weight = weight * 0.55;
     }
-    return mix(1.0, clamp(1.0 - occ * 0.85, 0.15, 1.0), ao_fade);
+    return vec2<f32>(mix(1.0, clamp(1.0 - occ * 0.85, 0.15, 1.0), ao_fade), f32(samples));
 }
 
 fn apply_atmosphere_body_dbg(
@@ -776,6 +814,18 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             probe_out.sdf_exact = d_val;
             probe_out.brick_uvw = vec3<f32>(0.0);
             probe_out.octaves_evaluated = 0u;
+            probe_out.body_bounds_hits = 0u;
+            probe_out.primary_brick_samples = 0u;
+            probe_out.primary_full_sdf_evals = 0u;
+            probe_out.primary_terrain_sdf_evals = 0u;
+            probe_out.normal_brick_samples = 0u;
+            probe_out.normal_analytic_sdf_evals = 0u;
+            probe_out.shadow_rays = 0u;
+            probe_out.shadow_brick_samples = 0u;
+            probe_out.shadow_analytic_sdf_evals = 0u;
+            probe_out.ao_sdf_samples = 0u;
+            probe_out.primary_cost = 0u;
+            probe_out.exit_flags = 0u;
         }
         return vec4<f32>(col, 1.0);
     }
@@ -805,6 +855,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var target_idx: u32 = 0u;
     var t_enter: f32 = 1e30;
     var t_exit: f32 = -1.0;
+    var body_bounds_hits: u32 = 0u;
 
     for (var i: u32 = 0u; i < frame.counts.y; i = i + 1u) {
         let b = planets[i];
@@ -813,6 +864,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let bound_r = b.rel_pos_radius.w + b.cam_frac_1m.w * 1.05 + 16.0;
         let hit = ray_sphere_intersect(b.rel_pos_radius.xyz, bound_r, rd);
         if (hit.y > 0.0) {
+            body_bounds_hits = body_bounds_hits + 1u;
             let t0 = max(0.0, hit.x);
             if (t0 < t_enter) {
                 t_enter = t0;
@@ -829,6 +881,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let bound_r = b.rel_pos_radius.w + b.cam_frac_1m.w * 1.05 + 16.0;
         let hit = ray_sphere_intersect(b.rel_pos_radius.xyz, bound_r, rd);
         if (hit.y > 0.0) {
+            body_bounds_hits = body_bounds_hits + 1u;
             let t0 = max(0.0, hit.x);
             if (t0 < t_enter) {
                 t_enter = t0;
@@ -854,6 +907,17 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var shadow_steps: u32 = 0u;
     var dda_skips: u32 = 0u;
     var bitmask_jumps: u32 = 0u;
+    var primary_brick_samples: u32 = 0u;
+    var primary_full_sdf_evals: u32 = 0u;
+    var primary_terrain_sdf_evals: u32 = 0u;
+    var normal_brick_samples: u32 = 0u;
+    var normal_analytic_sdf_evals: u32 = 0u;
+    var shadow_rays: u32 = 0u;
+    var shadow_brick_samples: u32 = 0u;
+    var shadow_analytic_sdf_evals: u32 = 0u;
+    var ao_sdf_samples: u32 = 0u;
+    var primary_cost: u32 = 0u;
+    var exit_flags: u32 = 0u; // bit 0 = cost budget; bit 1 = outer iteration cap
     var prev_level: u32 = CLIPMAP_LEVELS;
 
     if (target_kind != 0u && t_enter < nearest_star_t && (allow_bricks || allow_analytical)) {
@@ -876,7 +940,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         var air_clearance: f32 = 0.0;
 
         for (var iter: u32 = 0u; iter < 300u; iter = iter + 1u) {
-            if (cost >= 720u || t > t_exit || t > nearest_star_t) { break; }
+            if (cost >= 720u) {
+                exit_flags = exit_flags | 1u;
+                break;
+            }
+            if (t > t_exit || t > nearest_star_t) { break; }
             primary_steps = primary_steps + 1u;
 
             let p = rd * t;
@@ -962,6 +1030,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                             let brick_idx = ptr - GPU_CELL_BRICK_OFFSET;
                             let local_frac = (rel - vec3<f32>(cell) * b_l) / b_l;
                             let d = sample_brick_sdf(brick_idx, local_frac, s_l);
+                            primary_brick_samples = primary_brick_samples + 1u;
                             if (debug.forced_level < 0 && t < 6.0 && target_voxel < 0.011 && d < 0.13 && target_body.biome_params.y > 0.05 && cost < 180u) {
                                 break;
                             }
@@ -1022,9 +1091,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                     if (cost >= 260u) {
                         cost = cost + 3u;
                         d = eval_target_terrain_only_dbg(target_kind, target_idx, p, eval_voxel);
+                        primary_terrain_sdf_evals = primary_terrain_sdf_evals + 1u;
                     } else {
                         cost = cost + 6u;
                         d = eval_body_sdf_dbg(target_body, p, eval_voxel).x;
+                        primary_full_sdf_evals = primary_full_sdf_evals + 1u;
                     }
                     if (d < eps) {
                         var th = max(0.0, t + min(d, 0.0) * 0.55);
@@ -1038,6 +1109,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                                 let frac = clamp(da / max(da - db, 1e-6), 0.15, 0.85);
                                 let tm = mix(ta, tb, frac);
                                 let dm = eval_body_sdf_dbg(target_body, rd * tm, max(0.001, tm * pixel_angle)).x;
+                                primary_full_sdf_evals = primary_full_sdf_evals + 1u;
                                 th = tm;
                                 if (abs(dm) <= eps * 0.5) {
                                     break;
@@ -1081,6 +1153,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             }
         }
 
+        primary_cost = cost;
+        if (primary_steps >= 300u && !hit_surface && (exit_flags & 1u) == 0u) {
+            exit_flags = exit_flags | 2u;
+        }
+
         if (!hit_surface && min_d < min_eps * 3.5) {
             hit_surface = true;
             hit_tier = min_tier;
@@ -1107,6 +1184,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         else if (debug.mode == 7u) { col = turbo_heatmap(f32(bitmask_jumps) / min(debug.heatmap_max, 16.0)); }
         else if (debug.mode == 8u) { col = n * 0.5 + 0.5; }
         else if (debug.mode == 13u) { col = s.color_lum.rgb; }
+        else if (debug.mode == 24u) { col = turbo_heatmap(0.0); }
+        else if (debug.mode == 25u) { col = turbo_heatmap(0.0); }
+        else if (debug.mode == 26u) { col = turbo_heatmap(0.0); }
 
         if (is_probe) {
             probe_out.hit_tier = 2u;
@@ -1123,6 +1203,18 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             probe_out.sdf_exact = 0.0;
             probe_out.brick_uvw = vec3<f32>(0.0);
             probe_out.octaves_evaluated = 0u;
+            probe_out.body_bounds_hits = body_bounds_hits;
+            probe_out.primary_brick_samples = primary_brick_samples;
+            probe_out.primary_full_sdf_evals = primary_full_sdf_evals;
+            probe_out.primary_terrain_sdf_evals = primary_terrain_sdf_evals;
+            probe_out.normal_brick_samples = normal_brick_samples;
+            probe_out.normal_analytic_sdf_evals = normal_analytic_sdf_evals;
+            probe_out.shadow_rays = shadow_rays;
+            probe_out.shadow_brick_samples = shadow_brick_samples;
+            probe_out.shadow_analytic_sdf_evals = shadow_analytic_sdf_evals;
+            probe_out.ao_sdf_samples = ao_sdf_samples;
+            probe_out.primary_cost = primary_cost;
+            probe_out.exit_flags = exit_flags;
         }
         return vec4<f32>(col, 1.0);
     }
@@ -1136,7 +1228,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         var body: BodyGpu;
         if (target_kind == 1u) { body = planets[target_idx]; } else { body = moons[target_idx]; }
 
-        let normal = estimate_normal_dbg(target_kind, target_idx, hit_p, hit_voxel, hit_brick_idx, hit_level);
+        let normal_result = estimate_normal_dbg(target_kind, target_idx, hit_p, hit_voxel, hit_brick_idx, hit_level);
+        let normal = normal_result.normal;
+        normal_brick_samples = normal_result.brick_samples;
+        normal_analytic_sdf_evals = normal_result.analytic_sdf_evals;
         let mat = evaluate_body_material(body, hit_p, normal, hit_voxel, t_hit);
         let albedo = mat.albedo;
 
@@ -1157,7 +1252,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         var ao: f32 = 1.0;
 
         if (need_lighting) {
-            ao = compute_sdf_ao_dbg(target_kind, target_idx, hit_p, normal, hit_voxel);
+            let ao_result = compute_sdf_ao_dbg(target_kind, target_idx, hit_p, normal, hit_voxel);
+            ao = ao_result.x;
+            ao_sdf_samples = u32(ao_result.y);
             let star_count = min(frame.counts.x, 2u);
             for (var si: u32 = 0u; si < star_count; si = si + 1u) {
                 let s = stars[si];
@@ -1166,8 +1263,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 let light_dir = to_star / star_dist;
                 let ndotl = max(dot(normal, light_dir), 0.0);
 
-                var sh_res = vec2<f32>(1.0, 0.0);
+                var sh_res = vec4<f32>(1.0, 0.0, 0.0, 0.0);
                 if (ndotl > 0.015) {
+                    shadow_rays = shadow_rays + 1u;
                     sh_res = trace_shadow_dbg(
                         hit_p + normal * max(hit_voxel * 4.0, 0.0015),
                         light_dir,
@@ -1180,6 +1278,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                     );
                 }
                 shadow_steps = shadow_steps + u32(sh_res.y);
+                shadow_brick_samples = shadow_brick_samples + u32(sh_res.z);
+                shadow_analytic_sdf_evals = shadow_analytic_sdf_evals + u32(sh_res.w);
                 if (si == 0u) { primary_shadow = sh_res.x; }
 
                 let half_vec = normalize(light_dir - rd);
@@ -1191,7 +1291,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             }
         }
 
-        // Dispatch full-screen view mode (0..17, debug_spec.md §2)
+        // Dispatch full-screen view mode (0..26, debug_spec.md §2)
         if (debug.mode == 0u || debug.mode == 17u) {
             let ambient = albedo * vec3<f32>(0.022, 0.026, 0.036) * ao;
             out_col = apply_atmosphere_body_dbg(direct_lit + ambient, rd, t_hit, true, body);
@@ -1214,6 +1314,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             out_col = turbo_heatmap(f32(dda_skips) / debug.heatmap_max);
         } else if (debug.mode == 7u) {
             out_col = turbo_heatmap(f32(bitmask_jumps) / min(debug.heatmap_max, 12.0));
+        } else if (debug.mode == 24u) {
+            out_col = turbo_heatmap(f32(primary_brick_samples) / debug.heatmap_max);
+        } else if (debug.mode == 25u) {
+            out_col = turbo_heatmap(f32(primary_full_sdf_evals) / debug.heatmap_max);
+        } else if (debug.mode == 26u) {
+            out_col = turbo_heatmap(f32(primary_terrain_sdf_evals) / debug.heatmap_max);
         } else if (debug.mode == 8u) {
             out_col = normal * 0.5 + 0.5;
         } else if (debug.mode == 9u) {
@@ -1492,6 +1598,18 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             probe_out.sdf_exact = exact_info.x;
             probe_out.brick_uvw = hit_brick_uvw;
             probe_out.octaves_evaluated = u32(exact_info.y);
+            probe_out.body_bounds_hits = body_bounds_hits;
+            probe_out.primary_brick_samples = primary_brick_samples;
+            probe_out.primary_full_sdf_evals = primary_full_sdf_evals;
+            probe_out.primary_terrain_sdf_evals = primary_terrain_sdf_evals;
+            probe_out.normal_brick_samples = normal_brick_samples;
+            probe_out.normal_analytic_sdf_evals = normal_analytic_sdf_evals;
+            probe_out.shadow_rays = shadow_rays;
+            probe_out.shadow_brick_samples = shadow_brick_samples;
+            probe_out.shadow_analytic_sdf_evals = shadow_analytic_sdf_evals;
+            probe_out.ao_sdf_samples = ao_sdf_samples;
+            probe_out.primary_cost = primary_cost;
+            probe_out.exit_flags = exit_flags;
         }
     } else {
         // Miss / Vacuum view modes
@@ -1522,6 +1640,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             out_col = turbo_heatmap(f32(dda_skips) / debug.heatmap_max);
         } else if (debug.mode == 7u) {
             out_col = turbo_heatmap(f32(bitmask_jumps) / min(debug.heatmap_max, 12.0));
+        } else if (debug.mode == 24u) {
+            out_col = turbo_heatmap(f32(primary_brick_samples) / debug.heatmap_max);
+        } else if (debug.mode == 25u) {
+            out_col = turbo_heatmap(f32(primary_full_sdf_evals) / debug.heatmap_max);
+        } else if (debug.mode == 26u) {
+            out_col = turbo_heatmap(f32(primary_terrain_sdf_evals) / debug.heatmap_max);
         } else {
             out_col = vec3<f32>(0.02, 0.03, 0.05);
         }
@@ -1541,6 +1665,18 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             probe_out.sdf_exact = 0.0;
             probe_out.brick_uvw = vec3<f32>(0.0);
             probe_out.octaves_evaluated = 0u;
+            probe_out.body_bounds_hits = body_bounds_hits;
+            probe_out.primary_brick_samples = primary_brick_samples;
+            probe_out.primary_full_sdf_evals = primary_full_sdf_evals;
+            probe_out.primary_terrain_sdf_evals = primary_terrain_sdf_evals;
+            probe_out.normal_brick_samples = 0u;
+            probe_out.normal_analytic_sdf_evals = 0u;
+            probe_out.shadow_rays = 0u;
+            probe_out.shadow_brick_samples = 0u;
+            probe_out.shadow_analytic_sdf_evals = 0u;
+            probe_out.ao_sdf_samples = 0u;
+            probe_out.primary_cost = primary_cost;
+            probe_out.exit_flags = exit_flags;
         }
     }
 

@@ -156,10 +156,11 @@ Enforce these automated gates before accepting an optimization:
    * `nan_pixels > 0` or `solid_color_frames > 0` (catches black-screen/TDR/terrain disappearance).
    * `flicker_spikes > 0` (consecutive frame delta exceeds scenario threshold without a scripted camera cut).
    * `gpu_total_ms.p99` regression `> 10%` on any scenario, even if `avg` or `p50` improved.
-2. **Perceptual diff escalation:**
+2. **Raymarch workload diagnostics:** Use the brick-sample, full-SDF, and terrain-only-SDF heatmaps plus click-to-probe counters to locate expensive work. These are counts from the debug shader, not timings; validate suspected bottlenecks with repeated production-path GPU timings.
+3. **Perceptual diff escalation:**
    * `diff_mean < 0.02` and `diff_max < 0.05` (via FLIP or YIQ/SSIM): auto-pass visual check.
    * Above threshold: inspect `contact_sheet.png` (side-by-side with golden) + `diff_heatmap.png` to distinguish intentional quality improvements from regressions (missing bricks, horizon cutouts, seam cracks).
-3. **Immutable baselines:** Golden reference PNGs live in a read-only directory (`golden_refs/`) outside automatic AI writes; only explicit milestone commits update them.
+4. **Immutable baselines:** Golden reference PNGs live in a read-only directory (`golden_refs/`) outside automatic AI writes; only explicit milestone commits update them.
 
 ---
 
@@ -218,7 +219,7 @@ Map changed repository paths to preset debug profiles so local/Colab runs stay f
 | Changed Area | Profile | Views Included |
 | --- | --- | --- |
 | `src/clipmap.rs`, `src/state.rs`, `bake_brick.wgsl` | `clipmap` | `mode_1_lod_level`, `mode_2_pixel_ratio`, `mode_3_tier_split`, `ovl_clipmap_grid`, `mode_10_brick_error` |
-| `src/shaders/raymarch.wgsl`, `sdf.wgsl` | `raymarch` | `mode_4_primary_steps`, `mode_6_dda_skips`, `mode_8_normals`, `mode_15_shadows`, `mode_13_albedo` |
+| `src/shaders/raymarch.wgsl`, `src/shaders/raymarch_debug.wgsl`, `sdf.wgsl` | `raymarch` | `mode_4_primary_steps`, `mode_6_dda_skips`, `mode_8_normals`, `mode_15_shadows`, `mode_13_albedo`, `mode_24_brick_samples`, `mode_25_primary_full_sdf`, `mode_26_primary_terrain_sdf` |
 | `src/shaders/subpixel.wgsl`, `src/renderer.rs` | `post` | `mode_3_tier_split`, `mode_17_hdr_luma` (Mode 17 HDR Luminance) |
 | Milestone / visual diff failure | `all` | Full matrix across all affected scenarios |
 
