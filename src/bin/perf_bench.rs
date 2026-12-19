@@ -7,6 +7,7 @@
 //!
 //! Compiled ONLY with `--features native_bench` — zero impact on `wasm32` production builds.
 
+use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
@@ -112,6 +113,8 @@ struct CliArgs {
     debug_views: DebugViewSelection,
     debug_moments: u32,
     update_golden: bool,
+    anomaly_seq: bool,
+    anomaly_window: usize,
 }
 
 fn parse_args() -> Result<CliArgs, String> {
@@ -129,6 +132,8 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut debug_views = DebugViewSelection::Auto;
     let mut debug_moments = 3u32;
     let mut update_golden = false;
+    let mut anomaly_seq = false;
+    let mut anomaly_window = 5usize;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -150,6 +155,8 @@ fn parse_args() -> Result<CliArgs, String> {
                        --debug-views <spec>   auto | all | profile:<name> | comma-separated IDs\n\
                        --debug-moments <u32>  Frozen moments per scenario in Pass 3 (default: 3)\n\
                        --update-golden        Save captured contact_sheet / debug_matrix into --golden\n\
+                       --anomaly-seq          Save frame sequences + temporal anomaly grids for optical-flow analysis\n\
+                       --anomaly-window <u32> Rolling frame window for temporal max-min pooling (3-5, default: 5)\n\
                        --out <path>           Perf JSON output (default: perf_results/latest.json)\n\
                        --tag <name>           Also save perf snapshot to perf_results/<name>.json\n\
                        --compare <path>       Compare perf results against a baseline JSON\n"
@@ -241,6 +248,16 @@ fn parse_args() -> Result<CliArgs, String> {
             "--update-golden" => {
                 update_golden = true;
             }
+            "--anomaly-seq" => {
+                anomaly_seq = true;
+            }
+            "--anomaly-window" => {
+                let v = args.next().ok_or("--anomaly-window requires a value")?;
+                anomaly_window = v
+                    .parse::<usize>()
+                    .map_err(|_| format!("Invalid --anomaly-window: {v}"))?
+                    .clamp(3, 5);
+            }
             "--out" => {
                 let v = args.next().ok_or("--out requires a value")?;
                 perf_out_path = PathBuf::from(v);
@@ -294,6 +311,8 @@ fn parse_args() -> Result<CliArgs, String> {
         debug_views,
         debug_moments,
         update_golden,
+        anomaly_seq,
+        anomaly_window,
     })
 }
 
@@ -366,6 +385,11 @@ struct UnifiedVisualBlock {
     flicker_spikes: u32,
     contact_sheet: String,
     diff_heatmap: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    anomaly_grid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    anomaly_seq_dir: Option<String>,
+    anomaly_seq_frames: usize,
 }
 
 #[derive(Serialize)]
@@ -724,6 +748,158 @@ fn turbo_rgb(t: f32) -> [u8; 3] {
     ]
 }
 
+fn inferno_rgb(t: f32) -> [u8; 3] {
+    let t = t.clamp(0.0, 1.0);
+    let stops = [
+        [0.0, 0.0, 4.0],
+        [87.0, 16.0, 110.0],
+        [188.0, 55.0, 84.0],
+        [249.0, 142.0, 9.0],
+        [252.0, 255.0, 164.0],
+    ];
+    let pos = t * 4.0;
+    let idx = (pos.floor() as usize).min(3);
+    let f = pos - idx as f32;
+    [
+        (stops[idx][0] + (stops[idx + 1][0] - stops[idx][0]) * f) as u8,
+        (stops[idx][1] + (stops[idx + 1][1] - stops[idx][1]) * f) as u8,
+        (stops[idx][2] + (stops[idx + 1][2] - stops[idx][2]) * f) as u8,
+    ]
+}
+
+fn diverging_signed_rgb(signed: f32) -> [u8; 3] {
+    // -1.0 = blue (brightness dip / pop-out), 0.0 = neutral gray, +1.0 = red (flash / pop-in)
+    let s = signed.clamp(-1.0, 1.0);
+    if s >= 0.0 {
+        [
+            (128.0 + 127.0 * s) as u8,
+            (128.0 * (1.0 - 0.85 * s)) as u8,
+            (128.0 * (1.0 - 0.85 * s)) as u8,
+        ]
+    } else {
+        let a = -s;
+        [
+            (128.0 * (1.0 - 0.85 * a)) as u8,
+            (128.0 * (1.0 - 0.45 * a)) as u8,
+            (128.0 + 127.0 * a) as u8,
+        ]
+    }
+}
+
+fn luma_u8(r: u8, g: u8, b: u8) -> f32 {
+    (0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32) / 255.0
+}
+
+fn resize_rgba_nearest(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
+    let mut out = vec![0u8; (dw * dh * 4) as usize];
+    for y in 0..dh {
+        let sy = ((y as f32 * sh as f32) / dh as f32) as u32;
+        let sy = sy.min(sh.saturating_sub(1));
+        for x in 0..dw {
+            let sx = ((x as f32 * sw as f32) / dw as f32) as u32;
+            let sx = sx.min(sw.saturating_sub(1));
+            let si = ((sy * sw + sx) * 4) as usize;
+            let di = ((y * dw + x) * 4) as usize;
+            out[di..di + 4].copy_from_slice(&src[si..si + 4]);
+        }
+    }
+    out
+}
+
+fn blit_tile_cpu(dst: &mut [u8], dw: u32, tile: &[u8], tw: u32, th: u32, ox: u32, oy: u32) {
+    for y in 0..th {
+        let si = (y * tw * 4) as usize;
+        let di = (((oy + y) * dw + ox) * 4) as usize;
+        let row_bytes = (tw * 4) as usize;
+        dst[di..di + row_bytes].copy_from_slice(&tile[si..si + row_bytes]);
+    }
+}
+
+/// Generates pure-Rust temporal anomaly diagnostic images from a rolling 3..5 frame window:
+///   - `temporal_rgb.png`       (N-1 in R, N in G, N+1 in B)
+///   - `temporal_range.png`     (max - min pooling mapped with Inferno)
+///   - `signed_diff.png`        (Frame_N - Frame_{N-1} diverging blue/gray/red)
+///   - `anomaly_grid_2x2.png`   ([Prev | Curr] / [Signed Diff | Range Heatmap])
+fn emit_rust_temporal_anomaly_pack(
+    sc_dir: &Path,
+    window: &VecDeque<(u32, Vec<u8>)>,
+    w: u32,
+    h: u32,
+    tag: &str,
+) -> Result<String, String> {
+    if window.len() < 3 {
+        return Err("Need at least 3 frames for temporal anomaly pack".to_string());
+    }
+    let count = (w * h) as usize;
+    let mid = window.len() / 2;
+    let prev = &window[mid - 1].1;
+    let curr = &window[mid].1;
+    let next = &window[mid + 1].1;
+
+    let mut temporal_rgb = vec![0u8; count * 4];
+    let mut range_heat = vec![0u8; count * 4];
+    let mut signed_diff = vec![0u8; count * 4];
+
+    for i in 0..count {
+        let p = i * 4;
+        // 1. Temporal RGB packing (clean static regions stay neutral gray; spikes pop in pure R/G/B)
+        temporal_rgb[p] = ((luma_u8(prev[p], prev[p + 1], prev[p + 2])) * 255.0) as u8;
+        temporal_rgb[p + 1] = ((luma_u8(curr[p], curr[p + 1], curr[p + 2])) * 255.0) as u8;
+        temporal_rgb[p + 2] = ((luma_u8(next[p], next[p + 1], next[p + 2])) * 255.0) as u8;
+        temporal_rgb[p + 3] = 255;
+
+        // 2. Temporal max-min pooling across the entire rolling window
+        let mut lo = 1.0f32;
+        let mut hi = 0.0f32;
+        for (_, frame) in window {
+            let l = luma_u8(frame[p], frame[p + 1], frame[p + 2]);
+            lo = lo.min(l);
+            hi = hi.max(l);
+        }
+        let rng = ((hi - lo) * 2.5).clamp(0.0, 1.0);
+        let ir = inferno_rgb(rng);
+        range_heat[p] = ir[0];
+        range_heat[p + 1] = ir[1];
+        range_heat[p + 2] = ir[2];
+        range_heat[p + 3] = 255;
+
+        // 3. Signed difference map (diverging blue ↔ gray ↔ red)
+        let s = (luma_u8(curr[p], curr[p + 1], curr[p + 2])
+            - luma_u8(prev[p], prev[p + 1], prev[p + 2]))
+            * 3.0;
+        let sr = diverging_signed_rgb(s);
+        signed_diff[p] = sr[0];
+        signed_diff[p + 1] = sr[1];
+        signed_diff[p + 2] = sr[2];
+        signed_diff[p + 3] = 255;
+    }
+
+    save_png_rgba8(&sc_dir.join(format!("temporal_rgb_{tag}.png")), w, h, &temporal_rgb)?;
+    save_png_rgba8(&sc_dir.join(format!("temporal_range_{tag}.png")), w, h, &range_heat)?;
+    save_png_rgba8(&sc_dir.join(format!("signed_diff_{tag}.png")), w, h, &signed_diff)?;
+
+    // 4. Composite 2x2 diagnostic grid
+    let gw = TILE_W * 2;
+    let gh = TILE_H * 2;
+    let mut grid = vec![0u8; (gw * gh * 4) as usize];
+    let t_prev = resize_rgba_nearest(prev, w, h, TILE_W, TILE_H);
+    let t_curr = resize_rgba_nearest(curr, w, h, TILE_W, TILE_H);
+    let t_sign = resize_rgba_nearest(&signed_diff, w, h, TILE_W, TILE_H);
+    let t_rng = resize_rgba_nearest(&range_heat, w, h, TILE_W, TILE_H);
+    blit_tile_cpu(&mut grid, gw, &t_prev, TILE_W, TILE_H, 0, 0);
+    blit_tile_cpu(&mut grid, gw, &t_curr, TILE_W, TILE_H, TILE_W, 0);
+    blit_tile_cpu(&mut grid, gw, &t_sign, TILE_W, TILE_H, 0, TILE_H);
+    blit_tile_cpu(&mut grid, gw, &t_rng, TILE_W, TILE_H, TILE_W, TILE_H);
+    stamp_label(&mut grid, gw, gh, 4, 4, &format!("PREV T{:03}", window[mid - 1].0));
+    stamp_label(&mut grid, gw, gh, TILE_W + 4, 4, &format!("CURR T{:03}", window[mid].0));
+    stamp_label(&mut grid, gw, gh, 4, TILE_H + 4, "SIGNED DIFF");
+    stamp_label(&mut grid, gw, gh, TILE_W + 4, TILE_H + 4, "RANGE INFERNO");
+
+    let rel = format!("anomaly_grid_2x2_{tag}.png");
+    save_png_rgba8(&sc_dir.join(&rel), gw, gh, &grid)?;
+    Ok(rel)
+}
+
 fn compare_images_and_heatmap(
     curr: &[u8],
     golden: &[u8],
@@ -941,13 +1117,21 @@ fn run_visual_pass(
     let mut temporal_delta_max = 0.0f32;
     let mut flicker_spikes = 0u32;
     let mut solid_color_frames = 0u32;
-
+    let mut anomaly_window_buf: VecDeque<(u32, Vec<u8>)> = VecDeque::with_capacity(args.anomaly_window);
+    let mut anomaly_grid_rel: Option<String> = None;
+    let mut anomaly_seq_frames = 0usize;
     let sc_dir = args.output_dir.join(sc.slug());
     fs::create_dir_all(&sc_dir).map_err(|e| format!("Failed creating {}: {e}", sc_dir.display()))?;
+    let seq_dir = sc_dir.join("seq");
+    if args.anomaly_seq {
+        fs::create_dir_all(&seq_dir)
+            .map_err(|e| format!("Failed creating {}: {e}", seq_dir.display()))?;
+    }
 
     for tick in 0..total {
         if sc.is_segment_cut_tick(tick) {
             has_prev = false;
+            anomaly_window_buf.clear();
             clipmap.reset_all();
         }
         sc.step_scenario(tick, fixed_dt, &mut state, &mut input, system);
@@ -977,6 +1161,18 @@ fn run_visual_pass(
             if stats.solid_color {
                 solid_color_frames += 1;
             }
+            let mut captured_rgba: Option<Vec<u8>> = None;
+            if args.anomaly_seq {
+                let rgba = renderer.capture_frame_rgba8()?;
+                let seq_path = seq_dir.join(format!("frame_{tick:03}.png"));
+                let _ = save_png_rgba8(&seq_path, args.width, args.height, &rgba);
+                anomaly_seq_frames += 1;
+                if anomaly_window_buf.len() >= args.anomaly_window {
+                    anomaly_window_buf.pop_front();
+                }
+                anomaly_window_buf.push_back((tick, rgba.clone()));
+                captured_rgba = Some(rgba);
+            }
             if has_prev {
                 let d = stats.mean_delta;
                 if d > temporal_delta_max {
@@ -994,9 +1190,23 @@ fn run_visual_pass(
                 };
                 if d > flicker_thresh {
                     flicker_spikes += 1;
-                    let rgba = renderer.capture_frame_rgba8()?;
+                    let rgba = match captured_rgba {
+                        Some(buf) => buf,
+                        None => renderer.capture_frame_rgba8()?,
+                    };
                     let anom_path = sc_dir.join(format!("temporal_anomaly_{tick:03}.png"));
                     let _ = save_png_rgba8(&anom_path, args.width, args.height, &rgba);
+                    if anomaly_window_buf.len() >= 3 && anomaly_grid_rel.is_none() {
+                        if let Ok(rel) = emit_rust_temporal_anomaly_pack(
+                            &sc_dir,
+                            &anomaly_window_buf,
+                            args.width,
+                            args.height,
+                            &format!("t{tick:03}"),
+                        ) {
+                            anomaly_grid_rel = Some(format!("{}/{rel}", sc.slug()));
+                        }
+                    }
                 }
             }
             if let Some(tile_idx) = keyframes.iter().position(|&t| t == tick) {
@@ -1006,6 +1216,18 @@ fn run_visual_pass(
                 stamped_tiles.push((col, row, format!("T{tick:03}")));
             }
             has_prev = true;
+        }
+    }
+
+    if args.anomaly_seq && anomaly_grid_rel.is_none() && anomaly_window_buf.len() >= 3 {
+        if let Ok(rel) = emit_rust_temporal_anomaly_pack(
+            &sc_dir,
+            &anomaly_window_buf,
+            args.width,
+            args.height,
+            "latest",
+        ) {
+            anomaly_grid_rel = Some(format!("{}/{rel}", sc.slug()));
         }
     }
 
@@ -1063,6 +1285,13 @@ fn run_visual_pass(
         flicker_spikes,
         contact_sheet: rel_sheet,
         diff_heatmap,
+        anomaly_grid: anomaly_grid_rel,
+        anomaly_seq_dir: if args.anomaly_seq {
+            Some(format!("{}/seq", sc.slug()))
+        } else {
+            None
+        },
+        anomaly_seq_frames,
     })
 }
 

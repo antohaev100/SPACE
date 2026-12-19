@@ -235,6 +235,24 @@ def execute_run(do_pull: bool, do_build: bool, bench_args: list[str]) -> dict:
         bin_path = REPO_DIR / "target" / "bench-native" / "perf_bench"
         rc, out, err = run_cmd([str(bin_path), *bench_args], env, timeout_sec=600)
 
+        # Optional Python optical-flow & perceptual anomaly pass (OpenCV DIS/Farneback or GPU RAFT + LPIPS)
+        if "--anomaly-seq" in bench_args and ARTIFACTS_DIR.is_dir():
+            analyzer = REPO_DIR / "tools" / "anomaly_analyzer.py"
+            if analyzer.is_file():
+                try:
+                    a_cmd = [sys.executable, str(analyzer), str(ARTIFACTS_DIR), "--flow", "dis", "--colormap", "inferno"]
+                    if os.environ.get("SPACE_ANOMALY_FLOW") in ("dis", "farneback", "raft"):
+                        a_cmd[4] = os.environ["SPACE_ANOMALY_FLOW"]
+                    if os.environ.get("SPACE_ANOMALY_PERCEPTUAL") == "1":
+                        a_cmd.append("--perceptual")
+                    arc, aout, aerr = run_cmd(a_cmd, env, timeout_sec=300)
+                    if aout:
+                        out = f"{out}\n--- ANOMALY ANALYZER ---\n{aout}".lstrip()
+                    if arc != 0 and aerr:
+                        err = f"{err}\nWarning: anomaly_analyzer exited {arc}: {aerr.strip()}".lstrip()
+                except Exception as exc:
+                    err = f"{err}\nWarning: anomaly_analyzer skipped: {exc}".lstrip()
+
         report_json = None
         report_file = ARTIFACTS_DIR / "report.json"
         if report_file.is_file():
