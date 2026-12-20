@@ -341,8 +341,8 @@ fn populate_body_materials(
         0.20,
     );
 
-    // 7: Deep Forest Floor / Shaded Moss
-    let forest_col = mul3(pal.flora, [0.36, 0.56, 0.32]);
+    // 7: Deep Forest Floor / Shaded Moss (harmonized with Meadow for organic voxel biome boundaries)
+    let forest_col = mul3(pal.flora, [0.44, 0.66, 0.34]);
     out[7] = make_pbr(
         forest_col,
         0.0,
@@ -352,11 +352,11 @@ fn populate_body_materials(
         0.0,
         z3,
         0.0,
-        mul3(pal.flora, [0.75, 1.05, 0.32]),
-        0.24,
+        mul3(pal.flora, [0.82, 1.12, 0.34]),
+        0.26,
         0.0,
         0.0,
-        0.70,
+        0.72,
         0.20,
     );
 
@@ -728,21 +728,21 @@ fn populate_body_materials(
         0.10,
     );
 
-    // 26: Meadow Wildflower / Clover Accent
+    // 26: Meadow Wildflower / Clover Accent (softened so ant-scale meadows stay lush & natural)
     out[26] = make_pbr(
-        [0.86, 0.82, 0.44],
+        mix3(meadow_col, [0.80, 0.80, 0.44], 0.52),
         0.0,
-        0.82,
-        0.06,
+        0.86,
+        0.05,
         0.92,
         0.0,
         z3,
         0.0,
-        [0.95, 0.90, 0.52],
-        0.42,
+        [0.90, 0.88, 0.48],
+        0.38,
         0.0,
         0.0,
-        0.50,
+        0.65,
         0.10,
     );
 
@@ -762,6 +762,42 @@ fn populate_body_materials(
         0.0,
         0.0,
         0.12,
+    );
+
+    // 28: Gas Giant Warm Mid-Tone Cloud Deck (smooth transition between bright zone 23 & storm belt 24)
+    out[28] = make_pbr(
+        mix3(pal.plain, pal.dune, 0.46),
+        0.0,
+        0.76,
+        0.13,
+        1.0,
+        0.42,
+        z3,
+        0.0,
+        mix3(pal.dune, pal.peak, 0.35),
+        0.30,
+        3.0,
+        0.0,
+        0.0,
+        0.10,
+    );
+
+    // 29: Gas Giant Cool Shear Band (deep transition between mid-tone deck 28 & storm belt 24)
+    out[29] = make_pbr(
+        mix3(pal.plain, pal.ridge, 0.52),
+        0.0,
+        0.75,
+        0.13,
+        1.0,
+        0.44,
+        z3,
+        0.0,
+        mix3(pal.dune, pal.ridge, 0.40),
+        0.26,
+        3.0,
+        0.0,
+        0.0,
+        0.10,
     );
 }
 

@@ -651,7 +651,7 @@ fn evaluate_body_props_ex(
                 let dt_b = mix(d, smin_poly(d, d_wood, 0.18 * w_tree), s_w);
                 if (dt_b < d) {
                     d = dt_b;
-                    if (d_wood < base_sdf - 0.015 && d_wood <= d_canopy) {
+                    if (d_wood <= base_sdf + 0.045 && d_wood <= d_canopy) {
                         prop_id = select(1.0, 2.0, d_branch < d_trunk);
                         prop_var = size_v;
                     }
@@ -659,7 +659,7 @@ fn evaluate_body_props_ex(
                 let dc_b = mix(d, smin_poly(d, d_canopy, 0.20 * w_tree), s_w);
                 if (dc_b < d) {
                     d = dc_b;
-                    if (d_canopy < base_sdf - 0.015 && d_canopy < d_wood) {
+                    if (d_canopy <= base_sdf + 0.045 && d_canopy < d_wood) {
                         prop_id = 3.0;
                         prop_var = size_v;
                     }
@@ -752,7 +752,7 @@ fn evaluate_body_props_ex(
         let d_bl = mix(d, smin_poly(d, d_obj, r * 0.20), surf_gate);
         if (d_bl < d) {
             d = d_bl;
-            if (d_obj < base_sdf - r * 0.04) {
+            if (d_obj <= base_sdf + r * 0.05) {
                 prop_id = pid_arr[ti];
                 prop_var = v;
             }
@@ -783,7 +783,8 @@ fn evaluate_body_props(body: BodyGpu, p: vec3<f32>, base_sdf: f32, voxel_spacing
 
 // --- Terrain-Only SDF (Fast Analytical Path for Shadow & AO Rays) ---
 
-fn evaluate_single_body_terrain_only(
+/// Land-only terrain SDF (WITHOUT ocean union) so brick material baking can extract exact radial-invariant elevation.
+fn evaluate_single_body_land_only(
     body: BodyGpu,
     p: vec3<f32>,
     d_sphere: f32,
@@ -818,12 +819,21 @@ fn evaluate_single_body_terrain_only(
 
     let disp_fine = evaluate_body_fine_octaves(body, p, d_after_macro, cont_signed, voxel_spacing);
     let total_disp = total + disp_fine;
-    var d = select(
+    return select(
         d_sphere - clamp(total_disp, -max_h, max_h),
         d_after_macro - disp_fine,
         fast_close && abs(total_disp) <= max_h,
     );
+}
 
+fn evaluate_single_body_terrain_only(
+    body: BodyGpu,
+    p: vec3<f32>,
+    d_sphere: f32,
+    sph_delta: f32,
+    voxel_spacing: f32,
+) -> f32 {
+    var d = evaluate_single_body_land_only(body, p, d_sphere, sph_delta, voxel_spacing);
     let ocean_lvl = body.ocean_params.x;
     let ocean_frac = body.ocean_params.y;
     let wetness = body.ocean_params.z;
@@ -882,13 +892,12 @@ fn evaluate_single_body_sdf_brick(body: BodyGpu, p: vec3<f32>, voxel_spacing: f3
     return evaluate_single_body_sdf_at_sph_ex(body, p, d_sphere, sph_delta, voxel_spacing, true);
 }
 
-/// Fast semantic material ID classifier (0..27) evaluated ONLY on surface-adjacent brick texels during GPU baking.
-/// Matches MaterialPbrGpu palette entries in src/renderer.rs.
+/// Fast semantic material ID classifier (0..29) evaluated on surface-adjacent brick texels during GPU baking.
+/// Uses exact radial-invariant `terrain_elev` (NEVER raw `d_sphere`) so coarse orbital bricks have zero concentric voxel rings!
 fn classify_brick_material_id(
     body: BodyGpu,
     p: vec3<f32>,
-    d_sphere: f32,
-    d_terrain: f32,
+    terrain_elev: f32,
     prop_id: f32,
     is_ocean: bool,
     voxel_spacing: f32,
@@ -901,26 +910,34 @@ fn classify_brick_material_id(
     let flora_density = body.biome_params.y;
     let dune_frac = body.biome_params.z;
 
-    // 0. Gas Giant Cloud Zones & Storm Belts
+    // 0. Gas Giant 4-Band Swirling Cloud Zones & Storm Belts (IDs 23, 28, 29, 24)
     if (body.meta_u32.w == 5u) {
         let dir = normalize(p - body.rel_pos_radius.xyz);
         let seed = body.meta_u32.x;
-        let n_warp1 = value_noise_split(vec3<i32>(0), dir * 4.5, seed + 17u);
-        let band_coord = dir.y * 14.0 + n_warp1 * 1.65;
+        let n_warp1 = value_noise_split(vec3<i32>(0), dir * 4.2, seed + 17u);
+        let n_warp2 = value_noise_split(vec3<i32>(0), dir * 11.5, seed + 73u);
+        let band_coord = dir.y * 13.0 + n_warp1 * 1.55 + n_warp2 * 0.35;
         let band_wave = 0.5 + 0.5 * sin(band_coord * 3.14159265);
-        return select(24u, 23u, band_wave > 0.48);
+        if (band_wave > 0.72) {
+            return 23u;
+        } else if (band_wave > 0.48) {
+            return 28u;
+        } else if (band_wave > 0.24) {
+            return 29u;
+        }
+        return 24u;
     }
 
     let radial_up = body_radial_up(body, p);
     let lat = abs(radial_up.y);
 
-    // 1. Ocean / Coastal Lagoon / Frozen Sea Ice
+    // 1. Ocean / Coastal Lagoon / Frozen Sea Ice (radial-invariant depth = ocean_lvl - terrain_elev)
     if (is_ocean) {
         let sea_ice_mask = smoothstep(1.0 - ice_frac * 0.85, 1.0 - ice_frac * 0.45, lat);
         if (wetness < 0.5 || sea_ice_mask > 0.52) {
             return 25u;
         }
-        let depth = max(0.0, d_terrain);
+        let depth = max(0.0, ocean_lvl - terrain_elev);
         if (depth < max_h * 0.055) {
             return 2u;
         }
@@ -931,17 +948,16 @@ fn classify_brick_material_id(
     if (prop_id > 0.5) {
         let pid_u = u32(clamp(floor(prop_id + 0.5), 1.0, 11.0));
         if (pid_u == 11u && body.meta_u32.w == 4u) {
-            // Keep volcanic gravel as dark basalt cobble (17) so ID 22 stays reserved for molten magma fissures
             return 17u;
         }
         return 11u + pid_u;
     }
 
-    let alt_rel = (d_sphere - ocean_lvl) / max_h;
+    let alt_rel = (terrain_elev - ocean_lvl) / max_h;
 
     // 3. Dry Ocean Basin / Volcanic Magma Fissures
-    if (d_sphere < ocean_lvl + max_h * 0.008) {
-        if (body.meta_u32.w == 4u && d_sphere < ocean_lvl - max_h * 0.025 && body.ridge_dist.w < 1.5e9) {
+    if (terrain_elev < ocean_lvl + max_h * 0.008) {
+        if (body.meta_u32.w == 4u && terrain_elev < ocean_lvl - max_h * 0.025 && body.ridge_dist.w < 1.5e9) {
             let n_mag = value_noise_pow2_ge1(body.cam_cell_1m.xyz, body.cam_frac_1m.xyz + p, 7u, 1.0 / 128.0, body.meta_u32.x + 977u);
             if (abs(n_mag) < 0.14) {
                 return 22u;
@@ -1003,11 +1019,11 @@ fn classify_brick_material_id(
     if (wm > best_w) { best_w = wm; best_id = 6u; }
     if (wf > best_w) { best_id = 7u; }
 
-    // Fine meadow wildflower / clover flecks baked directly into close L00..L05 bricks
-    if (best_id == 6u && voxel_spacing < 0.06 && body.ridge_dist.w < 1.5e9) {
+    // Fine meadow wildflower / clover flecks baked only into close ant-scale bricks where voxels are tiny
+    if (best_id == 6u && voxel_spacing < 0.025 && body.ridge_dist.w < 1.5e9) {
         let p_loc = body.cam_frac_1m.xyz + p;
         let fl_n = value_noise_pow2_lt1(body.cam_cell_1m.xyz, p_loc, 32i, 32.0, body.meta_u32.x + 887u);
-        if (fl_n > 0.78) {
+        if (fl_n > 0.84) {
             best_id = 26u;
         }
     }
@@ -1015,7 +1031,8 @@ fn classify_brick_material_id(
 }
 
 /// Evaluates both signed distance (.x) and hard baked material ID (.y) for GPU brick baking.
-/// Only invokes procedural material classification on surface-adjacent texels (|d| <= 2.4 * voxel_spacing).
+/// Projects coarse orbital texels radially onto the surface sphere so EVERY texel inside a brick's
+/// signed-distance band gets the exact radial-invariant surface material (zero bullseye rings!).
 fn evaluate_single_body_sdf_and_mat_brick(body: BodyGpu, p: vec3<f32>, voxel_spacing: f32) -> vec2<f32> {
     let cam_dist = body.ridge_dist.w;
     var sph_delta: f32 = 0.0;
@@ -1027,32 +1044,52 @@ fn evaluate_single_body_sdf_and_mat_brick(body: BodyGpu, p: vec3<f32>, voxel_spa
         d_sphere = length(p - body.rel_pos_radius.xyz) - body.rel_pos_radius.w;
     }
     let max_h = body.cam_frac_1m.w;
-    if (abs(d_sphere) >= max_h * 1.05 + 16.0 || max_h <= 0.0 || body.meta_u32.w == 5u) {
-        var mat_id: u32 = 0u;
-        if (body.meta_u32.w == 5u && abs(d_sphere) <= voxel_spacing * 2.4) {
-            mat_id = classify_brick_material_id(body, p, d_sphere, d_sphere, 0.0, false, voxel_spacing);
+    let ocean_lvl = body.ocean_params.x;
+    let ocean_frac = body.ocean_params.y;
+    let wetness = body.ocean_params.z;
+    let has_ocean = wetness > 0.15 && ocean_frac > 0.02;
+    let mat_band = voxel_spacing * 4.2;
+
+    if (body.meta_u32.w == 5u) {
+        var mat_id: u32 = 23u;
+        if (abs(d_sphere) <= mat_band) {
+            mat_id = classify_brick_material_id(body, p, 0.0, 0.0, false, voxel_spacing);
         }
         return vec2<f32>(d_sphere, f32(mat_id));
     }
-    let d_terrain = evaluate_single_body_terrain_only(body, p, d_sphere, sph_delta, voxel_spacing);
+
+    if (abs(d_sphere) >= max_h * 1.05 + 16.0 || max_h <= 0.0) {
+        var mat_id: u32 = 0u;
+        if (abs(d_sphere) <= mat_band && max_h > 0.0) {
+            // Coarse orbital brick texel slightly outside max_h shell: project radially onto mean sphere!
+            let r_up = body_radial_up(body, p);
+            let p_surf = body.rel_pos_radius.xyz + r_up * body.rel_pos_radius.w;
+            let macro_res = eval_macro_layers_gpu(body, p_surf, voxel_spacing);
+            let terrain_elev = clamp(macro_res.x, -max_h, max_h);
+            let is_ocean = has_ocean && (terrain_elev <= ocean_lvl + 1e-4);
+            mat_id = classify_brick_material_id(body, p_surf, terrain_elev, 0.0, is_ocean, voxel_spacing);
+        }
+        return vec2<f32>(d_sphere, f32(mat_id));
+    }
+
+    let d_land = evaluate_single_body_land_only(body, p, d_sphere, sph_delta, voxel_spacing);
+    let terrain_elev = d_sphere - d_land;
+    let d_terrain = select(d_land, min(d_land, d_sphere - ocean_lvl), has_ocean);
     let pr = evaluate_body_props_ex(body, p, d_sphere, d_terrain, voxel_spacing, true);
     var d = pr.x;
     var prop_id = pr.y;
     var is_ocean = false;
-    let ocean_lvl = body.ocean_params.x;
-    let ocean_frac = body.ocean_params.y;
-    let wetness = body.ocean_params.z;
-    if (wetness > 0.15 && ocean_frac > 0.02) {
+    if (has_ocean) {
         let d_ocean = d_sphere - ocean_lvl;
-        if (d_ocean < d) {
-            d = d_ocean;
+        if (d_ocean <= d + 1e-4 && terrain_elev <= ocean_lvl + 1e-4 && prop_id < 0.5) {
+            d = min(d, d_ocean);
             is_ocean = true;
             prop_id = 0.0;
         }
     }
     var mat_id: u32 = 0u;
-    if (abs(d) <= voxel_spacing * 2.4) {
-        mat_id = classify_brick_material_id(body, p, d_sphere, d_terrain, prop_id, is_ocean, voxel_spacing);
+    if (abs(d) <= mat_band) {
+        mat_id = classify_brick_material_id(body, p, terrain_elev, prop_id, is_ocean, voxel_spacing);
     }
     return vec2<f32>(d, f32(mat_id));
 }

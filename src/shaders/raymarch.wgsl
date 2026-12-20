@@ -95,11 +95,18 @@ fn sample_brick_mat_id(brick_idx: u32, local_frac: vec3<f32>) -> u32 {
     return min(u32(floor(max(g, 0.0) * 127.0 + 0.5)), MATERIALS_PER_BODY - 1u);
 }
 
-/// Looks up the baked MaterialPbr for a clipmap brick hit (handles cell-boundary crossing after hit refinement).
-fn fetch_baked_material(kind: u32, idx: u32, p: vec3<f32>, brick_idx: u32, level: u32) -> MaterialPbr {
+/// Looks up the baked MaterialPbr for a clipmap brick hit (zero wrong-cell wrapping on boundary hits).
+fn fetch_baked_material(
+    kind: u32,
+    idx: u32,
+    p: vec3<f32>,
+    brick_idx: u32,
+    level: u32,
+    hit_local_frac: vec3<f32>,
+) -> MaterialPbr {
     let base = body_material_base(kind, idx);
     var use_brick = brick_idx;
-    var local_frac = vec3<f32>(0.5);
+    var local_frac = clamp(hit_local_frac, vec3<f32>(0.0), vec3<f32>(1.0));
     if (level < CLIPMAP_LEVELS) {
         let lmeta = level_metas[level];
         let s_l = lmeta.rel_origin_voxel.w;
@@ -111,8 +118,8 @@ fn fetch_baked_material(kind: u32, idx: u32, p: vec3<f32>, brick_idx: u32, level
             let ptr = pointer_grids[level * GRID_SLOTS_PER_LEVEL + t_xyz.z * 1024u + t_xyz.y * 32u + t_xyz.x];
             if (ptr >= GPU_CELL_BRICK_OFFSET) {
                 use_brick = ptr - GPU_CELL_BRICK_OFFSET;
+                local_frac = clamp((rel - vec3<f32>(cell) * b_l) / b_l, vec3<f32>(0.0), vec3<f32>(1.0));
             }
-            local_frac = clamp((rel - vec3<f32>(cell) * b_l) / b_l, vec3<f32>(0.0), vec3<f32>(1.0));
         }
     }
     let mat_id = sample_brick_mat_id(use_brick, local_frac);
@@ -294,8 +301,8 @@ fn estimate_brick_normal_fast(brick_idx: u32, local_frac: vec3<f32>, s_l: f32, f
     return safe_normalize_or(k1 * d1 + k2 * d2 + k3 * d3 + k4 * d4, fallback);
 }
 
-/// Unified clipmap secondary ray tracer (16-step empty-cell DDA + 8-step inner-brick mini-march + baked mat_id).
-/// Powers both specular reflections and 1-bounce global illumination on the exact same clipmap bricks.
+/// Unified clipmap secondary ray tracer (empty-cell DDA + inner-brick mini-march + baked mat_id).
+/// Powers both specular reflections (`fast_gi = false`) and ultra-fast 1-bounce GI (`fast_gi = true`).
 fn trace_clipmap_secondary(
     origin: vec3<f32>,
     dir: vec3<f32>,
@@ -306,10 +313,13 @@ fn trace_clipmap_secondary(
     max_iters: u32,
     self_kind: u32,
     self_idx: u32,
+    fast_gi: bool,
 ) -> SecondaryHit {
     let occ_lo = frame.occupancy.x;
     let occ_hi = frame.occupancy.y;
     let body_center = select(moons[self_idx].rel_pos_radius.xyz, planets[self_idx].rel_pos_radius.xyz, self_kind == 1u);
+    let dda_cap = select(12u, 8u, fast_gi);
+    let brick_cap = select(6u, 4u, fast_gi);
     var t = start_t;
 
     for (var iter: u32 = 0u; iter < max_iters; iter = iter + 1u) {
@@ -337,7 +347,7 @@ fn trace_clipmap_secondary(
                 let ptr = pointer_grids[slot];
                 if (ptr == GPU_CELL_EMPTY) {
                     var t_cur = t;
-                    for (var dda: u32 = 0u; dda < 16u; dda = dda + 1u) {
+                    for (var dda: u32 = 0u; dda < dda_cap; dda = dda + 1u) {
                         let rel_c = (origin + dir * t_cur) - lmeta.rel_origin_voxel.xyz;
                         if (any(rel_c < vec3<f32>(0.0)) || any(rel_c >= vec3<f32>(grid_span))) {
                             break;
@@ -363,21 +373,24 @@ fn trace_clipmap_secondary(
                         let cell_min = lmeta.rel_origin_voxel.xyz + vec3<f32>(cell) * b_l;
                         let inv_bl = 1.0 / b_l;
                         var t_b = t;
-                        for (var bs: u32 = 0u; bs < 8u; bs = bs + 1u) {
+                        for (var bs: u32 = 0u; bs < brick_cap; bs = bs + 1u) {
                             let pb = origin + dir * t_b;
                             let local_frac = (pb - cell_min) * inv_bl;
                             if (any(local_frac < vec3<f32>(0.0)) || any(local_frac >= vec3<f32>(1.0))) {
                                 break;
                             }
                             let d = sample_brick_sdf(brick_idx, local_frac, s_l);
-                            let hit_eps = max(max(start_voxel, t_b * cone_slope) * 0.65, s_l * 0.25);
+                            let hit_eps = select(max(s_l * 0.22, start_voxel * 0.35), s_l * 0.12, fast_gi);
                             if (d <= hit_eps) {
                                 let mat_id = sample_brick_mat_id(brick_idx, local_frac);
-                                let hit_n = estimate_brick_normal_fast(brick_idx, local_frac, s_l, pb - body_center);
+                                var hit_n = safe_normalize_or(pb - body_center, -dir);
+                                if (!fast_gi) {
+                                    hit_n = estimate_brick_normal_fast(brick_idx, local_frac, s_l, hit_n);
+                                }
                                 return SecondaryHit(true, t_b, mat_id, hit_n);
                             }
                             let max_cell_step = cell_exit_distance(local_frac * b_l, dir, b_l) + max(s_l * 0.08, 1e-4);
-                            let step_d = max(d * 0.82, hit_eps * 0.75);
+                            let step_d = max(d * 0.88, max(s_l * 0.45, start_voxel * 0.55));
                             if (step_d >= max_cell_step) {
                                 t_b = t_b + max_cell_step;
                                 break;
@@ -390,7 +403,7 @@ fn trace_clipmap_secondary(
                         t = t_b;
                         handled = true;
                         break;
-                    } else if (ptr == GPU_CELL_SOLID) {
+                    } else if (ptr == GPU_CELL_SOLID && !fast_gi) {
                         let hit_n = safe_normalize_or(p - body_center, -dir);
                         return SecondaryHit(true, t, 0u, hit_n);
                     }
@@ -400,7 +413,6 @@ fn trace_clipmap_secondary(
         }
 
         if (!handled) {
-            // Outside populated clipmap bricks: ray escaped into open sky/space
             break;
         }
     }
@@ -408,7 +420,7 @@ fn trace_clipmap_secondary(
     return SecondaryHit(false, max_t, 0u, vec3<f32>(0.0, 1.0, 0.0));
 }
 
-/// Secondary shadow ray toward dominant star through clipmap hierarchy (16-step empty DDA + 8-step inner-brick + baked opacity).
+/// Secondary shadow ray toward dominant star through clipmap hierarchy (12-step empty DDA + 4-step inner-brick + baked opacity).
 fn trace_shadow(
     origin: vec3<f32>,
     light_dir: vec3<f32>,
@@ -446,19 +458,20 @@ fn trace_shadow(
     }
 
     var shade: f32 = 1.0;
-    var t: f32 = max(base_eps * 5.0, 0.015);
-    let max_t = min(star_dist, max(base_eps * 180.0, 1800.0));
+    var t: f32 = max(base_eps * 5.0, 0.018);
+    let max_t = min(star_dist, max(base_eps * 150.0, 1400.0));
     let occ_lo = frame.occupancy.x;
     let occ_hi = frame.occupancy.y;
     let palette_base = body_material_base(self_kind, self_idx);
     var analytic_steps: u32 = 0u;
+    var translucent_hits: u32 = 0u;
 
-    for (var step: u32 = 0u; step < 12u; step = step + 1u) {
+    for (var step: u32 = 0u; step < 8u; step = step + 1u) {
         if (t > max_t || shade <= 0.045) {
             break;
         }
         let p = origin + light_dir * t;
-        let sample_s = max(base_eps * 1.4, t * 0.055);
+        let sample_s = max(base_eps * 1.5, t * 0.065);
         let cheb = max(abs(p.x), max(abs(p.y), abs(p.z)));
         let min_s = max(sample_s, cheb * (1.0 / 136.0));
         let desired_l = u32(clamp(floor(log2(max(min_s, 0.001) * 1000.0)), 0.0, 53.0));
@@ -477,9 +490,8 @@ fn trace_shadow(
                 let slot = k * GRID_SLOTS_PER_LEVEL + t_xyz.z * 1024u + t_xyz.y * 32u + t_xyz.x;
                 let ptr = pointer_grids[slot];
                 if (ptr == GPU_CELL_EMPTY) {
-                    // 16-step inner empty-cell DDA loop directly in level k
                     var t_cur = t;
-                    for (var dda: u32 = 0u; dda < 16u; dda = dda + 1u) {
+                    for (var dda: u32 = 0u; dda < 12u; dda = dda + 1u) {
                         let rel_c = (origin + light_dir * t_cur) - lmeta.rel_origin_voxel.xyz;
                         if (any(rel_c < vec3<f32>(0.0)) || any(rel_c >= vec3<f32>(grid_span))) {
                             break;
@@ -491,7 +503,7 @@ fn trace_shadow(
                             break;
                         }
                         let local_in_cell = rel_c - vec3<f32>(cell_c) * b_l;
-                        t_cur = t_cur + max(cell_exit_distance(local_in_cell, light_dir, b_l) + max(s_l * 0.06, 1e-4), base_eps * 2.5);
+                        t_cur = t_cur + max(cell_exit_distance(local_in_cell, light_dir, b_l) + max(s_l * 0.08, 1e-4), base_eps * 3.0);
                         if (t_cur > max_t) {
                             break;
                         }
@@ -501,12 +513,11 @@ fn trace_shadow(
                     break;
                 } else if (s_l <= sample_s * 8.0) {
                     if (ptr >= GPU_CELL_BRICK_OFFSET) {
-                        // 8-step inner-brick mini-march with baked material opacity translucency
                         let brick_idx = ptr - GPU_CELL_BRICK_OFFSET;
                         let cell_min = lmeta.rel_origin_voxel.xyz + vec3<f32>(cell) * b_l;
                         let inv_bl = 1.0 / b_l;
                         var t_b = t;
-                        for (var bs: u32 = 0u; bs < 8u; bs = bs + 1u) {
+                        for (var bs: u32 = 0u; bs < 4u; bs = bs + 1u) {
                             let local_frac = ((origin + light_dir * t_b) - cell_min) * inv_bl;
                             if (any(local_frac < vec3<f32>(0.0)) || any(local_frac >= vec3<f32>(1.0))) {
                                 break;
@@ -518,17 +529,20 @@ fn trace_shadow(
                                 if (opac >= 0.94) {
                                     return mix(1.0, 0.04, shadow_fade);
                                 }
-                                // Translucent canopy/bush/grass: dappled light passes through!
                                 shade = max(0.04, shade * (1.0 - opac * 0.72));
-                                t_b = t_b + max(s_l * 1.6, base_eps * 3.0);
-                                if (t_b > max_t || shade <= 0.045) {
+                                translucent_hits = translucent_hits + 1u;
+                                if (translucent_hits >= 2u || shade <= 0.045) {
+                                    return mix(1.0, shade, shadow_fade);
+                                }
+                                t_b = t_b + max(s_l * 2.2, base_eps * 4.0);
+                                if (t_b > max_t) {
                                     break;
                                 }
                                 continue;
                             }
                             shade = min(shade, clamp(8.0 * d / t_b, 0.04, 1.0));
-                            let max_cell_step = cell_exit_distance(local_frac * b_l, light_dir, b_l) + max(s_l * 0.06, 1e-4);
-                            let step_d = max(d * 0.85, max(s_l * 0.45, base_eps * 2.5));
+                            let max_cell_step = cell_exit_distance(local_frac * b_l, light_dir, b_l) + max(s_l * 0.08, 1e-4);
+                            let step_d = max(d * 0.90, max(s_l * 0.65, base_eps * 3.0));
                             if (step_d >= max_cell_step) {
                                 t_b = t_b + max_cell_step;
                                 break;
@@ -542,7 +556,6 @@ fn trace_shadow(
                         handled = true;
                         break;
                     } else if (ptr == GPU_CELL_SOLID) {
-                        // Fall through to bounded analytical check so steep coarse valleys never cast false square shadows
                         break;
                     }
                 }
@@ -551,7 +564,7 @@ fn trace_shadow(
         }
 
         if (!handled) {
-            if (analytic_steps >= 4u) {
+            if (analytic_steps >= 2u || t > base_eps * 90.0) {
                 break;
             }
             analytic_steps = analytic_steps + 1u;
@@ -563,14 +576,14 @@ fn trace_shadow(
             if (t + d > max_t) {
                 break;
             }
-            t = t + max(d * 0.90, base_eps * 4.0);
+            t = t + max(d * 0.92, base_eps * 4.5);
         }
     }
 
     return mix(1.0, shade, shadow_fade);
 }
 
-/// Pure clipmap brick sample for fast AO (returns `default_d` if outside populated brick, zero analytical SDF cost).
+/// Pure clipmap brick sample for fast AO (returns `default_d` if outside populated brick, zero brick-boundary seams).
 fn sample_clipmap_ao_tap(level: u32, p: vec3<f32>, default_d: f32) -> f32 {
     if (level >= CLIPMAP_LEVELS) {
         return default_d;
@@ -585,15 +598,15 @@ fn sample_clipmap_ao_tap(level: u32, p: vec3<f32>, default_d: f32) -> f32 {
         let ptr = pointer_grids[level * GRID_SLOTS_PER_LEVEL + t_xyz.z * 1024u + t_xyz.y * 32u + t_xyz.x];
         if (ptr >= GPU_CELL_BRICK_OFFSET) {
             let local_frac = (rel - vec3<f32>(cell) * b_l) / b_l;
-            return sample_brick_sdf(ptr - GPU_CELL_BRICK_OFFSET, local_frac, s_l);
+            return clamp(sample_brick_sdf(ptr - GPU_CELL_BRICK_OFFSET, local_frac, s_l), 0.0, default_d);
         } else if (ptr == GPU_CELL_SOLID) {
-            return 0.0;
+            return default_d * 0.40;
         }
     }
     return default_d;
 }
 
-/// 2-tap pure-clipmap SDF ambient occlusion for crisp contact grounding across all surfaces.
+/// 2-tap pure-clipmap SDF ambient occlusion for crisp contact grounding without brick-edge discontinuities.
 fn compute_sdf_ao(
     p: vec3<f32>,
     n: vec3<f32>,
@@ -605,12 +618,12 @@ fn compute_sdf_ao(
         return 1.0;
     }
     let h1 = max(scale * 3.0, 0.012);
-    let h2 = max(scale * 10.0, 0.055);
+    let h2 = max(scale * 9.0, 0.050);
     let d1 = sample_clipmap_ao_tap(hit_level, p + n * h1, h1);
     let l2 = min(hit_level + 1u, CLIPMAP_LEVELS - 1u);
-    let d2 = sample_clipmap_ao_tap(l2, p + n * h2, sample_clipmap_ao_tap(hit_level, p + n * h2, h2));
-    let occ = 0.62 * max(0.0, (h1 - d1) / h1) + 0.34 * max(0.0, (h2 - d2) / h2);
-    let ao_raw = clamp(1.0 - occ * 0.88, 0.16, 1.0);
+    let d2 = sample_clipmap_ao_tap(hit_level, p + n * h2, sample_clipmap_ao_tap(l2, p + n * h2, h2));
+    let occ = 0.60 * max(0.0, (h1 - d1) / h1) + 0.34 * max(0.0, (h2 - d2) / h2);
+    let ao_raw = clamp(1.0 - occ * 0.84, 0.20, 1.0);
     return mix(1.0, ao_raw, ao_fade);
 }
 
@@ -1105,6 +1118,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var t_hit: f32 = 1e30;
     var hit_brick_idx: u32 = 0xFFFFFFFFu;
     var hit_level: u32 = CLIPMAP_LEVELS;
+    var hit_local_frac = vec3<f32>(0.5);
     var target_kind: u32 = 0u;
     var target_idx: u32 = 0u;
     var skip_mask_planets: u32 = 0u;
@@ -1187,6 +1201,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         var min_t: f32 = t_enter;
         var min_brick_idx: u32 = 0xFFFFFFFFu;
         var min_level: u32 = CLIPMAP_LEVELS;
+        var min_local_frac = vec3<f32>(0.5);
         var prev_t: f32 = t_enter;
         var prev_d: f32 = 1e30;
         var prev_was_analytic = false;
@@ -1291,6 +1306,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                                     t_hit = th_b;
                                     hit_brick_idx = brick_idx;
                                     hit_level = k;
+                                    hit_local_frac = clamp((rd * th_b - cell_min) * inv_bl, vec3<f32>(0.0), vec3<f32>(1.0));
                                     target_kind = best_kind;
                                     target_idx = best_idx;
                                     break;
@@ -1301,6 +1317,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                                     min_t = t_b;
                                     min_brick_idx = brick_idx;
                                     min_level = k;
+                                    min_local_frac = clamp(local_frac, vec3<f32>(0.0), vec3<f32>(1.0));
                                 }
                                 let max_cell_step = cell_exit_distance(local_frac * b_l, rd, b_l) + max(s_l * 0.05, 1e-4);
                                 let relax = select(0.62, 0.78, d > s_l * 1.1);
@@ -1420,6 +1437,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             t_hit = min_t;
             hit_brick_idx = min_brick_idx;
             hit_level = min_level;
+            hit_local_frac = min_local_frac;
             target_kind = best_kind;
             target_idx = best_idx;
         }
@@ -1469,7 +1487,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         );
         if ((ablation & 8u) == 0u) {
             if (hit_brick_idx < ATLAS_MAX_BRICKS && hit_level < CLIPMAP_LEVELS) {
-                pbr = fetch_baked_material(target_kind, target_idx, hit_p, hit_brick_idx, hit_level);
+                pbr = fetch_baked_material(target_kind, target_idx, hit_p, hit_brick_idx, hit_level, hit_local_frac);
             } else {
                 pbr = material_from_surface_mat(evaluate_body_material(body, hit_p, normal, hit_voxel, t_hit));
             }
@@ -1547,9 +1565,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let raw_ndotl = dot(shade_n, light_dir);
             let ndotl = max(raw_ndotl, 0.0);
 
-            let sun_peak = max(s.color_lum.r, max(s.color_lum.g, s.color_lum.b)) * s.color_lum.w * max(ndotl, sss_str * 0.35);
+            let sun_peak = max(s.color_lum.r, max(s.color_lum.g, s.color_lum.b)) * s.color_lum.w * ndotl;
             var shadow: f32 = 1.0;
-            if ((ablation & 4u) == 0u && (ndotl > 0.015 || sss_str > 0.15) && sun_peak > 0.012) {
+            if ((ablation & 4u) == 0u && ndotl > 0.02 && sun_peak > 0.015) {
                 shadow = trace_shadow(
                     hit_p + normal * max(hit_voxel * 4.0, 0.002),
                     light_dir,
@@ -1565,13 +1583,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let spec_col = eval_aniso_ggx(shade_n, view_dir, light_dir, aniso_t, aniso_b, roughness, anisotropy, f0);
             let diff_term = diff_col * ndotl;
 
-            // Subsurface scattering (wrap diffuse + view-dependent backlit sun transmission)
+            // Subsurface scattering (wrap diffuse + view-dependent backlit sun transmission; zero extra back-face shadow rays)
             var sss_term = vec3<f32>(0.0);
             if (sss_str > 0.01) {
+                let sss_sh = select(0.24, shadow, ndotl > 0.02);
                 let wrap_l = max(0.0, (raw_ndotl + 0.45) / 1.45) - ndotl;
                 let back_l = normalize(light_dir + shade_n * 0.45);
-                let back_trans = pow(max(dot(view_dir, -back_l), 0.0), 3.0) * (0.28 + 0.72 * shadow);
-                sss_term = sss_col * (sss_str * (max(wrap_l, 0.0) * 0.42 * shadow + back_trans * 0.38));
+                let back_trans = pow(max(dot(view_dir, -back_l), 0.0), 3.0) * (0.28 + 0.72 * sss_sh);
+                sss_term = sss_col * (sss_str * (max(wrap_l, 0.0) * 0.42 * sss_sh + back_trans * 0.38));
             }
 
             // Soft grazing backlit velvet sheen on matte/grassy hills & foliage
@@ -1598,9 +1617,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 max(hit_voxel * 200.0, 500.0),
                 max(hit_voxel * 1.8, 0.025),
                 max(roughness * 0.18, 0.03),
-                12u,
+                10u,
                 target_kind,
                 target_idx,
+                false,
             );
             var env_rad: vec3<f32>;
             if (r_hit.hit) {
@@ -1617,7 +1637,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             refl_contrib = env_rad * f_env * (smooth_k * select(0.55, 0.92, is_water > 0.5 || metallic > 0.35));
         }
 
-        // 4e. Clipmap-Accelerated 1-Bounce Global Illumination (warp-coherent coarse clipmap bounce + baked mat_id)
+        // 4e. Clipmap-Accelerated 1-Bounce Global Illumination (fast coarse clipmap bounce + baked mat_id)
         let day_sky = smoothstep(-0.14, 0.35, dot(r_up, main_sun_dir));
         let hemi = 0.40 + 0.60 * max(dot(shade_n, r_up), 0.0);
         var sky_vis: f32 = 1.0;
@@ -1627,19 +1647,20 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             if (dot(gi_dir, shade_n) < 0.25) {
                 gi_dir = shade_n;
             }
-            let g_start = max(hit_voxel * 5.0, 0.03);
+            let g_start = max(hit_voxel * 8.0, 0.08);
             let g_hit = trace_clipmap_secondary(
-                hit_p + normal * g_start,
+                hit_p + normal * max(hit_voxel * 6.0, 0.06),
                 gi_dir,
                 g_start,
-                max(hit_voxel * 85.0, 140.0),
-                max(hit_voxel * 3.0, 0.06),
-                0.15,
-                9u,
+                max(hit_voxel * 75.0, 120.0),
+                max(hit_voxel * 5.0, 0.12),
+                0.24,
+                5u,
                 target_kind,
                 target_idx,
+                true,
             );
-            if (g_hit.hit) {
+            if (g_hit.hit && g_hit.t > g_start * 1.15) {
                 let g_mat = materials[body_material_base(target_kind, target_idx) + g_hit.mat_id];
                 let g_ndotl = max(dot(g_hit.normal, main_sun_dir), 0.0);
                 let g_att = 1.0 / (1.0 + (g_hit.t * g_hit.t) / max(hit_voxel * hit_voxel * 1400.0, 80.0));
