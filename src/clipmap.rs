@@ -21,9 +21,10 @@ pub const GPU_CELL_EMPTY: u32 = 1;
 pub const GPU_CELL_SOLID: u32 = 2;
 pub const GPU_CELL_BRICK_OFFSET: u32 = 3;
 
-pub const MAX_BRICKS_PER_FRAME: usize = 64;
-pub const MAX_POINTER_UPDATES_PER_FRAME: usize = 16_384;
-const MAX_CELL_CHECKS_PER_FRAME: usize = 3_072;
+pub const MAX_BRICKS_PER_FRAME: usize = 512;
+pub const MAX_POINTER_UPDATES_PER_FRAME: usize = 65_536;
+const MAX_CELL_CHECKS_PER_FRAME: usize = 12_288;
+const MAX_SPHERE_CHECKS_PER_FRAME: usize = 49_152;
 
 /// Voxel spacing s(L) = 0.001 * 2^L meters (Spec §2.2).
 #[inline]
@@ -93,6 +94,7 @@ pub struct LevelState {
     pub active_this_frame: bool,
     pub allocated_bricks: u32,
     pub solid_cells: u32,
+    pub empty_cells: u32,
     pub scan_cursor: usize,
     grid: Option<Vec<u32>>,
 }
@@ -108,6 +110,7 @@ impl LevelState {
             active_this_frame: false,
             allocated_bricks: 0,
             solid_cells: 0,
+            empty_cells: 0,
             scan_cursor: 0,
             grid: None,
         }
@@ -117,6 +120,7 @@ impl LevelState {
 pub struct ClipmapUpdateOutput {
     pub brick_jobs: Vec<DirtyBrickJob>,
     pub pointer_updates: Vec<DirtyPointerUpdate>,
+    pub cleared_levels: Vec<u32>,
     pub clear_all_pointers: bool,
 }
 
@@ -215,6 +219,7 @@ impl ClipmapManager {
             lvl.active_this_frame = false;
             lvl.allocated_bricks = 0;
             lvl.solid_cells = 0;
+            lvl.empty_cells = 0;
             lvl.scan_cursor = 0;
             lvl.origin_brick = [0, 0, 0];
         }
@@ -239,32 +244,22 @@ impl ClipmapManager {
         }
     }
 
-    fn clear_level(&mut self, level: usize, pointer_updates: &mut Vec<DirtyPointerUpdate>) {
-        let base_slot = (level * GRID_SLOTS_PER_LEVEL) as u32;
+    fn clear_level(&mut self, level: usize, cleared_levels: &mut Vec<u32>) {
         if let Some(grid) = self.levels[level].grid.take() {
-            for (i, &val) in grid.iter().enumerate() {
+            for &val in &grid {
                 if val >= GPU_CELL_BRICK_OFFSET {
                     let brick_idx = val - GPU_CELL_BRICK_OFFSET;
                     self.free_brick(brick_idx);
-                    if pointer_updates.len() < MAX_POINTER_UPDATES_PER_FRAME {
-                        pointer_updates.push(DirtyPointerUpdate {
-                            global_slot: base_slot + i as u32,
-                            value: GPU_CELL_UNINIT,
-                        });
-                    }
-                } else if val == GPU_CELL_SOLID || val == GPU_CELL_EMPTY {
-                    if pointer_updates.len() < MAX_POINTER_UPDATES_PER_FRAME {
-                        pointer_updates.push(DirtyPointerUpdate {
-                            global_slot: base_slot + i as u32,
-                            value: GPU_CELL_UNINIT,
-                        });
-                    }
                 }
+            }
+            if !cleared_levels.contains(&(level as u32)) {
+                cleared_levels.push(level as u32);
             }
         }
         let lvl = &mut self.levels[level];
         lvl.allocated_bricks = 0;
         lvl.solid_cells = 0;
+        lvl.empty_cells = 0;
         lvl.initialized = false;
         lvl.scan_cursor = 0;
         self.occupancy_mask &= !(1u64 << level);
@@ -326,7 +321,8 @@ impl ClipmapManager {
         self.pending_full_clear = false;
 
         let mut brick_jobs = Vec::with_capacity(MAX_BRICKS_PER_FRAME);
-        let mut pointer_updates = Vec::with_capacity(512);
+        let mut pointer_updates = Vec::with_capacity(2048);
+        let mut cleared_levels = Vec::with_capacity(8);
 
         #[cfg(feature = "debug_vis")]
         let t0_classify = now_ms();
@@ -381,15 +377,8 @@ impl ClipmapManager {
                     if angular_diam < 0.5 * self.pixel_angle {
                         continue;
                     }
-                    // Keep bricks focused on near-to-mid visible terrain (~8-9 levels); couples with pixel_angle
-                    // so narrow FOV / larger screen / higher res pushes detail further, while wide FOV / low res shifts coarser.
-                    let lod_reach_scale = (0.0016 / self.pixel_angle.max(1e-6)).clamp(0.5, 2.0);
-                    let horizon_limit =
-                        (2.0 * b.radius * (cam_surf_dist + 60.0)).sqrt() * 0.032 * lod_reach_scale;
-                    let max_cap = (b.radius * 0.03).min((b.max_h * 1.6).max(64.0));
-                    let min_cap = ((cam_surf_dist + 4.0) * 1.5).min(max_cap);
-                    let max_brick_for_body = horizon_limit.clamp(min_cap, max_cap);
-                    if b_l > max_brick_for_body {
+                    // Allow clipmap levels to span from near-camera surface all the way to planetary horizon
+                    if b_l > b.radius * 0.5 {
                         continue;
                     }
                     // Does this camera-centered level box reach the body's surface shell?
@@ -400,7 +389,7 @@ impl ClipmapManager {
                     // Pixel-unique LOD lower bound: don't bake levels finer than what a pixel can resolve at d_near.
                     let d_near = (b.cam_dist - b.radius - b.max_h).max(cam_surf_dist);
                     let min_useful_s = (d_near * self.pixel_angle * 0.45).max(0.001);
-                    if s_l >= min_useful_s * 0.5 && active_levels.len() < 8 {
+                    if s_l >= min_useful_s * 0.5 && active_levels.len() < 16 {
                         needed = true;
                         break;
                     }
@@ -411,7 +400,7 @@ impl ClipmapManager {
             if needed {
                 active_levels.push(l);
             } else if self.levels[l].initialized {
-                self.clear_level(l, &mut pointer_updates);
+                self.clear_level(l, &mut cleared_levels);
             }
         }
 
@@ -448,7 +437,7 @@ impl ClipmapManager {
                 || dy.abs() >= GRID_DIM as i64
                 || dz.abs() >= GRID_DIM as i64
             {
-                self.clear_level(l, &mut pointer_updates);
+                self.clear_level(l, &mut cleared_levels);
                 self.levels[l].origin_brick = new_origin;
                 self.levels[l].grid = Some(vec![GPU_CELL_UNINIT; GRID_SLOTS_PER_LEVEL]);
                 self.levels[l].initialized = true;
@@ -460,6 +449,7 @@ impl ClipmapManager {
             let base_slot = (l * GRID_SLOTS_PER_LEVEL) as u32;
             let mut freed_bricks = Vec::new();
             let mut freed_solid = 0u32;
+            let mut freed_empty = 0u32;
 
             if let Some(grid) = self.levels[l].grid.as_mut() {
                 let mut x_dirty = [false; GRID_DIM];
@@ -493,6 +483,8 @@ impl ClipmapManager {
                                         freed_bricks.push(prev - GPU_CELL_BRICK_OFFSET);
                                     } else if prev == GPU_CELL_SOLID {
                                         freed_solid += 1;
+                                    } else if prev == GPU_CELL_EMPTY {
+                                        freed_empty += 1;
                                     }
                                     if pointer_updates.len() < MAX_POINTER_UPDATES_PER_FRAME {
                                         pointer_updates.push(DirtyPointerUpdate {
@@ -515,6 +507,8 @@ impl ClipmapManager {
                                         freed_bricks.push(prev - GPU_CELL_BRICK_OFFSET);
                                     } else if prev == GPU_CELL_SOLID {
                                         freed_solid += 1;
+                                    } else if prev == GPU_CELL_EMPTY {
+                                        freed_empty += 1;
                                     }
                                     if pointer_updates.len() < MAX_POINTER_UPDATES_PER_FRAME {
                                         pointer_updates.push(DirtyPointerUpdate {
@@ -537,6 +531,7 @@ impl ClipmapManager {
             let lvl = &mut self.levels[l];
             lvl.allocated_bricks = lvl.allocated_bricks.saturating_sub(freed_brick_count);
             lvl.solid_cells = lvl.solid_cells.saturating_sub(freed_solid);
+            lvl.empty_cells = lvl.empty_cells.saturating_sub(freed_empty);
             lvl.origin_brick = new_origin;
             lvl.scan_cursor = 0;
         }
@@ -544,11 +539,14 @@ impl ClipmapManager {
         #[cfg(feature = "debug_vis")]
         let t2_scan = now_ms();
 
-        // 3. Budgeted surface-cell scanning & brick allocation (fair initial slice per active level so mid-levels never starve)
+        // 3. Budgeted cell scanning & brick allocation (fair slice per active level; sphere-only checks
+        //    classify EMPTY/SOLID cells rapidly without burning the full SDF evaluation budget).
         let mut checks_done = 0usize;
+        let mut sphere_checks_done = 0usize;
         let active_cnt = active_levels.len().max(1);
-        let per_level_checks = (MAX_CELL_CHECKS_PER_FRAME / active_cnt).max(512);
-        let per_level_bricks = (MAX_BRICKS_PER_FRAME / active_cnt).max(4);
+        let per_level_checks = (MAX_CELL_CHECKS_PER_FRAME / active_cnt).max(64);
+        let per_level_sphere_checks = (MAX_SPHERE_CHECKS_PER_FRAME / active_cnt).max(256);
+        let per_level_bricks = (MAX_BRICKS_PER_FRAME / active_cnt).max(8);
         for pass in 0..2 {
             let brick_cap_this_pass = if pass == 0 {
                 per_level_bricks
@@ -556,8 +554,12 @@ impl ClipmapManager {
                 MAX_BRICKS_PER_FRAME
             };
             for &l in &active_levels {
-                if brick_jobs.len() >= MAX_BRICKS_PER_FRAME || checks_done >= MAX_CELL_CHECKS_PER_FRAME
+                if checks_done >= MAX_CELL_CHECKS_PER_FRAME
+                    && sphere_checks_done >= MAX_SPHERE_CHECKS_PER_FRAME
                 {
+                    break;
+                }
+                if pointer_updates.len() >= MAX_POINTER_UPDATES_PER_FRAME {
                     break;
                 }
                 let s_l = self.levels[l].voxel_spacing;
@@ -567,15 +569,18 @@ impl ClipmapManager {
                 let base_slot = (l * GRID_SLOTS_PER_LEVEL) as u32;
 
                 let mut cursor = self.levels[l].scan_cursor;
+                let mut first_skipped_cursor: Option<usize> = None;
                 let mut lvl_checks = 0usize;
+                let mut lvl_sphere_checks = 0usize;
                 let mut lvl_bricks = 0usize;
                 while cursor < GRID_SLOTS_PER_LEVEL
                     && (pass == 1 || lvl_checks < per_level_checks)
-                    && lvl_bricks < brick_cap_this_pass
-                    && brick_jobs.len() < MAX_BRICKS_PER_FRAME
+                    && (pass == 1 || lvl_sphere_checks < per_level_sphere_checks)
                     && checks_done < MAX_CELL_CHECKS_PER_FRAME
+                    && sphere_checks_done < MAX_SPHERE_CHECKS_PER_FRAME
                     && pointer_updates.len() < MAX_POINTER_UPDATES_PER_FRAME
                 {
+                    let cell_cursor = cursor;
                     let [lx, ly, lz] = self.center_order[cursor];
                     cursor += 1;
 
@@ -592,8 +597,8 @@ impl ClipmapManager {
                         continue;
                     }
 
-                    checks_done += 1;
-                    lvl_checks += 1;
+                    sphere_checks_done += 1;
+                    lvl_sphere_checks += 1;
                     let cell_min = [
                         (wx as f64) * b_l,
                         (wy as f64) * b_l,
@@ -633,6 +638,7 @@ impl ClipmapManager {
                     }
                     if !near_any_shell {
                         self.levels[l].grid.as_mut().unwrap()[slot] = GPU_CELL_EMPTY;
+                        self.levels[l].empty_cells += 1;
                         pointer_updates.push(DirtyPointerUpdate {
                             global_slot: base_slot + slot as u32,
                             value: GPU_CELL_EMPTY,
@@ -640,12 +646,15 @@ impl ClipmapManager {
                         continue;
                     }
 
-                    // Exact f64 SDF evaluation at brick center (conservative margin + prop canopy envelope)
+                    // Full f64 SDF evaluation at brick center (conservative margin + prop canopy envelope)
+                    checks_done += 1;
+                    lvl_checks += 1;
                     let sample = evaluate_solar_system_sdf(center, system, s_l);
-                    let thresh = half_diag * 2.4;
+                    let thresh = half_diag * 1.35;
                     let pos_thresh = thresh + prop_envelope_m(s_l, max_flora);
                     if sample.distance > pos_thresh {
                         self.levels[l].grid.as_mut().unwrap()[slot] = GPU_CELL_EMPTY;
+                        self.levels[l].empty_cells += 1;
                         pointer_updates.push(DirtyPointerUpdate {
                             global_slot: base_slot + slot as u32,
                             value: GPU_CELL_EMPTY,
@@ -658,13 +667,18 @@ impl ClipmapManager {
                             value: GPU_CELL_SOLID,
                         });
                     } else {
+                        // If brick bake cap is reached, defer this brick to next frame while continuing EMPTY/SOLID scans
+                        if lvl_bricks >= brick_cap_this_pass || brick_jobs.len() >= MAX_BRICKS_PER_FRAME {
+                            first_skipped_cursor.get_or_insert(cell_cursor);
+                            continue;
+                        }
                         // If atlas is full, evict the coarsest populated level > l so near-camera detail never starves
                         if self.free_list.is_empty() {
                             if let Some(evict_l) = (l + 1..CLIPMAP_LEVELS)
                                 .rev()
                                 .find(|&cl| self.levels[cl].allocated_bricks > 0)
                             {
-                                self.clear_level(evict_l, &mut pointer_updates);
+                                self.clear_level(evict_l, &mut cleared_levels);
                             }
                         }
                         if let Some(brick_idx) = self.allocate_brick() {
@@ -686,22 +700,26 @@ impl ClipmapManager {
                             });
                             lvl_bricks += 1;
                         } else {
+                            first_skipped_cursor.get_or_insert(cell_cursor);
                             break;
                         }
                     }
                 }
 
-                self.levels[l].scan_cursor = cursor;
+                self.levels[l].scan_cursor = first_skipped_cursor.unwrap_or(cursor);
             }
         }
 
         #[cfg(feature = "debug_vis")]
         let t3_bitmask = now_ms();
 
-        // 4. Refresh the 64-bit occupancy bitmask (Spec §2.3)
+        // 4. Refresh the 64-bit occupancy bitmask (include verified-empty levels so DDA skips open air!)
         let mut mask = 0u64;
         for l in 0..CLIPMAP_LEVELS {
-            if self.levels[l].allocated_bricks > 0 || self.levels[l].solid_cells > 0 {
+            if self.levels[l].allocated_bricks > 0
+                || self.levels[l].solid_cells > 0
+                || self.levels[l].empty_cells > 0
+            {
                 mask |= 1u64 << l;
             }
         }
@@ -722,6 +740,7 @@ impl ClipmapManager {
         ClipmapUpdateOutput {
             brick_jobs,
             pointer_updates,
+            cleared_levels,
             clear_all_pointers,
         }
     }

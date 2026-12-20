@@ -192,6 +192,7 @@ mod wasm_app {
                     ClipmapUpdateOutput {
                         brick_jobs: Vec::new(),
                         pointer_updates: Vec::new(),
+                        cleared_levels: Vec::new(),
                         clear_all_pointers: false,
                     }
                 } else {

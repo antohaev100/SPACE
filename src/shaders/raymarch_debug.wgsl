@@ -955,8 +955,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             }
 
             let target_voxel = max(0.001, t * pixel_angle);
+            let cheb = max(abs(p.x), max(abs(p.y), abs(p.z)));
+            let min_s = max(target_voxel, cheb * (1.0 / 136.0));
             let min_l = select(
-                u32(clamp(floor(log2(target_voxel * 1000.0)), 0.0, 53.0)),
+                u32(clamp(floor(log2(min_s * 1000.0)), 0.0, 53.0)),
                 u32(clamp(debug.forced_level, 0, 53)),
                 debug.forced_level >= 0,
             );
@@ -968,9 +970,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             while (k < CLIPMAP_LEVELS) {
                 let lmeta = level_metas[k];
                 let s_l = lmeta.rel_origin_voxel.w;
-                if (debug.forced_level < 0 && s_l > target_voxel * 12.0) {
-                    break;
-                }
                 let b_l = s_l * 8.0;
                 let grid_span = b_l * 32.0;
                 let rel = p - lmeta.rel_origin_voxel.xyz;
@@ -988,21 +987,50 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                     let ptr = pointer_grids[slot];
 
                     if (ptr == GPU_CELL_EMPTY) {
-                        // Fast inner DDA loop across consecutive verified-empty cells in level k
+                        // Promote to coarsest populated level whose cell at p is also verified EMPTY
+                        var ek = k;
+                        var elmeta = lmeta;
+                        var es_l = s_l;
+                        var eb_l = b_l;
+                        var egrid_span = grid_span;
+                        if (debug.forced_level < 0) {
+                            var k_up = next_populated_level(occ_lo, occ_hi, k + 1u);
+                            while (k_up < CLIPMAP_LEVELS) {
+                                let um = level_metas[k_up];
+                                let us_l = um.rel_origin_voxel.w;
+                                let ub_l = us_l * 8.0;
+                                let ugrid = ub_l * 32.0;
+                                let urel = p - um.rel_origin_voxel.xyz;
+                                if (all(urel >= vec3<f32>(0.0)) && all(urel < vec3<f32>(ugrid))) {
+                                    let ucell = vec3<u32>(floor(urel / ub_l));
+                                    let ut = (ucell + um.origin_mod.xyz) & vec3<u32>(31u);
+                                    let uslot = k_up * GRID_SLOTS_PER_LEVEL + ut.z * 1024u + ut.y * 32u + ut.x;
+                                    if (pointer_grids[uslot] == GPU_CELL_EMPTY) {
+                                        ek = k_up;
+                                        elmeta = um;
+                                        es_l = us_l;
+                                        eb_l = ub_l;
+                                        egrid_span = ugrid;
+                                    }
+                                }
+                                k_up = next_populated_level(occ_lo, occ_hi, k_up + 1u);
+                            }
+                        }
+                        // Fast inner DDA loop across consecutive verified-empty cells in coarsest empty level ek
                         var t_cur = t;
                         for (var dda: u32 = 0u; dda < 16u; dda = dda + 1u) {
-                            let rel_c = rd * t_cur - lmeta.rel_origin_voxel.xyz;
-                            if (any(rel_c < vec3<f32>(0.0)) || any(rel_c >= vec3<f32>(grid_span))) {
+                            let rel_c = rd * t_cur - elmeta.rel_origin_voxel.xyz;
+                            if (any(rel_c < vec3<f32>(0.0)) || any(rel_c >= vec3<f32>(egrid_span))) {
                                 break;
                             }
-                            let cell_c = vec3<u32>(floor(rel_c / b_l));
-                            let tc = (cell_c + lmeta.origin_mod.xyz) & vec3<u32>(31u);
-                            let sc = k * GRID_SLOTS_PER_LEVEL + tc.z * 1024u + tc.y * 32u + tc.x;
+                            let cell_c = vec3<u32>(floor(rel_c / eb_l));
+                            let tc = (cell_c + elmeta.origin_mod.xyz) & vec3<u32>(31u);
+                            let sc = ek * GRID_SLOTS_PER_LEVEL + tc.z * 1024u + tc.y * 32u + tc.x;
                             if (pointer_grids[sc] != GPU_CELL_EMPTY) {
                                 break;
                             }
-                            let local_in_cell = rel_c - vec3<f32>(cell_c) * b_l;
-                            t_cur = t_cur + cell_exit_distance(local_in_cell, rd, b_l) + max(s_l * 0.05, 1e-4);
+                            let local_in_cell = rel_c - vec3<f32>(cell_c) * eb_l;
+                            t_cur = t_cur + cell_exit_distance(local_in_cell, rd, eb_l) + max(es_l * 0.05, 1e-4);
                             dda_skips = dda_skips + 1u;
                             cost = cost + 1u;
                             if (t_cur > t_exit || cost >= 720u) {
@@ -1014,7 +1042,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                         air_clearance = 0.0;
                         handled_by_clipmap = true;
                         break;
-                    } else if (debug.forced_level >= 0 || s_l <= target_voxel * 4.5) {
+                    } else if (debug.forced_level >= 0 || s_l <= target_voxel * 20.0) {
                         if (ptr == GPU_CELL_SOLID) {
                             hit_surface = true;
                             hit_tier = 1u;

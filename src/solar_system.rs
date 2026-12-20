@@ -287,12 +287,10 @@ pub fn prop_envelope_m(voxel_spacing: f64, flora_density: f32) -> f64 {
         0.18 // Ant-scale: arching grass blades (up to 14cm), pebbles, leaves, gravel
     } else if voxel_spacing < 0.4 {
         0.45 // Surface micro: cobbles, leaves, shrubs
-    } else if voxel_spacing < 3.0 {
-        if flora_density > 0.05 { 11.5 } else { 2.8 } // Trees & Boulders
-    } else if voxel_spacing < 7.0 && flora_density > 0.05 {
-        11.5 // Tree canopies
+    } else if flora_density > 0.05 {
+        11.5 // Trees & canopies (conservative on coarse levels for EMPTY DDA)
     } else {
-        0.0
+        2.8 // Boulders
     }
 }
 

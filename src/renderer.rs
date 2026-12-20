@@ -2330,9 +2330,20 @@ mod gpu {
                     label: Some("SolarSDFFrameEncoder"),
                 });
 
-            // 1. Optional full clear of 54-level pointer buffer (e.g. on seed regenerate)
+            // 1. Optional full clear or per-level slice clear of 54-level pointer buffer
             if update.clear_all_pointers {
                 encoder.clear_buffer(&self.pointer_grid_buf, 0, None);
+            } else if !update.cleared_levels.is_empty() {
+                let level_bytes = (GRID_SLOTS_PER_LEVEL * std::mem::size_of::<u32>()) as u64;
+                for &lvl in &update.cleared_levels {
+                    if (lvl as usize) < CLIPMAP_LEVELS {
+                        encoder.clear_buffer(
+                            &self.pointer_grid_buf,
+                            (lvl as u64) * level_bytes,
+                            Some(level_bytes),
+                        );
+                    }
+                }
             }
 
             // 2. Scatter dirty toroidal pointer updates on GPU
