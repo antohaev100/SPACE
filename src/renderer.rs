@@ -614,6 +614,8 @@ mod gpu {
         bloom_v_bg: wgpu::BindGroup,
         composite_bg: wgpu::BindGroup,
 
+        raymarch_ablation_mask: u32,
+
         #[cfg(feature = "debug_vis")]
         debug: DebugGpuResources,
     }
@@ -1769,6 +1771,7 @@ mod gpu {
                 queue,
                 width,
                 height,
+                raymarch_ablation_mask: 0,
                 frame_buf,
                 star_buf,
                 planet_buf,
@@ -2387,6 +2390,10 @@ mod gpu {
             self.debug.slice_result.lock().ok().and_then(|mut g| g.take())
         }
 
+        pub fn set_raymarch_ablation_mask(&mut self, mask: u32) {
+            self.raymarch_ablation_mask = mask;
+        }
+
         pub fn take_clipmap_stats(&self) -> Option<[u32; 4]> {
             self.stats_result.lock().ok().and_then(|mut g| g.take())
         }
@@ -2491,7 +2498,7 @@ mod gpu {
                 self.width,
                 self.height,
                 time_sec,
-                reclaim_count as u32,
+                self.raymarch_ablation_mask,
             );
 
             self.queue

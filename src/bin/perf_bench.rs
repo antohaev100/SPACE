@@ -36,6 +36,7 @@ enum RunMode {
     VisualOnly,
     DebugOnly,
     Full,
+    Ablate,
 }
 
 impl RunMode {
@@ -173,6 +174,7 @@ fn parse_args() -> Result<CliArgs, String> {
                     "visual-only" | "visual" => RunMode::VisualOnly,
                     "debug" | "debug-only" => RunMode::DebugOnly,
                     "full" => RunMode::Full,
+                    "ablate" | "ablation" => RunMode::Ablate,
                     other => return Err(format!("Unknown --mode '{other}'")),
                 };
             }
@@ -1477,6 +1479,240 @@ fn main() {
         args.scale,
         resolved_profile
     );
+
+    if args.mode == RunMode::Ablate {
+        #[derive(Serialize)]
+        struct AblationPassResult {
+            name: String,
+            mask: u32,
+            raymarch_ms: f32,
+            gpu_total_ms: f32,
+            avg_fps: f32,
+        }
+        #[derive(Serialize)]
+        struct AblationScenarioResult {
+            id: String,
+            passes: Vec<AblationPassResult>,
+            atmo_ms: f32,
+            ao_ms: f32,
+            shadows_ms: f32,
+            material_ms: f32,
+            normals_ms: f32,
+            primary_total_ms: f32,
+            grass_primary_ms: f32,
+            pure_brick_primary_ms: f32,
+            grass_full_delta_ms: f32,
+            cost_over_240_ms: f32,
+            empty_promote_delta_ms: f32,
+        }
+        #[derive(Serialize)]
+        struct AblationReport {
+            commit: String,
+            gpu: String,
+            resolution: [u32; 2],
+            scale: f32,
+            scenarios: Vec<AblationScenarioResult>,
+        }
+
+        let configs: &[(&str, u32)] = &[
+            ("full", 0),
+            ("no_atmo", 1),
+            ("no_atmo_ao", 3),
+            ("no_atmo_ao_shd", 7),
+            ("no_mat", 15),
+            ("pure_primary", 31),
+            ("primary_no_grass", 63),
+            ("full_no_grass", 32),
+            ("full_no_promote", 64),
+            ("full_cost240", 128),
+        ];
+
+        let viewport_width = ((args.width as f64) / (args.scale as f64)).round() as u32;
+        let fixed_dt = 1.0 / 60.0;
+        let mut results: Vec<AblationScenarioResult> = Vec::new();
+        let mut unified_scenarios: Vec<UnifiedScenarioReport> = Vec::new();
+
+        for &sc in &args.scenarios {
+            eprintln!("=== Ablation profiling: {} ===", sc.slug());
+            let mut passes = Vec::with_capacity(configs.len());
+            let mut full_perf_block: Option<UnifiedPerfBlock> = None;
+
+            for &(cname, mask) in configs {
+                renderer.set_raymarch_ablation_mask(mask);
+                let mut state = EngineState::from_system_surface(&system);
+                state.set_resolution_scale(args.scale);
+                let mut clipmap = ClipmapManager::new();
+                let mut input = InputState::default();
+                let mut debug_state = DebugState::default();
+                let mut bench = BenchmarkRunner::new();
+                let mut sim_time_sec = 0.0f32;
+                let mut last_gpu = GpuPassTimings::default();
+
+                bench.start(vec![sc], &mut state, &mut system, &mut clipmap);
+                while bench.active {
+                    let t_frame0 = now_ms();
+                    bench.step_active(fixed_dt, &mut state, &mut input, &mut system);
+                    debug_state.frame_index = debug_state.frame_index.wrapping_add(1);
+                    let update = clipmap.update_with_forced_level(
+                        state.position,
+                        state.horizontal_fov,
+                        viewport_width,
+                        state.resolution_scale,
+                        &system,
+                        -1,
+                    );
+                    let (pack_ms, enc_ms) = renderer.render(
+                        &state,
+                        &system,
+                        &clipmap,
+                        &update,
+                        sim_time_sec,
+                        &debug_state,
+                        None,
+                    );
+                    sim_time_sec += fixed_dt as f32;
+                    if let Some(gpu_t) = renderer.take_gpu_timings() {
+                        last_gpu = gpu_t;
+                    }
+                    if let Some([free_top, _job_cnt, tot_baked, tot_freed]) =
+                        renderer.take_clipmap_stats()
+                    {
+                        clipmap.apply_gpu_stats(free_top, tot_baked, tot_freed);
+                    }
+                    let t_frame1 = now_ms();
+                    let sample = FrameTimings {
+                        frame_dt_ms: (t_frame1 - t_frame0) as f32,
+                        cpu_resize_ms: 0.0,
+                        cpu_physics_ms: 0.0,
+                        cpu_clipmap: clipmap.last_timings,
+                        cpu_pack_upload_ms: pack_ms,
+                        cpu_encode_submit_ms: enc_ms,
+                        cpu_hud_ms: 0.0,
+                        gpu: last_gpu,
+                        bricks_baked: clipmap.bricks_baked_last_frame as u32,
+                        bricks_freed: clipmap.bricks_freed_last_frame as u32,
+                        pointer_updates: update.reclaim_tasks.len() as u32,
+                    };
+                    bench.record_frame(
+                        sample,
+                        &mut state,
+                        &mut system,
+                        &mut clipmap,
+                        args.width,
+                        args.height,
+                    );
+                }
+
+                let json = bench.final_json.expect("Ablation perf JSON missing");
+                let suite: BenchmarkSuiteReport =
+                    serde_json::from_str(&json).expect("Failed parsing ablation JSON");
+                let rep = &suite.scenarios[0];
+                if mask == 0 {
+                    full_perf_block = Some(scenario_to_perf_block(rep));
+                }
+                eprintln!(
+                    "  {:<18} mask={:<3} | raymarch={:6.2}ms | gpu_tot={:6.2}ms | fps={:5.1}",
+                    cname, mask, rep.gpu_raymarch_avg_ms, rep.gpu_total.avg_ms, rep.avg_fps
+                );
+                passes.push(AblationPassResult {
+                    name: cname.to_string(),
+                    mask,
+                    raymarch_ms: rep.gpu_raymarch_avg_ms,
+                    gpu_total_ms: rep.gpu_total.avg_ms,
+                    avg_fps: rep.avg_fps,
+                });
+            }
+
+            let rm = |idx: usize| passes[idx].raymarch_ms;
+            let res = AblationScenarioResult {
+                id: sc.slug().to_string(),
+                atmo_ms: rm(0) - rm(1),
+                ao_ms: rm(1) - rm(2),
+                shadows_ms: rm(2) - rm(3),
+                material_ms: rm(3) - rm(4),
+                normals_ms: rm(4) - rm(5),
+                primary_total_ms: rm(5),
+                grass_primary_ms: rm(5) - rm(6),
+                pure_brick_primary_ms: rm(6),
+                grass_full_delta_ms: rm(0) - rm(7),
+                empty_promote_delta_ms: rm(8) - rm(0),
+                cost_over_240_ms: rm(0) - rm(9),
+                passes,
+            };
+            results.push(res);
+            unified_scenarios.push(UnifiedScenarioReport {
+                id: sc.slug().to_string(),
+                label: sc.label().to_string(),
+                status: "pass".to_string(),
+                perf: full_perf_block,
+                visual: None,
+                debug: None,
+            });
+        }
+        renderer.set_raymarch_ablation_mask(0);
+
+        println!("\n=== RAYMARCH STAGE ABLATION BREAKDOWN (ms, GPU timestamps) ===");
+        println!(
+            "{:<24} {:>6} | {:>6} {:>6} {:>6} {:>6} {:>6} | {:>6} {:>6} {:>6} | {:>6} {:>6}",
+            "Scenario",
+            "Full",
+            "Brick",
+            "GrassP",
+            "Norm",
+            "Mat",
+            "Shd",
+            "AO",
+            "Atmo",
+            "GrFull",
+            ">240c",
+            "NoPrm"
+        );
+        println!("{}", "-".repeat(112));
+        for r in &results {
+            println!(
+                "{:<24} {:>6.2} | {:>6.2} {:>6.2} {:>6.2} {:>6.2} {:>6.2} | {:>6.2} {:>6.2} {:>6.2} | {:>6.2} {:>+6.2}",
+                r.id,
+                r.passes[0].raymarch_ms,
+                r.pure_brick_primary_ms,
+                r.grass_primary_ms,
+                r.normals_ms,
+                r.material_ms,
+                r.shadows_ms,
+                r.ao_ms,
+                r.atmo_ms,
+                r.grass_full_delta_ms,
+                r.cost_over_240_ms,
+                r.empty_promote_delta_ms,
+            );
+        }
+
+        let ablation_report = AblationReport {
+            commit: git_short_sha(),
+            gpu: renderer.adapter_name().to_string(),
+            resolution: [args.width, args.height],
+            scale: args.scale,
+            scenarios: results,
+        };
+        let ab_json = serde_json::to_string_pretty(&ablation_report).expect("Serialize ablation");
+        let _ = save_json(&args.output_dir.join("ablation.json"), &ab_json);
+
+        let unified = UnifiedReport {
+            meta: UnifiedMeta {
+                commit: git_short_sha(),
+                gpu: renderer.adapter_name().to_string(),
+                driver: renderer.adapter_driver().to_string(),
+                resolution: [args.width, args.height],
+                resolution_scale: args.scale,
+                seed: args.seed,
+                gpu_timestamps_supported: renderer.gpu_timestamps_supported(),
+                debug_profile: "ablate".to_string(),
+            },
+            scenarios: unified_scenarios,
+        };
+        let rep_json = serde_json::to_string_pretty(&unified).expect("Serialize report");
+        let _ = save_json(&args.output_dir.join("report.json"), &rep_json);
+        return;
+    }
 
     // --- PASS 1: Performance Benchmark (zero texture readbacks during timing) ---
     let perf_report: Option<BenchmarkSuiteReport> = if args.mode.run_perf() {

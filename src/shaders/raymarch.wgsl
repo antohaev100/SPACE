@@ -517,6 +517,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let pixel_angle = frame.pixel_angle_res_time.x;
     let occ_lo = frame.occupancy.x;
     let occ_hi = frame.occupancy.y;
+    let ablation = frame.counts.w;
+    let cost_cap = select(720u, 240u, (ablation & 128u) != 0u);
 
     // 1. Broadphase analytical bounding-sphere test across Stars
     var nearest_star_t: f32 = 1e30;
@@ -629,7 +631,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         var air_clearance: f32 = 0.0;
 
         for (var iter: u32 = 0u; iter < 300u; iter = iter + 1u) {
-            if (cost >= 720u || t > t_limit) {
+            if (cost >= cost_cap || t > t_limit) {
                 break;
             }
             let p = rd * t;
@@ -670,26 +672,28 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                         var es_l = s_l;
                         var eb_l = b_l;
                         var egrid_span = grid_span;
-                        var k_up = next_populated_level(occ_lo, occ_hi, k + 1u);
-                        while (k_up < CLIPMAP_LEVELS) {
-                            let um = level_metas[k_up];
-                            let us_l = um.rel_origin_voxel.w;
-                            let ub_l = us_l * 8.0;
-                            let ugrid = ub_l * 32.0;
-                            let urel = p - um.rel_origin_voxel.xyz;
-                            if (all(urel >= vec3<f32>(0.0)) && all(urel < vec3<f32>(ugrid))) {
-                                let ucell = vec3<u32>(floor(urel / ub_l));
-                                let ut = (ucell + um.origin_mod.xyz) & vec3<u32>(31u);
-                                let uslot = k_up * GRID_SLOTS_PER_LEVEL + ut.z * 1024u + ut.y * 32u + ut.x;
-                                if (pointer_grids[uslot] == GPU_CELL_EMPTY) {
-                                    ek = k_up;
-                                    elmeta = um;
-                                    es_l = us_l;
-                                    eb_l = ub_l;
-                                    egrid_span = ugrid;
+                        if ((ablation & 64u) == 0u) {
+                            var k_up = next_populated_level(occ_lo, occ_hi, k + 1u);
+                            while (k_up < CLIPMAP_LEVELS) {
+                                let um = level_metas[k_up];
+                                let us_l = um.rel_origin_voxel.w;
+                                let ub_l = us_l * 8.0;
+                                let ugrid = ub_l * 32.0;
+                                let urel = p - um.rel_origin_voxel.xyz;
+                                if (all(urel >= vec3<f32>(0.0)) && all(urel < vec3<f32>(ugrid))) {
+                                    let ucell = vec3<u32>(floor(urel / ub_l));
+                                    let ut = (ucell + um.origin_mod.xyz) & vec3<u32>(31u);
+                                    let uslot = k_up * GRID_SLOTS_PER_LEVEL + ut.z * 1024u + ut.y * 32u + ut.x;
+                                    if (pointer_grids[uslot] == GPU_CELL_EMPTY) {
+                                        ek = k_up;
+                                        elmeta = um;
+                                        es_l = us_l;
+                                        eb_l = ub_l;
+                                        egrid_span = ugrid;
+                                    }
                                 }
+                                k_up = next_populated_level(occ_lo, occ_hi, k_up + 1u);
                             }
-                            k_up = next_populated_level(occ_lo, occ_hi, k_up + 1u);
                         }
                         // Fast inner DDA loop: zip across consecutive verified-empty cells in coarsest empty level ek
                         var t_cur = t;
@@ -728,7 +732,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                             let d = sample_brick_sdf(brick_idx, local_frac, s_l);
                             // Inside the 13cm grass hull within 6m of camera on vegetated worlds, hand off to exact analytical SDF
                             // (capped at cost < 180 so grazing ridge rays NEVER run out of budget before hitting distant hills!)
-                            if (t < 6.0 && target_voxel < 0.011 && d < 0.13 && body_flora > 0.05 && cost < 180u) {
+                            if ((ablation & 32u) == 0u && t < 6.0 && target_voxel < 0.011 && d < 0.13 && body_flora > 0.05 && cost < 180u) {
                                 break;
                             }
                             let brick_eps = max(eps * 0.45, s_l * 0.04);
@@ -876,15 +880,23 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (hit_surface) {
         let hit_p = rd * t_hit;
         let hit_voxel = max(0.001, t_hit * pixel_angle);
-        let normal = estimate_normal(target_kind, target_idx, hit_p, hit_voxel, hit_brick_idx, hit_level);
         var body: BodyGpu;
         if (target_kind == 1u) {
             body = planets[target_idx];
         } else {
             body = moons[target_idx];
         }
+        let r_up = body_radial_up(body, hit_p);
 
-        let mat = evaluate_body_material(body, hit_p, normal, hit_voxel, t_hit);
+        var normal = r_up;
+        if ((ablation & 16u) == 0u) {
+            normal = estimate_normal(target_kind, target_idx, hit_p, hit_voxel, hit_brick_idx, hit_level);
+        }
+
+        var mat = SurfaceMat(vec3<f32>(0.25, 0.42, 0.22), 0.85, 0.04, 0.0);
+        if ((ablation & 8u) == 0u) {
+            mat = evaluate_body_material(body, hit_p, normal, hit_voxel, t_hit);
+        }
         let albedo = mat.albedo;
         var shade_n = normal;
         if (mat.is_water > 0.5 && body.ridge_dist.w < 1.5e9 && hit_voxel < 250.0) {
@@ -894,7 +906,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let wave_scale = clamp(0.035 / max(hit_voxel * 0.06, 1.0), 0.004, 0.035);
             let wx = sin(wp.x * 0.65 + t_sec * 1.2 + wp.z * 0.35);
             let wz = cos(wp.z * 0.72 - t_sec * 0.9 + wp.x * 0.28);
-            let r_up = body_radial_up(body, hit_p);
             let tang = normalize(cross(r_up, select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(r_up.y) > 0.9)));
             let bitang = cross(r_up, tang);
             shade_n = normalize(normal + (tang * wx + bitang * wz) * wave_scale);
@@ -903,7 +914,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         // Dominant star lighting (up to 2 brightest stars, Spec §3.3)
         var direct = vec3<f32>(0.0);
         let star_count = min(frame.counts.x, 2u);
-        let r_up = body_radial_up(body, hit_p);
         let ndotv = max(dot(shade_n, -rd), 0.0);
         let fresnel = pow(1.0 - ndotv, 4.0);
         // IQ's low-iter terrain normal Fresnel sheen for lush rolling meadows & hills
@@ -921,7 +931,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
             let sun_peak = max(s.color_lum.r, max(s.color_lum.g, s.color_lum.b)) * s.color_lum.w * ndotl;
             var shadow: f32 = 1.0;
-            if (ndotl > 0.015 && sun_peak > 0.012) {
+            if ((ablation & 4u) == 0u && ndotl > 0.015 && sun_peak > 0.012) {
                 shadow = trace_shadow(
                     hit_p + normal * max(hit_voxel * 4.0, 0.0015),
                     light_dir,
@@ -945,7 +955,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
         // Only trace 2-tap SDF AO in shadow/terminator where ambient fill is actually visible
         var ao: f32 = 1.0;
-        if (max(direct.r, max(direct.g, direct.b)) < 0.22 && mat.is_water < 0.5) {
+        if ((ablation & 2u) == 0u && max(direct.r, max(direct.g, direct.b)) < 0.22 && mat.is_water < 0.5) {
             ao = compute_sdf_ao(target_kind, target_idx, hit_p, normal, hit_voxel, hit_level);
         }
         // Atmospheric hemisphere sky fill light (balanced so shadows keep rich depth without washing out lush greens)
@@ -953,7 +963,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let hemi = 0.40 + 0.60 * max(dot(shade_n, r_up), 0.0);
         let sky_fill = body.atmo_col_dens.rgb * (0.055 * clamp(body.atmo_col_dens.w, 0.0, 1.2) * day_sky * hemi);
         let ambient = albedo * (vec3<f32>(0.028, 0.032, 0.040) + sky_fill) * ao;
-        let lit_col = apply_atmosphere_body(direct + ambient, rd, t_hit, true, body);
+        var lit_col = direct + ambient;
+        if ((ablation & 1u) == 0u) {
+            lit_col = apply_atmosphere_body(lit_col, rd, t_hit, true, body);
+        }
         return vec4<f32>(lit_col, 1.0);
     }
 
@@ -974,7 +987,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             }
         }
     }
-    sky = apply_scene_atmosphere(sky, rd, 1e30, false);
+    if ((ablation & 1u) == 0u) {
+        sky = apply_scene_atmosphere(sky, rd, 1e30, false);
+    }
 
     return vec4<f32>(sky, 1.0);
 }
