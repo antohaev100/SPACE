@@ -22,7 +22,7 @@ pub const GPU_CELL_SOLID: u32 = 2;
 pub const GPU_CELL_BRICK_OFFSET: u32 = 3;
 
 pub const MAX_ACTIVE_LEVELS: usize = 16;
-pub const MAX_BRICKS_PER_FRAME: usize = 2048;
+pub const MAX_BRICKS_PER_FRAME: usize = 4096;
 
 /// Voxel spacing s(L) = 0.001 * 2^L meters (Spec §2.2).
 #[inline]

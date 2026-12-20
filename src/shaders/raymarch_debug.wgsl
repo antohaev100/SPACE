@@ -489,21 +489,23 @@ fn trace_shadow_dbg(
                     let t_xyz = (cell + lmeta.origin_mod.xyz) & vec3<u32>(31u);
                     let slot = k * GRID_SLOTS_PER_LEVEL + t_xyz.z * 1024u + t_xyz.y * 32u + t_xyz.x;
                     let ptr = pointer_grids[slot];
-                    if (ptr >= GPU_CELL_BRICK_OFFSET) {
-                        let local_frac = (rel - vec3<f32>(cell) * b_l) / b_l;
-                        d = sample_brick_sdf(ptr - GPU_CELL_BRICK_OFFSET, local_frac, s_l);
-                        brick_samples = brick_samples + 1u;
-                        handled = true;
-                        break;
-                    } else if (ptr == GPU_CELL_SOLID) {
-                        return vec4<f32>(mix(1.0, 0.04, shadow_fade), f32(steps_done), f32(brick_samples), f32(analytic_sdf_evals));
-                    } else if (ptr == GPU_CELL_EMPTY) {
+                    if (ptr == GPU_CELL_EMPTY) {
                         let local_in_cell = rel - vec3<f32>(cell) * b_l;
                         let step_exit = cell_exit_distance(local_in_cell, light_dir, b_l);
                         t = t + max(step_exit + max(s_l * 0.05, 1e-4), base_eps * 2.5);
                         handled = true;
                         d = 1e30;
                         break;
+                    } else if (s_l <= sample_s * 6.0) {
+                        if (ptr >= GPU_CELL_BRICK_OFFSET) {
+                            let local_frac = (rel - vec3<f32>(cell) * b_l) / b_l;
+                            d = sample_brick_sdf(ptr - GPU_CELL_BRICK_OFFSET, local_frac, s_l);
+                            brick_samples = brick_samples + 1u;
+                            handled = true;
+                            break;
+                        } else if (ptr == GPU_CELL_SOLID) {
+                            break;
+                        }
                     }
                 }
                 k = next_populated_level(occ_lo, occ_hi, k + 1u);
@@ -1045,14 +1047,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                         break;
                     } else if (debug.forced_level >= 0 || s_l <= target_voxel * 20.0) {
                         if (ptr == GPU_CELL_SOLID) {
-                            hit_surface = true;
-                            hit_tier = 1u;
-                            t_hit = max(0.0, t - s_l * 0.5);
-                            hit_level = k;
-                            hit_toroidal_slot = t_xyz;
-                            hit_brick_uvw = (rel - vec3<f32>(cell) * b_l) / b_l;
-                            hit_brick_sdf = -s_l;
-                            handled_by_clipmap = true;
+                            // Never snap to a flat cube face; hand off to exact analytical SDF refinement
                             break;
                         } else if (ptr >= GPU_CELL_BRICK_OFFSET) {
                             cost = cost + 2u;

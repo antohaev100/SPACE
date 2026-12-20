@@ -260,7 +260,9 @@ fn classify_cells_common(gid: vec3<u32>, frustum_only: bool) {
         return;
     }
 
-    let thresh = half_diag * 1.35;
+    // Conservative Lipschitz margins: heightfield terrain d = d_sph - h(p) has |grad d| = sqrt(1 + |grad h|^2) > 1.35 on steep cliffs/ridges
+    let empty_thresh = half_diag * 1.50;
+    let solid_thresh = half_diag * 2.25;
     // Small prop-seam guard ONLY within tree canopy altitude band (GPU SDF already evaluates exact local trees!)
     let extra_prop = select(
         0.0,
@@ -268,11 +270,11 @@ fn classify_cells_common(gid: vec3<u32>, frustum_only: bool) {
         s_l < 6.0 && best_flora > 0.05 && best_d_sph < best_max_h + 14.0,
     );
 
-    if (best_d > thresh + extra_prop) {
+    if (best_d > empty_thresh + extra_prop) {
         pointer_grids[slot] = GPU_CELL_EMPTY;
         return;
     }
-    if (best_d < -thresh) {
+    if (best_d < -solid_thresh) {
         pointer_grids[slot] = GPU_CELL_SOLID;
         return;
     }

@@ -289,14 +289,7 @@ fn trace_shadow(
                 let cell = vec3<u32>(floor(rel / b_l));
                 let t_xyz = (cell + lmeta.origin_mod.xyz) & vec3<u32>(31u);
                 let ptr = pointer_grids[k * GRID_SLOTS_PER_LEVEL + t_xyz.z * 1024u + t_xyz.y * 32u + t_xyz.x];
-                if (ptr >= GPU_CELL_BRICK_OFFSET) {
-                    let local_frac = (rel - vec3<f32>(cell) * b_l) / b_l;
-                    d = sample_brick_sdf(ptr - GPU_CELL_BRICK_OFFSET, local_frac, s_l);
-                    handled = true;
-                    break;
-                } else if (ptr == GPU_CELL_SOLID) {
-                    return mix(1.0, 0.04, shadow_fade);
-                } else if (ptr == GPU_CELL_EMPTY) {
+                if (ptr == GPU_CELL_EMPTY) {
                     // Verified empty cell: jump cleanly to cell exit via exact DDA distance
                     let local_in_cell = rel - vec3<f32>(cell) * b_l;
                     let step_exit = cell_exit_distance(local_in_cell, light_dir, b_l);
@@ -304,6 +297,16 @@ fn trace_shadow(
                     handled = true;
                     d = 1e30;
                     break;
+                } else if (s_l <= sample_s * 6.0) {
+                    if (ptr >= GPU_CELL_BRICK_OFFSET) {
+                        let local_frac = (rel - vec3<f32>(cell) * b_l) / b_l;
+                        d = sample_brick_sdf(ptr - GPU_CELL_BRICK_OFFSET, local_frac, s_l);
+                        handled = true;
+                        break;
+                    } else if (ptr == GPU_CELL_SOLID) {
+                        // Fall through to exact terrain SDF so steep slopes / coarse valleys never cast false square shadows
+                        break;
+                    }
                 }
             }
             k = next_populated_level(occ_lo, occ_hi, k + 1u);
@@ -715,11 +718,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                         break;
                     } else if (s_l <= target_voxel * 20.0) {
                         if (ptr == GPU_CELL_SOLID) {
-                            hit_surface = true;
-                            t_hit = max(0.0, t - s_l * 0.5);
-                            target_kind = best_kind;
-                            target_idx = best_idx;
-                            handled_by_clipmap = true;
+                            // Never snap to a flat cube face; hand off to exact analytical SDF refinement
                             break;
                         } else if (ptr >= GPU_CELL_BRICK_OFFSET) {
                             // Allocated 8x8x8 r8snorm brick: single hardware trilinear textureSampleLevel
