@@ -9,6 +9,7 @@
 @group(0) @binding(5) var<storage, read> pointer_grids: array<u32>;
 @group(0) @binding(6) var brick_atlas: texture_3d<f32>;
 @group(0) @binding(7) var brick_sampler: sampler;
+@group(0) @binding(8) var prepass_tex: texture_2d<f32>;
 
 struct VsOut {
     @builtin(position) clip_pos: vec4<f32>,
@@ -503,6 +504,229 @@ fn deep_space_backdrop(rd: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(0.0012, 0.0016, 0.0028);
 }
 
+/// Quarter-resolution conservative cone-marching depth pre-pass (1/16th pixel count, R32Float).
+/// Outputs a mathematically safe starting distance `t_safe` (or `1e20` for verified clear sky across all bodies).
+@fragment
+fn fs_prepass(in: VsOut) -> @location(0) f32 {
+    let ndc = vec2<f32>(in.uv.x * 2.0 - 1.0, 1.0 - in.uv.y * 2.0);
+    let tan_half_fov = frame.cam_right_tan_half_fov.w;
+    let aspect = frame.cam_up_aspect.w;
+    let rd = normalize(
+        frame.cam_fwd_player_scale.xyz
+        + frame.cam_right_tan_half_fov.xyz * (ndc.x * aspect * tan_half_fov)
+        + frame.cam_up_aspect.xyz * (ndc.y * tan_half_fov)
+    );
+
+    let pixel_angle = frame.pixel_angle_res_time.x;
+    let pixel_angle_q = pixel_angle * 4.0;
+    // Half-diagonal of a 4x4 pixel tile is 2.83 * pixel_angle; 3.6x guarantees overlapping cones with zero gaps!
+    let cone_slope = pixel_angle * 3.6;
+    let occ_lo = frame.occupancy.x;
+    let occ_hi = frame.occupancy.y;
+
+    var skip_mask_planets: u32 = 0u;
+    var skip_mask_moons: u32 = 0u;
+    var best_safe_t: f32 = 1e20;
+
+    for (var attempt: u32 = 0u; attempt < 3u; attempt = attempt + 1u) {
+        var best_kind: u32 = 0u;
+        var best_idx: u32 = 0u;
+        var t_enter: f32 = best_safe_t;
+        var t_exit: f32 = -1.0;
+
+        for (var i: u32 = 0u; i < frame.counts.y; i = i + 1u) {
+            if ((skip_mask_planets & (1u << i)) != 0u) { continue; }
+            let b = planets[i];
+            if ((2.0 * b.rel_pos_radius.w) / max(b.ridge_dist.w, 1.0) < 0.75 * pixel_angle) { continue; }
+            let base_r = b.rel_pos_radius.w + b.cam_frac_1m.w * 1.05 + 16.0;
+            let cone_pad = b.ridge_dist.w * cone_slope * 1.5;
+            let hit = ray_sphere_intersect(b.rel_pos_radius.xyz, base_r + cone_pad, rd);
+            if (hit.y > 0.0) {
+                let t0 = max(0.0, hit.x);
+                if (t0 < t_enter) {
+                    // Sub-cone distant body: bail conservatively so full-res marches it directly
+                    if (base_r <= b.ridge_dist.w * cone_slope * 2.0) {
+                        return 0.0;
+                    }
+                    t_enter = t0;
+                    t_exit = hit.y;
+                    best_kind = 1u;
+                    best_idx = i;
+                }
+            }
+        }
+        for (var i: u32 = 0u; i < frame.counts.z; i = i + 1u) {
+            if ((skip_mask_moons & (1u << i)) != 0u) { continue; }
+            let b = moons[i];
+            if ((2.0 * b.rel_pos_radius.w) / max(b.ridge_dist.w, 1.0) < 0.75 * pixel_angle) { continue; }
+            let base_r = b.rel_pos_radius.w + b.cam_frac_1m.w * 1.05 + 16.0;
+            let cone_pad = b.ridge_dist.w * cone_slope * 1.5;
+            let hit = ray_sphere_intersect(b.rel_pos_radius.xyz, base_r + cone_pad, rd);
+            if (hit.y > 0.0) {
+                let t0 = max(0.0, hit.x);
+                if (t0 < t_enter) {
+                    if (base_r <= b.ridge_dist.w * cone_slope * 2.0) {
+                        return 0.0;
+                    }
+                    t_enter = t0;
+                    t_exit = hit.y;
+                    best_kind = 2u;
+                    best_idx = i;
+                }
+            }
+        }
+
+        if (best_kind == 0u) {
+            break;
+        }
+        if (best_kind == 1u) {
+            skip_mask_planets = skip_mask_planets | (1u << best_idx);
+        } else {
+            skip_mask_moons = skip_mask_moons | (1u << best_idx);
+        }
+
+        let body_center = select(moons[best_idx].rel_pos_radius.xyz, planets[best_idx].rel_pos_radius.xyz, best_kind == 1u);
+        let max_h = select(moons[best_idx].cam_frac_1m.w, planets[best_idx].cam_frac_1m.w, best_kind == 1u);
+        let max_shell = max_h * 1.05 + 16.0;
+        let t_limit = min(t_exit, best_safe_t);
+        var t = t_enter;
+        var cost: u32 = 0u;
+        var body_hit = false;
+        var escaped = false;
+
+        for (var iter: u32 = 0u; iter < 140u; iter = iter + 1u) {
+            if (cost >= 240u) {
+                best_safe_t = min(best_safe_t, max(0.0, t - max(t * cone_slope * 2.2, 0.05)));
+                body_hit = true;
+                break;
+            }
+            if (t > t_limit) {
+                escaped = true;
+                break;
+            }
+            let p = rd * t;
+            let r_cone = t * cone_slope;
+            let sph_pair = eval_target_sph_pair(best_kind, best_idx, p);
+            let d_sph = sph_pair.x;
+            let r_dot = dot(rd, p - body_center);
+            if (d_sph > max_shell + r_cone * 1.6 && r_dot > 0.0) {
+                escaped = true;
+                break;
+            }
+
+            let target_voxel = max(0.001, t * pixel_angle_q);
+            let cheb = max(abs(p.x), max(abs(p.y), abs(p.z)));
+            let min_s = max(target_voxel, cheb * (1.0 / 136.0));
+            let min_l = u32(clamp(floor(log2(min_s * 1000.0)), 0.0, 53.0));
+
+            var k = next_populated_level(occ_lo, occ_hi, min_l);
+            var handled = false;
+            while (k < CLIPMAP_LEVELS) {
+                let lmeta = level_metas[k];
+                let s_l = lmeta.rel_origin_voxel.w;
+                let b_l = s_l * 8.0;
+                let grid_span = b_l * 32.0;
+                let rel = p - lmeta.rel_origin_voxel.xyz;
+                if (all(rel >= vec3<f32>(0.0)) && all(rel < vec3<f32>(grid_span))) {
+                    let cell = vec3<u32>(floor(rel / b_l));
+                    let t_xyz = (cell + lmeta.origin_mod.xyz) & vec3<u32>(31u);
+                    let slot = k * GRID_SLOTS_PER_LEVEL + t_xyz.z * 1024u + t_xyz.y * 32u + t_xyz.x;
+                    let ptr = pointer_grids[slot];
+                    if (ptr == GPU_CELL_EMPTY) {
+                        var t_cur = t;
+                        for (var dda: u32 = 0u; dda < 16u; dda = dda + 1u) {
+                            let rel_c = rd * t_cur - lmeta.rel_origin_voxel.xyz;
+                            if (any(rel_c < vec3<f32>(0.0)) || any(rel_c >= vec3<f32>(grid_span))) {
+                                break;
+                            }
+                            let cell_c = vec3<u32>(floor(rel_c / b_l));
+                            let tc = (cell_c + lmeta.origin_mod.xyz) & vec3<u32>(31u);
+                            let sc = k * GRID_SLOTS_PER_LEVEL + tc.z * 1024u + tc.y * 32u + tc.x;
+                            if (pointer_grids[sc] != GPU_CELL_EMPTY) {
+                                break;
+                            }
+                            let local_in_cell = rel_c - vec3<f32>(cell_c) * b_l;
+                            t_cur = t_cur + cell_exit_distance(local_in_cell, rd, b_l) + max(s_l * 0.05, 1e-4);
+                            cost = cost + 1u;
+                            if (t_cur > t_limit || cost >= 240u) {
+                                break;
+                            }
+                        }
+                        t = t_cur;
+                        handled = true;
+                        break;
+                    } else if (s_l <= target_voxel * 20.0) {
+                        if (ptr == GPU_CELL_SOLID) {
+                            best_safe_t = min(best_safe_t, max(0.0, t - max(r_cone * 2.2, s_l * 2.0)));
+                            body_hit = true;
+                            handled = true;
+                            break;
+                        } else if (ptr >= GPU_CELL_BRICK_OFFSET) {
+                            let brick_idx = ptr - GPU_CELL_BRICK_OFFSET;
+                            let cell_min = lmeta.rel_origin_voxel.xyz + vec3<f32>(cell) * b_l;
+                            let inv_bl = 1.0 / b_l;
+                            var t_b = t;
+                            for (var bs: u32 = 0u; bs < 8u; bs = bs + 1u) {
+                                let local_frac = (rd * t_b - cell_min) * inv_bl;
+                                if (any(local_frac < vec3<f32>(0.0)) || any(local_frac >= vec3<f32>(1.0))) {
+                                    break;
+                                }
+                                cost = cost + 2u;
+                                let d = sample_brick_sdf(brick_idx, local_frac, s_l);
+                                let rc = t_b * cone_slope;
+                                if (d <= rc * 1.55 + s_l * 0.75) {
+                                    best_safe_t = min(best_safe_t, max(0.0, t_b - max(rc * 2.2, s_l * 2.0)));
+                                    body_hit = true;
+                                    break;
+                                }
+                                let max_cell_step = cell_exit_distance(local_frac * b_l, rd, b_l) + max(s_l * 0.05, 1e-4);
+                                let step_d = max((d - rc * 1.1) * 0.70, max(s_l * 0.25, rc * 0.25));
+                                if (step_d >= max_cell_step) {
+                                    t_b = t_b + max_cell_step;
+                                    break;
+                                }
+                                t_b = t_b + step_d;
+                                if (t_b > t_limit || cost >= 240u) {
+                                    break;
+                                }
+                            }
+                            t = t_b;
+                            handled = true;
+                            break;
+                        }
+                    }
+                }
+                k = next_populated_level(occ_lo, occ_hi, k + 1u);
+            }
+
+            if (body_hit) {
+                break;
+            }
+            if (!handled) {
+                if (d_sph > max_shell + r_cone * 1.5) {
+                    cost = cost + 1u;
+                    t = t + max((d_sph - (max_shell + r_cone * 1.2)) * 0.90, max(target_voxel, 0.05));
+                } else {
+                    cost = cost + 5u;
+                    let d = eval_target_body_at_sph(best_kind, best_idx, p, sph_pair, max(target_voxel, r_cone * 0.25));
+                    if (d <= r_cone * 1.65 + target_voxel * 1.5) {
+                        best_safe_t = min(best_safe_t, max(0.0, t - max(r_cone * 2.4, target_voxel * 2.5)));
+                        body_hit = true;
+                        break;
+                    }
+                    t = t + max((d - r_cone * 1.1) * 0.72, max(target_voxel, r_cone * 0.25));
+                }
+            }
+        }
+        // If loop hit the 140-iteration cap without exiting cleanly, stop conservatively before current t
+        if (!body_hit && !escaped) {
+            best_safe_t = min(best_safe_t, max(0.0, t - max(t * cone_slope * 2.2, 0.05)));
+        }
+    }
+
+    return best_safe_t;
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let ndc = vec2<f32>(in.uv.x * 2.0 - 1.0, 1.0 - in.uv.y * 2.0);
@@ -540,8 +764,24 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
 
+    // 1b. Read 3x3 conservative minimum start distance from quarter-res depth pre-pass
+    var t_pre: f32 = 0.0;
+    if ((ablation & 256u) == 0u) {
+        let pre_dim = vec2<i32>(textureDimensions(prepass_tex));
+        let max_c = pre_dim - vec2<i32>(1);
+        let center_c = clamp(vec2<i32>(in.uv * vec2<f32>(pre_dim)), vec2<i32>(0), max_c);
+        var t_min_pre: f32 = 1e20;
+        for (var oy: i32 = -1; oy <= 1; oy = oy + 1) {
+            for (var ox: i32 = -1; ox <= 1; ox = ox + 1) {
+                let c = clamp(center_c + vec2<i32>(ox, oy), vec2<i32>(0), max_c);
+                t_min_pre = min(t_min_pre, textureLoad(prepass_tex, c, 0).r);
+            }
+        }
+        t_pre = t_min_pre;
+    }
+
     // 2. Multi-body broadphase + ray-march (up to 3 shells near-to-far, zero candidate-array register bloat).
-    // If a ray grazes a foreground moon's outer bounding shell and misses terrain, it continues to any body behind it.
+    // If all 9 surrounding quarter-res cones verified clear sky (t_pre > 1e19), skip body marching completely!
     var hit_surface = false;
     var t_hit: f32 = 1e30;
     var hit_brick_idx: u32 = 0xFFFFFFFFu;
@@ -551,7 +791,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var skip_mask_planets: u32 = 0u;
     var skip_mask_moons: u32 = 0u;
 
-    for (var attempt: u32 = 0u; attempt < 3u; attempt = attempt + 1u) {
+    let max_attempts = select(3u, 0u, t_pre > 1e19);
+    for (var attempt: u32 = 0u; attempt < max_attempts; attempt = attempt + 1u) {
         var best_kind: u32 = 0u;
         var best_idx: u32 = 0u;
         var t_enter: f32 = nearest_star_t;
@@ -612,10 +853,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let body_center = select(moons[best_idx].rel_pos_radius.xyz, planets[best_idx].rel_pos_radius.xyz, best_kind == 1u);
         let body_radius = select(moons[best_idx].rel_pos_radius.w, planets[best_idx].rel_pos_radius.w, best_kind == 1u);
         let max_h = select(moons[best_idx].cam_frac_1m.w, planets[best_idx].cam_frac_1m.w, best_kind == 1u);
-        let body_flora = select(moons[best_idx].biome_params.y, planets[best_idx].biome_params.y, best_kind == 1u);
         let max_shell = max_h * 1.05 + 16.0;
         let t_limit = min(t_exit, nearest_star_t);
-        var t = t_enter;
+        var t = max(t_enter, t_pre);
+        if (t > t_limit) {
+            continue;
+        }
 
         // Cost-weighted traversal budget: empty skips = 1, bricks = 2, analytical = 6.
         // Tracks minimum approach along the ray so grazing ridge crests never tear into black sky.
@@ -666,52 +909,23 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                     let ptr = pointer_grids[slot];
 
                     if (ptr == GPU_CELL_EMPTY) {
-                        // Promote to coarsest populated level whose cell at p is also verified EMPTY
-                        var ek = k;
-                        var elmeta = lmeta;
-                        var es_l = s_l;
-                        var eb_l = b_l;
-                        var egrid_span = grid_span;
-                        if ((ablation & 64u) == 0u) {
-                            var k_up = next_populated_level(occ_lo, occ_hi, k + 1u);
-                            while (k_up < CLIPMAP_LEVELS) {
-                                let um = level_metas[k_up];
-                                let us_l = um.rel_origin_voxel.w;
-                                let ub_l = us_l * 8.0;
-                                let ugrid = ub_l * 32.0;
-                                let urel = p - um.rel_origin_voxel.xyz;
-                                if (all(urel >= vec3<f32>(0.0)) && all(urel < vec3<f32>(ugrid))) {
-                                    let ucell = vec3<u32>(floor(urel / ub_l));
-                                    let ut = (ucell + um.origin_mod.xyz) & vec3<u32>(31u);
-                                    let uslot = k_up * GRID_SLOTS_PER_LEVEL + ut.z * 1024u + ut.y * 32u + ut.x;
-                                    if (pointer_grids[uslot] == GPU_CELL_EMPTY) {
-                                        ek = k_up;
-                                        elmeta = um;
-                                        es_l = us_l;
-                                        eb_l = ub_l;
-                                        egrid_span = ugrid;
-                                    }
-                                }
-                                k_up = next_populated_level(occ_lo, occ_hi, k_up + 1u);
-                            }
-                        }
-                        // Fast inner DDA loop: zip across consecutive verified-empty cells in coarsest empty level ek
+                        // Fast inner DDA loop directly in level k (no costly multi-level k_up promotion scan!)
                         var t_cur = t;
                         for (var dda: u32 = 0u; dda < 16u; dda = dda + 1u) {
-                            let rel_c = rd * t_cur - elmeta.rel_origin_voxel.xyz;
-                            if (any(rel_c < vec3<f32>(0.0)) || any(rel_c >= vec3<f32>(egrid_span))) {
+                            let rel_c = rd * t_cur - lmeta.rel_origin_voxel.xyz;
+                            if (any(rel_c < vec3<f32>(0.0)) || any(rel_c >= vec3<f32>(grid_span))) {
                                 break;
                             }
-                            let cell_c = vec3<u32>(floor(rel_c / eb_l));
-                            let tc = (cell_c + elmeta.origin_mod.xyz) & vec3<u32>(31u);
-                            let sc = ek * GRID_SLOTS_PER_LEVEL + tc.z * 1024u + tc.y * 32u + tc.x;
+                            let cell_c = vec3<u32>(floor(rel_c / b_l));
+                            let tc = (cell_c + lmeta.origin_mod.xyz) & vec3<u32>(31u);
+                            let sc = k * GRID_SLOTS_PER_LEVEL + tc.z * 1024u + tc.y * 32u + tc.x;
                             if (pointer_grids[sc] != GPU_CELL_EMPTY) {
                                 break;
                             }
-                            let local_in_cell = rel_c - vec3<f32>(cell_c) * eb_l;
-                            t_cur = t_cur + cell_exit_distance(local_in_cell, rd, eb_l) + max(es_l * 0.05, 1e-4);
+                            let local_in_cell = rel_c - vec3<f32>(cell_c) * b_l;
+                            t_cur = t_cur + cell_exit_distance(local_in_cell, rd, b_l) + max(s_l * 0.05, 1e-4);
                             cost = cost + 1u;
-                            if (t_cur > t_limit || cost >= 720u) {
+                            if (t_cur > t_limit || cost >= cost_cap) {
                                 break;
                             }
                         }
@@ -725,38 +939,49 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                             // Never snap to a flat cube face; hand off to exact analytical SDF refinement
                             break;
                         } else if (ptr >= GPU_CELL_BRICK_OFFSET) {
-                            // Allocated 8x8x8 r8snorm brick: single hardware trilinear textureSampleLevel
-                            cost = cost + 2u;
+                            // Inner-brick mini-march: stay in brick_idx for up to 8 trilinear taps without re-querying clipmap grids!
                             let brick_idx = ptr - GPU_CELL_BRICK_OFFSET;
-                            let local_frac = (rel - vec3<f32>(cell) * b_l) / b_l;
-                            let d = sample_brick_sdf(brick_idx, local_frac, s_l);
-                            // Inside the 13cm grass hull within 6m of camera on vegetated worlds, hand off to exact analytical SDF
-                            // (capped at cost < 180 so grazing ridge rays NEVER run out of budget before hitting distant hills!)
-                            if ((ablation & 32u) == 0u && t < 6.0 && target_voxel < 0.011 && d < 0.13 && body_flora > 0.05 && cost < 180u) {
-                                break;
+                            let cell_min = lmeta.rel_origin_voxel.xyz + vec3<f32>(cell) * b_l;
+                            let inv_bl = 1.0 / b_l;
+                            var t_b = t;
+                            for (var bs: u32 = 0u; bs < 8u; bs = bs + 1u) {
+                                let local_frac = (rd * t_b - cell_min) * inv_bl;
+                                if (any(local_frac < vec3<f32>(0.0)) || any(local_frac >= vec3<f32>(1.0))) {
+                                    break;
+                                }
+                                cost = cost + 2u;
+                                let d = sample_brick_sdf(brick_idx, local_frac, s_l);
+                                let eps_b = max(0.0005, max(0.001, t_b * pixel_angle) * 0.55);
+                                let brick_eps = max(eps_b * 0.45, s_l * 0.04);
+                                if (d < brick_eps) {
+                                    hit_surface = true;
+                                    t_hit = max(0.0, t_b + min(d, 0.0) * 0.55);
+                                    hit_brick_idx = brick_idx;
+                                    hit_level = k;
+                                    target_kind = best_kind;
+                                    target_idx = best_idx;
+                                    break;
+                                }
+                                if (d < min_d) {
+                                    min_d = d;
+                                    min_eps = brick_eps;
+                                    min_t = t_b;
+                                    min_brick_idx = brick_idx;
+                                    min_level = k;
+                                }
+                                let max_cell_step = cell_exit_distance(local_frac * b_l, rd, b_l) + max(s_l * 0.05, 1e-4);
+                                let relax = select(0.62, 0.78, d > s_l * 1.1);
+                                let step_d = max(d * relax, brick_eps * 0.6);
+                                if (step_d >= max_cell_step) {
+                                    t_b = t_b + max_cell_step;
+                                    break;
+                                }
+                                t_b = t_b + step_d;
+                                if (t_b > t_limit || cost >= cost_cap) {
+                                    break;
+                                }
                             }
-                            let brick_eps = max(eps * 0.45, s_l * 0.04);
-                            if (d < brick_eps) {
-                                hit_surface = true;
-                                t_hit = max(0.0, t + min(d, 0.0) * 0.55);
-                                hit_brick_idx = brick_idx;
-                                hit_level = k;
-                                target_kind = best_kind;
-                                target_idx = best_idx;
-                                handled_by_clipmap = true;
-                                break;
-                            }
-                            if (d < min_d) {
-                                min_d = d;
-                                min_eps = brick_eps;
-                                min_t = t;
-                                min_brick_idx = brick_idx;
-                                min_level = k;
-                            }
-                            let local_in_cell = local_frac * b_l;
-                            let max_cell_step = cell_exit_distance(local_in_cell, rd, b_l) + max(s_l * 0.05, 1e-4);
-                            let relax = select(0.62, 0.78, d > s_l * 1.1);
-                            t = t + min(max(d * relax, brick_eps * 0.6), max_cell_step);
+                            t = t_b;
                             prev_was_analytic = false;
                             air_clearance = 0.0;
                             handled_by_clipmap = true;
@@ -909,6 +1134,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let tang = normalize(cross(r_up, select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(r_up.y) > 0.9)));
             let bitang = cross(r_up, tang);
             shade_n = normalize(normal + (tang * wx + bitang * wz) * wave_scale);
+        } else if (hit_voxel < 0.12 && body.ridge_dist.w < 1.5e9 && body.biome_params.y > 0.05) {
+            // Crisp analytical micro-turf normal perturbation at close range (~5 ALU ops, zero analytical raymarch!)
+            let mp = body.cam_frac_1m.xyz + hit_p;
+            let micro_fade = smoothstep(0.12, 0.008, hit_voxel) * max(dot(normal, r_up), 0.0);
+            let bx = sin(mp.x * 42.0 + mp.z * 19.0) * cos(mp.z * 37.0 - mp.x * 13.0);
+            let bz = cos(mp.z * 46.0 + mp.x * 23.0) * sin(mp.x * 31.0 + mp.z * 17.0);
+            let tang = normalize(cross(r_up, select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(r_up.y) > 0.9)));
+            let bitang = cross(r_up, tang);
+            shade_n = normalize(normal + (tang * bx + bitang * bz) * (0.14 * micro_fade));
         }
 
         // Dominant star lighting (up to 2 brightest stars, Spec §3.3)

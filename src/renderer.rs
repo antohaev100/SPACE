@@ -451,9 +451,9 @@ mod gpu {
     #[cfg(feature = "debug_vis")]
     const ATLAS_SLICE_BYTES: usize = (ATLAS_TEXEL_DIM as usize) * (ATLAS_TEXEL_DIM as usize) * 4; // 262,144 (Rgba8Snorm)
     #[cfg(feature = "debug_vis")]
-    const TS_QUERY_COUNT: u32 = 18; // 9 passes x (begin, end)
+    const TS_QUERY_COUNT: u32 = 20; // 10 passes x (begin, end)
     #[cfg(feature = "debug_vis")]
-    const TS_BUF_BYTES: u64 = 256; // >= 18 * 8 = 144 bytes aligned
+    const TS_BUF_BYTES: u64 = 256; // >= 20 * 8 = 160 bytes aligned
 
     #[cfg(feature = "debug_vis")]
     struct GpuTimestampResources {
@@ -575,6 +575,13 @@ mod gpu {
         #[allow(dead_code)]
         brick_atlas_tex: wgpu::Texture,
         #[allow(dead_code)]
+        brick_atlas_view: wgpu::TextureView,
+        #[allow(dead_code)]
+        brick_sampler: wgpu::Sampler,
+        #[allow(dead_code)]
+        prepass_tex: wgpu::Texture,
+        prepass_view: wgpu::TextureView,
+        #[allow(dead_code)]
         hdr_tex: wgpu::Texture,
         hdr_view: wgpu::TextureView,
         #[allow(dead_code)]
@@ -594,6 +601,7 @@ mod gpu {
         classify_sphere_pipeline: wgpu::ComputePipeline,
         prepare_bake_indirect_pipeline: wgpu::ComputePipeline,
         bake_brick_pipeline: wgpu::ComputePipeline,
+        prepass_pipeline: wgpu::RenderPipeline,
         raymarch_pipeline: wgpu::RenderPipeline,
         subpixel_pipeline: wgpu::RenderPipeline,
         bloom_h_pipeline: wgpu::RenderPipeline,
@@ -608,6 +616,7 @@ mod gpu {
         classify_sphere_bg: wgpu::BindGroup,
         prepare_bake_indirect_bg: wgpu::BindGroup,
         bake_brick_bg: wgpu::BindGroup,
+        prepass_bg: wgpu::BindGroup,
         raymarch_bg: wgpu::BindGroup,
         subpixel_bg: wgpu::BindGroup,
         bloom_h_bg: wgpu::BindGroup,
@@ -938,6 +947,7 @@ mod gpu {
                 ..Default::default()
             });
 
+            let (prepass_tex, prepass_view) = Self::create_prepass_target(&device, width, height);
             let (hdr_tex, hdr_view, bloom_a_tex, bloom_a_view, bloom_b_tex, bloom_b_view) =
                 Self::create_hdr_targets(&device, width, height);
 
@@ -981,6 +991,33 @@ mod gpu {
             let prepare_bake_indirect_pipeline =
                 make_compute("PrepareBakeIndirectPipeline", "prepare_bake_indirect");
             let bake_brick_pipeline = make_compute("BakeBricksPipeline", "bake_bricks");
+
+            let prepass_pipeline =
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("DepthPrepassPipeline"),
+                    layout: None,
+                    vertex: wgpu::VertexState {
+                        module: &raymarch_module,
+                        entry_point: Some("vs_main"),
+                        buffers: &[],
+                        compilation_options: Default::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &raymarch_module,
+                        entry_point: Some("fs_prepass"),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: wgpu::TextureFormat::R32Float,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                        compilation_options: Default::default(),
+                    }),
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: None,
+                    cache: None,
+                });
 
             let raymarch_pipeline =
                 device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -1281,17 +1318,13 @@ mod gpu {
                 ],
             });
 
-            let raymarch_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("RaymarchBG"),
-                layout: &raymarch_pipeline.get_bind_group_layout(0),
+            let prepass_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("DepthPrepassBG"),
+                layout: &prepass_pipeline.get_bind_group_layout(0),
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
                         resource: frame_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: star_buf.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
@@ -1319,6 +1352,20 @@ mod gpu {
                     },
                 ],
             });
+
+            let raymarch_bg = Self::create_raymarch_bg(
+                &device,
+                &frame_buf,
+                &star_buf,
+                &planet_buf,
+                &moon_buf,
+                &level_meta_buf,
+                &pointer_grid_buf,
+                &brick_atlas_view,
+                &brick_sampler,
+                &prepass_view,
+                &raymarch_pipeline,
+            );
 
             let subpixel_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("SubpixelBG"),
@@ -1789,6 +1836,10 @@ mod gpu {
                 stats_in_flight: Arc::new(AtomicBool::new(false)),
                 stats_result: Arc::new(Mutex::new(None)),
                 brick_atlas_tex,
+                brick_atlas_view,
+                brick_sampler,
+                prepass_tex,
+                prepass_view,
                 hdr_tex,
                 hdr_view,
                 bloom_a_tex,
@@ -1803,6 +1854,7 @@ mod gpu {
                 classify_sphere_pipeline,
                 prepare_bake_indirect_pipeline,
                 bake_brick_pipeline,
+                prepass_pipeline,
                 raymarch_pipeline,
                 subpixel_pipeline,
                 bloom_h_pipeline,
@@ -1815,6 +1867,7 @@ mod gpu {
                 classify_sphere_bg,
                 prepare_bake_indirect_bg,
                 bake_brick_bg,
+                prepass_bg,
                 raymarch_bg,
                 subpixel_bg,
                 bloom_h_bg,
@@ -1822,6 +1875,89 @@ mod gpu {
                 composite_bg,
                 #[cfg(feature = "debug_vis")]
                 debug,
+            })
+        }
+
+        fn create_prepass_target(
+            device: &wgpu::Device,
+            width: u32,
+            height: u32,
+        ) -> (wgpu::Texture, wgpu::TextureView) {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("DepthPrepassQuarterTarget"),
+                size: wgpu::Extent3d {
+                    width: width.div_ceil(4).max(1),
+                    height: height.div_ceil(4).max(1),
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R32Float,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            (tex, view)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn create_raymarch_bg(
+            device: &wgpu::Device,
+            frame_buf: &wgpu::Buffer,
+            star_buf: &wgpu::Buffer,
+            planet_buf: &wgpu::Buffer,
+            moon_buf: &wgpu::Buffer,
+            level_meta_buf: &wgpu::Buffer,
+            pointer_grid_buf: &wgpu::Buffer,
+            brick_atlas_view: &wgpu::TextureView,
+            brick_sampler: &wgpu::Sampler,
+            prepass_view: &wgpu::TextureView,
+            raymarch_pipeline: &wgpu::RenderPipeline,
+        ) -> wgpu::BindGroup {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("RaymarchBG"),
+                layout: &raymarch_pipeline.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: frame_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: star_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: planet_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: moon_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: level_meta_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: pointer_grid_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: wgpu::BindingResource::TextureView(brick_atlas_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: wgpu::BindingResource::Sampler(brick_sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 8,
+                        resource: wgpu::BindingResource::TextureView(prepass_view),
+                    },
+                ],
             })
         }
 
@@ -2343,6 +2479,23 @@ mod gpu {
             self.config.height = h;
             self.surface.configure(&self.device, &self.config);
 
+            let (pre_t, pre_v) = Self::create_prepass_target(&self.device, w, h);
+            self.prepass_tex = pre_t;
+            self.prepass_view = pre_v;
+            self.raymarch_bg = Self::create_raymarch_bg(
+                &self.device,
+                &self.frame_buf,
+                &self.star_buf,
+                &self.planet_buf,
+                &self.moon_buf,
+                &self.level_meta_buf,
+                &self.pointer_grid_buf,
+                &self.brick_atlas_view,
+                &self.brick_sampler,
+                &self.prepass_view,
+                &self.raymarch_pipeline,
+            );
+
             let (hdr_t, hdr_v, ba_t, ba_v, bb_t, bb_v) =
                 Self::create_hdr_targets(&self.device, w, h);
             self.hdr_tex = hdr_t;
@@ -2718,6 +2871,49 @@ mod gpu {
                         cpass.dispatch_workgroups_indirect(&self.bake_indirect_buf, 0);
                     }
                 }
+            }
+
+            // 3b. Quarter-Res Conservative Cone-Marching Depth Pre-Pass (width/4 x height/4 R32Float)
+            #[cfg(feature = "debug_vis")]
+            let did_prepass = !use_debug;
+            #[cfg(not(feature = "debug_vis"))]
+            let did_prepass = true;
+
+            if did_prepass {
+                #[cfg(feature = "debug_vis")]
+                let pre_ts = if record_ts {
+                    self.debug.timestamps.as_ref().map(|ts| {
+                        wgpu::RenderPassTimestampWrites {
+                            query_set: &ts.query_set,
+                            beginning_of_pass_write_index: Some(18),
+                            end_of_pass_write_index: Some(19),
+                        }
+                    })
+                } else {
+                    None
+                };
+                #[cfg(not(feature = "debug_vis"))]
+                let pre_ts = None;
+
+                let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("DepthPrepassPass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &self.prepass_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: pre_ts,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                rpass.set_pipeline(&self.prepass_pipeline);
+                rpass.set_bind_group(0, &self.prepass_bg, &[]);
+                rpass.draw(0..3, 0..1);
             }
 
             // 4. Primary Fullscreen Ray-March Pass -> Linear HDR target (no depth buffer)
@@ -3100,6 +3296,7 @@ mod gpu {
                                     } else {
                                         0.0
                                     };
+                                    let prepass_ms = if did_prepass { diff_ms(18, 19) } else { 0.0 };
                                     let gpu_t = GpuPassTimings {
                                         supported: true,
                                         update_pointers_ms: reclaim_ms + classify_ms,
@@ -3108,7 +3305,7 @@ mod gpu {
                                         } else {
                                             0.0
                                         },
-                                        raymarch_ms: diff_ms(8, 9),
+                                        raymarch_ms: prepass_ms + diff_ms(8, 9),
                                         subpixel_ms: diff_ms(10, 11),
                                         bloom_h_ms: diff_ms(12, 13),
                                         bloom_v_ms: diff_ms(14, 15),
