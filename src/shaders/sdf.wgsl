@@ -54,9 +54,12 @@ const GRID_DIM: u32 = 32u;
 const GRID_SLOTS_PER_LEVEL: u32 = 32768u;
 const BRICK_RES: u32 = 8u;
 const ATLAS_BRICKS_PER_AXIS: u32 = 32u;
-const ATLAS_MAX_BRICKS: u32 = ATLAS_BRICKS_PER_AXIS * ATLAS_BRICKS_PER_AXIS * ATLAS_BRICKS_PER_AXIS;
+const ATLAS_BRICKS_Z: u32 = 128u;
+const ATLAS_MAX_BRICKS: u32 = ATLAS_BRICKS_PER_AXIS * ATLAS_BRICKS_PER_AXIS * ATLAS_BRICKS_Z;
 const ATLAS_TEXEL_DIM: f32 = 256.0;
-const BRICK_NORM_RANGE_FACTOR: f32 = 2.0;
+const ATLAS_TEXEL_DIM_Z: f32 = 1024.0;
+const MAX_BRICKS_PER_FRAME: u32 = 4096u;
+const BRICK_NORM_RANGE_FACTOR: f32 = 4.0;
 
 const GPU_CELL_UNINIT: u32 = 0u;
 const GPU_CELL_EMPTY: u32 = 1u;
@@ -741,44 +744,17 @@ fn evaluate_body_props_ex(
         }
     }
 
-    // --- Layer 19: Non-Grid 2-Blade Analytical MonterMan SDF Grass Tufts (3.1cm cell, HUGE jitter -> ZERO diagonal rows!) ---
-    let w_grass = smoothstep(0.011, 0.0025, voxel_spacing);
-    if (include_grass && w_grass > 0.005 && meadow_local > 0.08 && base_sdf < 0.125 && base_sdf > -0.010) {
-        let pc = prop_cell_2d_lt1(cam_uv, frac_uv, 32i, 0.03125, 32.0);
-        let edge_fade = smoothstep(0.0156, 0.0138, max(abs(pc.duv.x), abs(pc.duv.y)));
-        if (edge_fade > 0.001) {
-            let thresh = 1.0 - clamp(0.88 * meadow_local, 0.0, 0.94);
-            for (var gb: u32 = 0u; gb < 2u; gb = gb + 1u) {
-                let gseed = seed + 4549u + gb * 131u;
-                let h = hash2(pc.id.x, pc.id.y, gseed);
-                if (h <= thresh) {
-                    continue;
-                }
-                let v = clamp((h - thresh) / max(1.0 - thresh, 0.01), 0.0, 1.0);
-                // HUGE random jitter (±0.0085m = 55% of cell!) destroys diagonal grid rows while keeping 100% inside edge_fade!
-                let jx = (hash2(pc.id.x, pc.id.y, gseed + 17u) - 0.5) * 0.017;
-                let jy = (hash2(pc.id.x, pc.id.y, gseed + 31u) - 0.5) * 0.017;
-                let blade_h = (0.042 + v * 0.068) * w_grass;
-                let t_h = clamp(base_sdf / max(blade_h, 0.001), 0.0, 1.0);
-                let rand_dir = vec2<f32>(
-                    hash2(pc.id.x, pc.id.y, gseed + 47u) - 0.5,
-                    hash2(pc.id.x, pc.id.y, gseed + 61u) - 0.5,
-                );
-                let lean = (vec2<f32>(0.65, 0.35) + rand_dir * 0.95) * (0.0032 * t_h * t_h);
-                let r_h = length(pc.duv - vec2<f32>(jx, jy) - lean);
-                let blade_r = mix(0.0020, 0.0003, t_h) * w_grass;
-                let dy_g = max(max(base_sdf - blade_h, 0.0), -base_sdf);
-                let dr_g = r_h - blade_r;
-                let d_g = (length(vec2<f32>(max(dr_g, 0.0), dy_g)) + min(max(dr_g, base_sdf - blade_h), 0.0)) * 0.82;
-                let d_bl = mix(d, smin_poly(d, d_g, 0.0012 * w_grass), edge_fade);
-                if (d_bl < d) {
-                    d = d_bl;
-                    if (d_g < base_sdf - 0.00015) {
-                        prop_id = 10.0;
-                        prop_var = t_h;
-                    }
-                }
-            }
+    // --- Layer 19: Brick-Baked Continuous Organic Meadow Turf Relief (grid-free, smooth, zero analytical fallback) ---
+    let w_grass = smoothstep(0.040, 0.008, voxel_spacing);
+    if (include_grass && w_grass > 0.005 && meadow_local > 0.10 && base_sdf < 0.08 && base_sdf > -0.05) {
+        let turf_band = smoothstep(0.08, 0.02, abs(base_sdf));
+        let p_loc = body.cam_frac_1m.xyz + p;
+        let n_mound = value_noise_pow2_lt1(body.cam_cell_1m.xyz, p_loc, 4i, 4.0, seed + 4549u);
+        let n_tussock = value_noise_pow2_lt1(body.cam_cell_1m.xyz, p_loc, 16i, 16.0, seed + 4603u);
+        let turf_h = (0.012 * (0.5 + 0.5 * n_mound) + 0.005 * n_tussock) * w_grass * meadow_local * turf_band;
+        let d_turf = (base_sdf - turf_h) * 0.90;
+        if (d_turf < d) {
+            d = d_turf;
         }
     }
 
@@ -877,7 +853,7 @@ fn evaluate_single_body_sdf_at_sph(
     return evaluate_single_body_sdf_at_sph_ex(body, p, d_sphere, sph_delta, voxel_spacing, true);
 }
 
-/// Brick-baking SDF excludes sub-voxel millimeter grass blades so 8-bit bricks NEVER chop grass!
+/// Brick-baking SDF includes smooth mossy grass tufts directly in fine L00..L04 bricks (100% brick hits!).
 fn evaluate_single_body_sdf_brick(body: BodyGpu, p: vec3<f32>, voxel_spacing: f32) -> f32 {
     let cam_dist = body.ridge_dist.w;
     var sph_delta: f32 = 0.0;
@@ -888,7 +864,7 @@ fn evaluate_single_body_sdf_brick(body: BodyGpu, p: vec3<f32>, voxel_spacing: f3
     } else {
         d_sphere = length(p - body.rel_pos_radius.xyz) - body.rel_pos_radius.w;
     }
-    return evaluate_single_body_sdf_at_sph_ex(body, p, d_sphere, sph_delta, voxel_spacing, false);
+    return evaluate_single_body_sdf_at_sph_ex(body, p, d_sphere, sph_delta, voxel_spacing, true);
 }
 
 fn evaluate_single_body_sdf(body: BodyGpu, p: vec3<f32>, voxel_spacing: f32) -> f32 {
@@ -1068,13 +1044,41 @@ fn evaluate_body_material(
             + col_alpine * wr
             + col_glacier * wg) / w_tot;
 
-        // Rich darkened mossy soil under dense meadow/forest so arching blades pop cleanly (MonterMan reference!)
+        // Soft velvety matte meadow turf under vegetation (procedural multi-scale grass blades & clover detail!)
         let grass_soil_t = clamp((wm + wf) / w_tot, 0.0, 1.0);
-        col = col * mix(1.0, 0.58, grass_soil_t * (1.0 - far_blend));
-        rough = mix(body.basin_rough.w, 0.90, grass_soil_t);
+        col = col * mix(1.0, 0.72, grass_soil_t * (1.0 - far_blend));
+        rough = mix(body.basin_rough.w, 0.93, grass_soil_t);
         rough = mix(rough, 0.32, w_glacier);
-        spec_s = mix(0.18, 0.09, grass_soil_t);
+        spec_s = mix(0.18, 0.035, grass_soil_t);
         spec_s = mix(spec_s, 0.36, w_glacier);
+
+        if (grass_soil_t > 0.08 && hit_voxel < 0.45 && body.ridge_dist.w < 1.5e9) {
+            let turf_w = grass_soil_t * smoothstep(0.45, 0.012, hit_voxel);
+            let p_loc = body.cam_frac_1m.xyz + p;
+            let clump = value_noise_pow2_lt1(body.cam_cell_1m.xyz, p_loc, 4i, 4.0, body.meta_u32.x + 811u);
+            let blade = value_noise_pow2_lt1(body.cam_cell_1m.xyz, p_loc * vec3<f32>(1.0, 0.55, 1.0), 32i, 32.0, body.meta_u32.x + 827u);
+            let fine_blade = value_noise_pow2_lt1(body.cam_cell_1m.xyz, p_loc, 128i, 128.0, body.meta_u32.x + 853u);
+            let tip_t = clamp(0.46 + 0.34 * blade + 0.24 * fine_blade * pixel_layer_weight(0.012, hit_voxel), 0.0, 1.0);
+            let deep_moss = body.flora_col_pad.rgb * vec3<f32>(0.22, 0.36, 0.16);
+            let lush_mid = body.flora_col_pad.rgb * vec3<f32>(0.64, 0.90, 0.34);
+            let sun_tip = body.flora_col_pad.rgb * vec3<f32>(1.10, 1.32, 0.44);
+            var turf_col = mix(deep_moss, lush_mid, smoothstep(0.14, 0.64, tip_t));
+            turf_col = mix(turf_col, sun_tip, smoothstep(0.58, 0.96, tip_t) * (0.55 + 0.45 * clump));
+            // Subtle warm soil pockets between grass clumps so ground has rich organic depth
+            let soil_patch = smoothstep(-0.28, -0.72, clump);
+            turf_col = mix(turf_col, body.basin_rough.rgb * vec3<f32>(0.42, 0.33, 0.22), soil_patch * 0.45);
+            // Delicate meadow clover / wildflower flecks in sunlit lush patches
+            let fl_w = pixel_layer_weight(0.025, hit_voxel) * smoothstep(0.10, 0.55, clump);
+            if (fl_w > 0.02) {
+                let fl_n = value_noise_pow2_lt1(body.cam_cell_1m.xyz, p_loc, 32i, 32.0, body.meta_u32.x + 887u);
+                let fl_mask = smoothstep(0.72, 0.88, fl_n) * fl_w;
+                let fl_col = mix(vec3<f32>(0.88, 0.84, 0.38), vec3<f32>(0.92, 0.90, 0.82), smoothstep(-0.1, 0.4, blade));
+                turf_col = mix(turf_col, fl_col, fl_mask * 0.65);
+            }
+            col = mix(col, turf_col, turf_w * 0.88);
+            rough = mix(rough, 0.94, turf_w * 0.85);
+            spec_s = mix(spec_s, 0.028, turf_w * 0.85);
+        }
 
         // Layer 8: Inland Lake Water / Dry Salt Playa
         if (hit_voxel < 25000.0 && body.ridge_dist.w < 1.5e9) {
@@ -1136,11 +1140,11 @@ fn evaluate_body_material(
                 col = mix(vec3<f32>(0.22, 0.16, 0.10), body.plain_albedo.rgb * 0.60, 0.40) * (0.88 + 0.24 * pvar);
                 rough = 0.82; spec_s = 0.12;
             } else if (pid < 10.5) {
-                // 10: Grass Blade (MonterMan deep shadowed root -> vibrant sunlit yellow-green tip)
-                let root_col = body.flora_col_pad.rgb * vec3<f32>(0.15, 0.22, 0.10);
-                let tip_col = body.flora_col_pad.rgb * vec3<f32>(1.38, 1.68, 0.52);
-                col = mix(root_col, tip_col, pow(clamp(pvar, 0.0, 1.0), 0.78));
-                rough = 0.72; spec_s = 0.18;
+                // 10: Organic Mossy Grass Tuft (deep emerald root -> warm sunlit meadow tip)
+                let root_col = body.flora_col_pad.rgb * vec3<f32>(0.26, 0.40, 0.18);
+                let tip_col = body.flora_col_pad.rgb * vec3<f32>(1.15, 1.40, 0.46);
+                col = mix(root_col, tip_col, pow(clamp(pvar, 0.0, 1.0), 0.75));
+                rough = 0.76; spec_s = 0.15;
             } else {
                 // 11: Gravel / Tiny Stone
                 col = mix(body.ridge_dist.rgb, body.dune_col_pad.rgb, 0.40) * (0.78 + 0.42 * pvar);

@@ -2,7 +2,7 @@ use bytemuck::{Pod, Zeroable};
 
 use crate::clipmap::{CLIPMAP_LEVELS, ClipmapManager, toroidal_mod};
 #[cfg(any(target_arch = "wasm32", feature = "native_bench"))]
-use crate::clipmap::{ClipmapUpdateOutput, MAX_BRICKS_PER_FRAME, MAX_POINTER_UPDATES_PER_FRAME};
+use crate::clipmap::{ClipmapUpdateOutput, MAX_ACTIVE_LEVELS, MAX_BRICKS_PER_FRAME};
 use crate::solar_system::{
     SolarSystem, Vec3, evaluate_macro_terrain_and_grad, quat_basis, v3_len, v3_norm, v3_sub,
 };
@@ -92,9 +92,29 @@ pub struct BrickJobGpu {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
-pub struct PointerUpdateGpu {
-    pub global_slot: u32,
-    pub value: u32,
+pub struct ReclaimTaskGpu {
+    pub level: u32,
+    pub full_clear: u32,
+    pub x_mask: u32,
+    pub y_mask: u32,
+    pub z_mask: u32,
+    pub _pad0: u32,
+    pub _pad1: u32,
+    pub _pad2: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct ClassifyParamsGpu {
+    pub active_count: u32,
+    pub reclaim_count: u32,
+    pub dirty_levels_lo: u32,
+    pub dirty_levels_hi: u32,
+    pub frame_index: u32,
+    pub _pad0: u32,
+    pub _pad1: u32,
+    pub _pad2: u32,
+    pub active_levels: [[u32; 4]; 4],
 }
 
 pub struct PackedScene {
@@ -418,25 +438,22 @@ pub fn pack_scene(
 
 #[cfg(any(target_arch = "wasm32", feature = "native_bench"))]
 mod gpu {
-    #[cfg(feature = "debug_vis")]
     use std::sync::atomic::{AtomicBool, Ordering};
-    #[cfg(feature = "debug_vis")]
     use std::sync::{Arc, Mutex};
 
-    #[cfg(feature = "debug_vis")]
-    use crate::clipmap::ATLAS_MAX_BRICKS;
     use super::*;
     use crate::clipmap::{
-        ATLAS_TEXEL_DIM, BRICK_RES, GRID_SLOTS_PER_LEVEL, brick_index_to_atlas_origin,
+        ATLAS_MAX_BRICKS, ATLAS_TEXEL_DIM, ATLAS_TEXEL_DIM_Z, GRID_SLOTS_PER_LEVEL,
     };
 
-    const STAGING_BYTES_PER_BRICK: usize = 256 * (BRICK_RES as usize) * (BRICK_RES as usize); // 16,384
+    const ALLOC_STATE_U32S: usize = 128;
+    const STATS_READBACK_BYTES: u64 = 16; // [free_top, job_count, total_baked, total_freed]
     #[cfg(feature = "debug_vis")]
-    const ATLAS_SLICE_BYTES: usize = (ATLAS_TEXEL_DIM as usize) * (ATLAS_TEXEL_DIM as usize); // 65,536
+    const ATLAS_SLICE_BYTES: usize = (ATLAS_TEXEL_DIM as usize) * (ATLAS_TEXEL_DIM as usize) * 4; // 262,144 (Rgba8Snorm)
     #[cfg(feature = "debug_vis")]
-    const TS_QUERY_COUNT: u32 = 14; // 7 passes x (begin, end)
+    const TS_QUERY_COUNT: u32 = 20; // 10 passes x (begin, end)
     #[cfg(feature = "debug_vis")]
-    const TS_BUF_BYTES: u64 = 16 * 8; // 128 bytes aligned
+    const TS_BUF_BYTES: u64 = 256; // >= 20 * 8 = 160 bytes aligned
 
     #[cfg(feature = "debug_vis")]
     struct GpuTimestampResources {
@@ -453,7 +470,6 @@ mod gpu {
         debug_cfg_buf: wgpu::Buffer,
         probe_out_buf: wgpu::Buffer,
         probe_readback_buf: Arc<wgpu::Buffer>,
-        brick_bake_frame_buf: wgpu::Buffer,
         atlas_slice_readback_buf: Arc<wgpu::Buffer>,
 
         raymarch_debug_pipeline: wgpu::RenderPipeline,
@@ -541,12 +557,30 @@ mod gpu {
         moon_buf: wgpu::Buffer,
         level_meta_buf: wgpu::Buffer,
         pointer_grid_buf: wgpu::Buffer,
-        pointer_update_buf: wgpu::Buffer,
+        #[allow(dead_code)]
+        free_stack_buf: wgpu::Buffer,
+        alloc_state_buf: wgpu::Buffer,
+        #[allow(dead_code)]
         brick_job_buf: wgpu::Buffer,
-        staging_brick_buf: wgpu::Buffer,
+        classify_params_buf: wgpu::Buffer,
+        reclaim_task_buf: wgpu::Buffer,
+        bake_indirect_buf: wgpu::Buffer,
+        #[allow(dead_code)]
+        brick_bake_frame_buf: wgpu::Buffer,
+        stats_readback_buf: Arc<wgpu::Buffer>,
+        stats_in_flight: Arc<AtomicBool>,
+        stats_result: Arc<Mutex<Option<[u32; 4]>>>,
 
         // Textures & Samplers
+        #[allow(dead_code)]
         brick_atlas_tex: wgpu::Texture,
+        #[allow(dead_code)]
+        brick_atlas_view: wgpu::TextureView,
+        #[allow(dead_code)]
+        brick_sampler: wgpu::Sampler,
+        #[allow(dead_code)]
+        prepass_tex: wgpu::Texture,
+        prepass_view: wgpu::TextureView,
         #[allow(dead_code)]
         hdr_tex: wgpu::Texture,
         hdr_view: wgpu::TextureView,
@@ -560,8 +594,14 @@ mod gpu {
         linear_sampler: wgpu::Sampler,
 
         // Pipelines
-        update_ptr_pipeline: wgpu::ComputePipeline,
+        reset_alloc_pipeline: wgpu::ComputePipeline,
+        reclaim_cells_pipeline: wgpu::ComputePipeline,
+        prepare_classify_pipeline: wgpu::ComputePipeline,
+        classify_frustum_pipeline: wgpu::ComputePipeline,
+        classify_sphere_pipeline: wgpu::ComputePipeline,
+        prepare_bake_indirect_pipeline: wgpu::ComputePipeline,
         bake_brick_pipeline: wgpu::ComputePipeline,
+        prepass_pipeline: wgpu::RenderPipeline,
         raymarch_pipeline: wgpu::RenderPipeline,
         subpixel_pipeline: wgpu::RenderPipeline,
         bloom_h_pipeline: wgpu::RenderPipeline,
@@ -569,13 +609,21 @@ mod gpu {
         composite_pipeline: wgpu::RenderPipeline,
 
         // Bind Groups
-        update_ptr_bg: wgpu::BindGroup,
+        reset_alloc_bg: wgpu::BindGroup,
+        reclaim_cells_bg: wgpu::BindGroup,
+        prepare_classify_bg: wgpu::BindGroup,
+        classify_frustum_bg: wgpu::BindGroup,
+        classify_sphere_bg: wgpu::BindGroup,
+        prepare_bake_indirect_bg: wgpu::BindGroup,
         bake_brick_bg: wgpu::BindGroup,
+        prepass_bg: wgpu::BindGroup,
         raymarch_bg: wgpu::BindGroup,
         subpixel_bg: wgpu::BindGroup,
         bloom_h_bg: wgpu::BindGroup,
         bloom_v_bg: wgpu::BindGroup,
         composite_bg: wgpu::BindGroup,
+
+        raymarch_ablation_mask: u32,
 
         #[cfg(feature = "debug_vis")]
         debug: DebugGpuResources,
@@ -622,7 +670,7 @@ mod gpu {
                 .request_device(&wgpu::DeviceDescriptor {
                     label: Some("SolarSDF WebGPU Device"),
                     required_features: req_features,
-                    required_limits: wgpu::Limits::downlevel_defaults()
+                    required_limits: wgpu::Limits::defaults()
                         .using_resolution(adapter.limits()),
                     ..Default::default()
                 })
@@ -797,52 +845,82 @@ mod gpu {
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            // All 54 toroidal 32^3 pointer grids (~6.75 MB, zeroed = GPU_CELL_EMPTY)
+            // All 54 toroidal 32^3 pointer grids (~6.75 MB, zeroed = GPU_CELL_UNINIT)
             let pointer_grid_buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("ClipmapPointerGrids54"),
                 size: (CLIPMAP_LEVELS * GRID_SLOTS_PER_LEVEL * std::mem::size_of::<u32>()) as u64,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            let pointer_update_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("DirtyPointerUpdates"),
-                size: (MAX_POINTER_UPDATES_PER_FRAME * std::mem::size_of::<PointerUpdateGpu>())
-                    as u64,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            let free_stack_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("BrickAtlasFreeStack"),
+                size: (ATLAS_MAX_BRICKS as usize * std::mem::size_of::<u32>()) as u64,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            });
+            let alloc_state_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ClipmapAllocState"),
+                size: (ALLOC_STATE_U32S * std::mem::size_of::<u32>()) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             });
             let brick_job_buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("DirtyBrickJobs"),
                 size: (MAX_BRICKS_PER_FRAME * std::mem::size_of::<BrickJobGpu>()) as u64,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            });
+            let classify_params_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ClassifyParamsUniform"),
+                size: std::mem::size_of::<ClassifyParamsGpu>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let reclaim_task_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ReclaimTasksBuffer"),
+                size: (CLIPMAP_LEVELS * std::mem::size_of::<ReclaimTaskGpu>()) as u64,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            let staging_brick_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("BrickStagingR8Snorm"),
-                size: (MAX_BRICKS_PER_FRAME * STAGING_BYTES_PER_BRICK) as u64,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            let bake_indirect_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("BakeIndirectDispatchBuf"),
+                size: 16,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT,
                 mapped_at_creation: false,
             });
+            let brick_bake_frame_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("BrickBakeFrameTracker"),
+                size: (ATLAS_MAX_BRICKS as usize * std::mem::size_of::<u32>()) as u64,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            });
+            let stats_readback_buf = Arc::new(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ClipmapStatsReadback"),
+                size: STATS_READBACK_BYTES,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            }));
 
-            // 256 x 256 x 256 r8snorm 3D Brick Atlas (32,768 bricks = 16 MB VRAM)
+            // 256 x 256 x 1024 rgba8snorm 3D Brick Atlas (131,072 bricks = 256 MB VRAM, direct textureStore)
             #[cfg(feature = "debug_vis")]
             let atlas_usage = wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::STORAGE_BINDING
                 | wgpu::TextureUsages::COPY_SRC;
             #[cfg(not(feature = "debug_vis"))]
-            let atlas_usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
+            let atlas_usage =
+                wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING;
 
             let brick_atlas_tex = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("BrickAtlas3D"),
                 size: wgpu::Extent3d {
                     width: ATLAS_TEXEL_DIM,
                     height: ATLAS_TEXEL_DIM,
-                    depth_or_array_layers: ATLAS_TEXEL_DIM,
+                    depth_or_array_layers: ATLAS_TEXEL_DIM_Z,
                 },
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D3,
-                format: wgpu::TextureFormat::R8Snorm,
+                format: wgpu::TextureFormat::Rgba8Snorm,
                 usage: atlas_usage,
                 view_formats: &[],
                 texture_binding_view_dimension: None,
@@ -869,6 +947,7 @@ mod gpu {
                 ..Default::default()
             });
 
+            let (prepass_tex, prepass_view) = Self::create_prepass_target(&device, width, height);
             let (hdr_tex, hdr_view, bloom_a_tex, bloom_a_view, bloom_b_tex, bloom_b_view) =
                 Self::create_hdr_targets(&device, width, height);
 
@@ -891,23 +970,52 @@ mod gpu {
             });
 
             // --- Pipelines (NO depth buffer anywhere, Spec §1 & §5) ---
-            let update_ptr_pipeline =
+            let make_compute = |label: &str, entry: &str| {
                 device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                    label: Some("UpdatePointersPipeline"),
+                    label: Some(label),
                     layout: None,
                     module: &bake_module,
-                    entry_point: Some("update_pointers"),
+                    entry_point: Some(entry),
                     compilation_options: Default::default(),
                     cache: None,
-                });
+                })
+            };
+            let reset_alloc_pipeline = make_compute("ResetAllocatorPipeline", "reset_allocator");
+            let reclaim_cells_pipeline = make_compute("ReclaimCellsPipeline", "reclaim_cells");
+            let prepare_classify_pipeline =
+                make_compute("PrepareClassifyPipeline", "prepare_classify");
+            let classify_frustum_pipeline =
+                make_compute("ClassifyFrustumPipeline", "classify_cells_frustum");
+            let classify_sphere_pipeline =
+                make_compute("ClassifySpherePipeline", "classify_cells_sphere");
+            let prepare_bake_indirect_pipeline =
+                make_compute("PrepareBakeIndirectPipeline", "prepare_bake_indirect");
+            let bake_brick_pipeline = make_compute("BakeBricksPipeline", "bake_bricks");
 
-            let bake_brick_pipeline =
-                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                    label: Some("BakeBricksPipeline"),
+            let prepass_pipeline =
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("DepthPrepassPipeline"),
                     layout: None,
-                    module: &bake_module,
-                    entry_point: Some("bake_bricks"),
-                    compilation_options: Default::default(),
+                    vertex: wgpu::VertexState {
+                        module: &raymarch_module,
+                        entry_point: Some("vs_main"),
+                        buffers: &[],
+                        compilation_options: Default::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &raymarch_module,
+                        entry_point: Some("fs_prepass"),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: wgpu::TextureFormat::R32Float,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                        compilation_options: Default::default(),
+                    }),
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: None,
                     cache: None,
                 });
 
@@ -1054,21 +1162,123 @@ mod gpu {
                 });
 
             // --- Bind Groups ---
-            let update_ptr_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("UpdatePointersBG"),
-                layout: &update_ptr_pipeline.get_bind_group_layout(0),
+            let reset_alloc_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ResetAllocatorBG"),
+                layout: &reset_alloc_pipeline.get_bind_group_layout(0),
                 entries: &[
                     wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: frame_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
                         binding: 5,
-                        resource: pointer_update_buf.as_entire_binding(),
+                        resource: free_stack_buf.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 6,
+                        resource: alloc_state_buf.as_entire_binding(),
+                    },
+                ],
+            });
+
+            let reclaim_cells_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ReclaimCellsBG"),
+                layout: &reclaim_cells_pipeline.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 4,
                         resource: pointer_grid_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: free_stack_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: alloc_state_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 8,
+                        resource: classify_params_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 9,
+                        resource: reclaim_task_buf.as_entire_binding(),
+                    },
+                ],
+            });
+
+            let prepare_classify_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("PrepareClassifyBG"),
+                layout: &prepare_classify_pipeline.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: alloc_state_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 8,
+                        resource: classify_params_buf.as_entire_binding(),
+                    },
+                ],
+            });
+
+            let make_classify_bg = |label: &str, pipeline: &wgpu::ComputePipeline| {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some(label),
+                    layout: &pipeline.get_bind_group_layout(0),
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: frame_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: planet_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: moon_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: level_meta_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: pointer_grid_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: free_stack_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 6,
+                            resource: alloc_state_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 7,
+                            resource: brick_job_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 8,
+                            resource: classify_params_buf.as_entire_binding(),
+                        },
+                    ],
+                })
+            };
+            let classify_frustum_bg =
+                make_classify_bg("ClassifyFrustumBG", &classify_frustum_pipeline);
+            let classify_sphere_bg =
+                make_classify_bg("ClassifySphereBG", &classify_sphere_pipeline);
+
+            let prepare_bake_indirect_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("PrepareBakeIndirectBG"),
+                layout: &prepare_bake_indirect_pipeline.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: alloc_state_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 10,
+                        resource: bake_indirect_buf.as_entire_binding(),
                     },
                 ],
             });
@@ -1090,27 +1300,31 @@ mod gpu {
                         resource: moon_buf.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
-                        binding: 3,
+                        binding: 7,
                         resource: brick_job_buf.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: staging_brick_buf.as_entire_binding(),
+                        binding: 8,
+                        resource: classify_params_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 11,
+                        resource: wgpu::BindingResource::TextureView(&brick_atlas_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 12,
+                        resource: brick_bake_frame_buf.as_entire_binding(),
                     },
                 ],
             });
 
-            let raymarch_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("RaymarchBG"),
-                layout: &raymarch_pipeline.get_bind_group_layout(0),
+            let prepass_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("DepthPrepassBG"),
+                layout: &prepass_pipeline.get_bind_group_layout(0),
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
                         resource: frame_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: star_buf.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
@@ -1138,6 +1352,20 @@ mod gpu {
                     },
                 ],
             });
+
+            let raymarch_bg = Self::create_raymarch_bg(
+                &device,
+                &frame_buf,
+                &star_buf,
+                &planet_buf,
+                &moon_buf,
+                &level_meta_buf,
+                &pointer_grid_buf,
+                &brick_atlas_view,
+                &brick_sampler,
+                &prepass_view,
+                &raymarch_pipeline,
+            );
 
             let subpixel_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("SubpixelBG"),
@@ -1194,12 +1422,6 @@ mod gpu {
                     usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
                     mapped_at_creation: false,
                 }));
-                let brick_bake_frame_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("BrickBakeFrameTracker"),
-                    size: (ATLAS_MAX_BRICKS as usize * std::mem::size_of::<u32>()) as u64,
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
                 let atlas_slice_readback_buf =
                     Arc::new(device.create_buffer(&wgpu::BufferDescriptor {
                         label: Some("AtlasSliceReadback"),
@@ -1432,7 +1654,6 @@ mod gpu {
                     debug_cfg_buf,
                     probe_out_buf,
                     probe_readback_buf,
-                    brick_bake_frame_buf,
                     atlas_slice_readback_buf,
                     raymarch_debug_pipeline,
                     subpixel_debug_pipeline,
@@ -1597,16 +1818,28 @@ mod gpu {
                 queue,
                 width,
                 height,
+                raymarch_ablation_mask: 0,
                 frame_buf,
                 star_buf,
                 planet_buf,
                 moon_buf,
                 level_meta_buf,
                 pointer_grid_buf,
-                pointer_update_buf,
+                free_stack_buf,
+                alloc_state_buf,
                 brick_job_buf,
-                staging_brick_buf,
+                classify_params_buf,
+                reclaim_task_buf,
+                bake_indirect_buf,
+                brick_bake_frame_buf,
+                stats_readback_buf,
+                stats_in_flight: Arc::new(AtomicBool::new(false)),
+                stats_result: Arc::new(Mutex::new(None)),
                 brick_atlas_tex,
+                brick_atlas_view,
+                brick_sampler,
+                prepass_tex,
+                prepass_view,
                 hdr_tex,
                 hdr_view,
                 bloom_a_tex,
@@ -1614,15 +1847,27 @@ mod gpu {
                 bloom_b_tex,
                 bloom_b_view,
                 linear_sampler,
-                update_ptr_pipeline,
+                reset_alloc_pipeline,
+                reclaim_cells_pipeline,
+                prepare_classify_pipeline,
+                classify_frustum_pipeline,
+                classify_sphere_pipeline,
+                prepare_bake_indirect_pipeline,
                 bake_brick_pipeline,
+                prepass_pipeline,
                 raymarch_pipeline,
                 subpixel_pipeline,
                 bloom_h_pipeline,
                 bloom_v_pipeline,
                 composite_pipeline,
-                update_ptr_bg,
+                reset_alloc_bg,
+                reclaim_cells_bg,
+                prepare_classify_bg,
+                classify_frustum_bg,
+                classify_sphere_bg,
+                prepare_bake_indirect_bg,
                 bake_brick_bg,
+                prepass_bg,
                 raymarch_bg,
                 subpixel_bg,
                 bloom_h_bg,
@@ -1630,6 +1875,89 @@ mod gpu {
                 composite_bg,
                 #[cfg(feature = "debug_vis")]
                 debug,
+            })
+        }
+
+        fn create_prepass_target(
+            device: &wgpu::Device,
+            width: u32,
+            height: u32,
+        ) -> (wgpu::Texture, wgpu::TextureView) {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("DepthPrepassQuarterTarget"),
+                size: wgpu::Extent3d {
+                    width: width.div_ceil(4).max(1),
+                    height: height.div_ceil(4).max(1),
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R32Float,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            (tex, view)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn create_raymarch_bg(
+            device: &wgpu::Device,
+            frame_buf: &wgpu::Buffer,
+            star_buf: &wgpu::Buffer,
+            planet_buf: &wgpu::Buffer,
+            moon_buf: &wgpu::Buffer,
+            level_meta_buf: &wgpu::Buffer,
+            pointer_grid_buf: &wgpu::Buffer,
+            brick_atlas_view: &wgpu::TextureView,
+            brick_sampler: &wgpu::Sampler,
+            prepass_view: &wgpu::TextureView,
+            raymarch_pipeline: &wgpu::RenderPipeline,
+        ) -> wgpu::BindGroup {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("RaymarchBG"),
+                layout: &raymarch_pipeline.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: frame_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: star_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: planet_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: moon_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: level_meta_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: pointer_grid_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: wgpu::BindingResource::TextureView(brick_atlas_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: wgpu::BindingResource::Sampler(brick_sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 8,
+                        resource: wgpu::BindingResource::TextureView(prepass_view),
+                    },
+                ],
             })
         }
 
@@ -2151,6 +2479,23 @@ mod gpu {
             self.config.height = h;
             self.surface.configure(&self.device, &self.config);
 
+            let (pre_t, pre_v) = Self::create_prepass_target(&self.device, w, h);
+            self.prepass_tex = pre_t;
+            self.prepass_view = pre_v;
+            self.raymarch_bg = Self::create_raymarch_bg(
+                &self.device,
+                &self.frame_buf,
+                &self.star_buf,
+                &self.planet_buf,
+                &self.moon_buf,
+                &self.level_meta_buf,
+                &self.pointer_grid_buf,
+                &self.brick_atlas_view,
+                &self.brick_sampler,
+                &self.prepass_view,
+                &self.raymarch_pipeline,
+            );
+
             let (hdr_t, hdr_v, ba_t, ba_v, bb_t, bb_v) =
                 Self::create_hdr_targets(&self.device, w, h);
             self.hdr_tex = hdr_t;
@@ -2198,6 +2543,14 @@ mod gpu {
             self.debug.slice_result.lock().ok().and_then(|mut g| g.take())
         }
 
+        pub fn set_raymarch_ablation_mask(&mut self, mask: u32) {
+            self.raymarch_ablation_mask = mask;
+        }
+
+        pub fn take_clipmap_stats(&self) -> Option<[u32; 4]> {
+            self.stats_result.lock().ok().and_then(|mut g| g.take())
+        }
+
         #[cfg(feature = "debug_vis")]
         pub fn take_gpu_timings(&self) -> Option<GpuPassTimings> {
             self.debug
@@ -2240,15 +2593,8 @@ mod gpu {
                     .write_buffer(&self.debug.debug_cfg_buf, 0, bytemuck::bytes_of(&dbg_gpu));
             }
 
-            // Record bake frame indices for Overlay Bit 3 (Dirty / Recently Baked Bricks)
+            // GPU bake_bricks shader records bake frame index directly into brick_bake_frame_buf
             let frame_idx = debug_state.frame_index.max(1);
-            for job in update.brick_jobs.iter().take(MAX_BRICKS_PER_FRAME) {
-                self.queue.write_buffer(
-                    &self.debug.brick_bake_frame_buf,
-                    (job.brick_index as u64) * 4,
-                    bytemuck::bytes_of(&frame_idx),
-                );
-            }
 
             self.render_inner(
                 state,
@@ -2256,6 +2602,7 @@ mod gpu {
                 clipmap,
                 update,
                 time_sec,
+                frame_idx,
                 use_debug,
                 trigger_probe,
                 request_atlas_slice_z,
@@ -2273,7 +2620,7 @@ mod gpu {
             update: &ClipmapUpdateOutput,
             time_sec: f32,
         ) {
-            self.render_inner(state, system, clipmap, update, time_sec);
+            self.render_inner(state, system, clipmap, update, time_sec, 0);
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -2284,12 +2631,19 @@ mod gpu {
             clipmap: &ClipmapManager,
             update: &ClipmapUpdateOutput,
             time_sec: f32,
+            frame_idx: u32,
             #[cfg(feature = "debug_vis")] use_debug: bool,
             #[cfg(feature = "debug_vis")] trigger_probe: bool,
             #[cfg(feature = "debug_vis")] request_atlas_slice_z: Option<u32>,
             #[cfg(feature = "debug_vis")] t_pack0: f64,
         ) {
-            let ptr_count = update.pointer_updates.len().min(MAX_POINTER_UPDATES_PER_FRAME);
+            let active_count = update.active_levels.len().min(MAX_ACTIVE_LEVELS);
+            let reclaim_count = if update.clear_all_pointers {
+                0
+            } else {
+                update.reclaim_tasks.len().min(CLIPMAP_LEVELS)
+            };
+
             let packed = pack_scene(
                 state,
                 system,
@@ -2297,7 +2651,7 @@ mod gpu {
                 self.width,
                 self.height,
                 time_sec,
-                ptr_count as u32,
+                self.raymarch_ablation_mask,
             );
 
             self.queue
@@ -2313,6 +2667,55 @@ mod gpu {
                 0,
                 bytemuck::cast_slice(&packed.level_metas),
             );
+
+            let did_reclaim = !update.freeze_gpu && !update.clear_all_pointers && reclaim_count > 0;
+            let did_classify = !update.freeze_gpu && active_count > 0;
+
+            if !update.freeze_gpu {
+                let mut active_packed = [[0u32; 4]; 4];
+                for (i, &lvl) in update.active_levels.iter().take(active_count).enumerate() {
+                    active_packed[i >> 2][i & 3] = lvl;
+                }
+                let classify_params = ClassifyParamsGpu {
+                    active_count: active_count as u32,
+                    reclaim_count: reclaim_count as u32,
+                    dirty_levels_lo: (update.dirty_levels_mask & 0xffff_ffff) as u32,
+                    dirty_levels_hi: ((update.dirty_levels_mask >> 32) & 0xffff_ffff) as u32,
+                    frame_index: frame_idx,
+                    _pad0: 0,
+                    _pad1: 0,
+                    _pad2: 0,
+                    active_levels: active_packed,
+                };
+                self.queue.write_buffer(
+                    &self.classify_params_buf,
+                    0,
+                    bytemuck::bytes_of(&classify_params),
+                );
+
+                if did_reclaim {
+                    let gpu_tasks: Vec<ReclaimTaskGpu> = update
+                        .reclaim_tasks
+                        .iter()
+                        .take(reclaim_count)
+                        .map(|t| ReclaimTaskGpu {
+                            level: t.level,
+                            full_clear: u32::from(t.full_clear),
+                            x_mask: t.x_mask,
+                            y_mask: t.y_mask,
+                            z_mask: t.z_mask,
+                            _pad0: 0,
+                            _pad1: 0,
+                            _pad2: 0,
+                        })
+                        .collect();
+                    self.queue.write_buffer(
+                        &self.reclaim_task_buf,
+                        0,
+                        bytemuck::cast_slice(&gpu_tasks),
+                    );
+                }
+            }
 
             #[cfg(feature = "debug_vis")]
             let t_enc0 = now_ms();
@@ -2330,129 +2733,187 @@ mod gpu {
                     label: Some("SolarSDFFrameEncoder"),
                 });
 
-            // 1. Optional full clear of 54-level pointer buffer (e.g. on seed regenerate)
-            if update.clear_all_pointers {
-                encoder.clear_buffer(&self.pointer_grid_buf, 0, None);
-            }
-
-            // 2. Scatter dirty toroidal pointer updates on GPU
-            if ptr_count > 0 {
-                let gpu_updates: Vec<PointerUpdateGpu> = update
-                    .pointer_updates
-                    .iter()
-                    .take(ptr_count)
-                    .map(|u| PointerUpdateGpu {
-                        global_slot: u.global_slot,
-                        value: u.value,
-                    })
-                    .collect();
-                self.queue.write_buffer(
-                    &self.pointer_update_buf,
-                    0,
-                    bytemuck::cast_slice(&gpu_updates),
-                );
-
-                #[cfg(feature = "debug_vis")]
-                let ptr_ts = if record_ts {
-                    self.debug.timestamps.as_ref().map(|ts| {
-                        wgpu::ComputePassTimestampWrites {
-                            query_set: &ts.query_set,
-                            beginning_of_pass_write_index: Some(0),
-                            end_of_pass_write_index: Some(1),
-                        }
-                    })
-                } else {
-                    None
-                };
-                #[cfg(not(feature = "debug_vis"))]
-                let ptr_ts = None;
-
-                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("UpdatePointersPass"),
-                    timestamp_writes: ptr_ts,
-                });
-                cpass.set_pipeline(&self.update_ptr_pipeline);
-                cpass.set_bind_group(0, &self.update_ptr_bg, &[]);
-                let groups = ((ptr_count as u32) + 63) / 64;
-                cpass.dispatch_workgroups(groups, 1, 1);
-            }
-
-            // 3. Bake newly exposed surface-crossing 8x8x8 bricks -> copy_buffer_to_texture into r8snorm 3D atlas
-            let job_count = update.brick_jobs.len().min(MAX_BRICKS_PER_FRAME);
-            if job_count > 0 {
-                let gpu_jobs: Vec<BrickJobGpu> = update
-                    .brick_jobs
-                    .iter()
-                    .take(job_count)
-                    .map(|j| {
-                        let rel = v3_sub(j.cell_min_world, state.position);
-                        BrickJobGpu {
-                            rel_min_voxel: [
-                                rel[0] as f32,
-                                rel[1] as f32,
-                                rel[2] as f32,
-                                j.voxel_spacing as f32,
-                            ],
-                            meta: [j.brick_index, j.level, j.body_index, j.body_kind as u32],
-                        }
-                    })
-                    .collect();
-                self.queue
-                    .write_buffer(&self.brick_job_buf, 0, bytemuck::cast_slice(&gpu_jobs));
-
-                {
+            // 1. Optional full clear + GPU free-stack reset, OR incremental toroidal slice reclamation
+            if !update.freeze_gpu {
+                if update.clear_all_pointers {
+                    encoder.clear_buffer(&self.pointer_grid_buf, 0, None);
+                    let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("ResetAllocatorPass"),
+                        timestamp_writes: None,
+                    });
+                    cpass.set_pipeline(&self.reset_alloc_pipeline);
+                    cpass.set_bind_group(0, &self.reset_alloc_bg, &[]);
+                    cpass.dispatch_workgroups(ATLAS_MAX_BRICKS.div_ceil(64), 1, 1);
+                } else if did_reclaim {
                     #[cfg(feature = "debug_vis")]
-                    let bake_ts = if record_ts {
+                    let rec_ts = if record_ts {
                         self.debug.timestamps.as_ref().map(|ts| {
                             wgpu::ComputePassTimestampWrites {
                                 query_set: &ts.query_set,
-                                beginning_of_pass_write_index: Some(2),
-                                end_of_pass_write_index: Some(3),
+                                beginning_of_pass_write_index: Some(0),
+                                end_of_pass_write_index: Some(1),
                             }
                         })
                     } else {
                         None
                     };
                     #[cfg(not(feature = "debug_vis"))]
-                    let bake_ts = None;
+                    let rec_ts = None;
 
                     let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("BakeBricksPass"),
-                        timestamp_writes: bake_ts,
+                        label: Some("ReclaimCellsPass"),
+                        timestamp_writes: rec_ts,
                     });
-                    cpass.set_pipeline(&self.bake_brick_pipeline);
-                    cpass.set_bind_group(0, &self.bake_brick_bg, &[]);
-                    cpass.dispatch_workgroups(job_count as u32, 1, 1);
+                    cpass.set_pipeline(&self.reclaim_cells_pipeline);
+                    cpass.set_bind_group(0, &self.reclaim_cells_bg, &[]);
+                    cpass.dispatch_workgroups(8, 8, 8 * (reclaim_count as u32));
                 }
 
-                for (i, job) in update.brick_jobs.iter().take(job_count).enumerate() {
-                    let [ox, oy, oz] = brick_index_to_atlas_origin(job.brick_index);
-                    encoder.copy_buffer_to_texture(
-                        wgpu::TexelCopyBufferInfo {
-                            buffer: &self.staging_brick_buf,
-                            layout: wgpu::TexelCopyBufferLayout {
-                                offset: (i * STAGING_BYTES_PER_BRICK) as u64,
-                                bytes_per_row: Some(256),
-                                rows_per_image: Some(BRICK_RES),
-                            },
-                        },
-                        wgpu::TexelCopyTextureInfo {
-                            texture: &self.brick_atlas_tex,
-                            mip_level: 0,
-                            origin: wgpu::Origin3d {
-                                x: ox,
-                                y: oy,
-                                z: oz,
-                            },
-                            aspect: wgpu::TextureAspect::All,
-                        },
-                        wgpu::Extent3d {
-                            width: BRICK_RES,
-                            height: BRICK_RES,
-                            depth_or_array_layers: BRICK_RES,
-                        },
-                    );
+                // 2. GPU-driven frustum-prioritized + full 360° sphere cell classification & indirect brick baking
+                if did_classify {
+                    let wg_z = 8 * (active_count as u32);
+
+                    {
+                        let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("PrepareClassifyPass"),
+                            timestamp_writes: None,
+                        });
+                        cpass.set_pipeline(&self.prepare_classify_pipeline);
+                        cpass.set_bind_group(0, &self.prepare_classify_bg, &[]);
+                        cpass.dispatch_workgroups(1, 1, 1);
+                    }
+
+                    // Sub-pass A: Frustum-visible terrain first
+                    {
+                        #[cfg(feature = "debug_vis")]
+                        let cf_ts = if record_ts {
+                            self.debug.timestamps.as_ref().map(|ts| {
+                                wgpu::ComputePassTimestampWrites {
+                                    query_set: &ts.query_set,
+                                    beginning_of_pass_write_index: Some(2),
+                                    end_of_pass_write_index: Some(3),
+                                }
+                            })
+                        } else {
+                            None
+                        };
+                        #[cfg(not(feature = "debug_vis"))]
+                        let cf_ts = None;
+
+                        let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("ClassifyFrustumPass"),
+                            timestamp_writes: cf_ts,
+                        });
+                        cpass.set_pipeline(&self.classify_frustum_pipeline);
+                        cpass.set_bind_group(0, &self.classify_frustum_bg, &[]);
+                        cpass.dispatch_workgroups(8, 8, wg_z);
+                    }
+
+                    // Sub-pass B: Remaining 360° sphere cells for instant stutter-free spin
+                    {
+                        #[cfg(feature = "debug_vis")]
+                        let cs_ts = if record_ts {
+                            self.debug.timestamps.as_ref().map(|ts| {
+                                wgpu::ComputePassTimestampWrites {
+                                    query_set: &ts.query_set,
+                                    beginning_of_pass_write_index: Some(4),
+                                    end_of_pass_write_index: Some(5),
+                                }
+                            })
+                        } else {
+                            None
+                        };
+                        #[cfg(not(feature = "debug_vis"))]
+                        let cs_ts = None;
+
+                        let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("ClassifySpherePass"),
+                            timestamp_writes: cs_ts,
+                        });
+                        cpass.set_pipeline(&self.classify_sphere_pipeline);
+                        cpass.set_bind_group(0, &self.classify_sphere_bg, &[]);
+                        cpass.dispatch_workgroups(8, 8, wg_z);
+                    }
+
+                    {
+                        let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("PrepareBakeIndirectPass"),
+                            timestamp_writes: None,
+                        });
+                        cpass.set_pipeline(&self.prepare_bake_indirect_pipeline);
+                        cpass.set_bind_group(0, &self.prepare_bake_indirect_bg, &[]);
+                        cpass.dispatch_workgroups(1, 1, 1);
+                    }
+
+                    // 3. Indirect GPU brick baking directly into 256x256x1024 rgba8snorm 3D atlas (zero copies!)
+                    {
+                        #[cfg(feature = "debug_vis")]
+                        let bake_ts = if record_ts {
+                            self.debug.timestamps.as_ref().map(|ts| {
+                                wgpu::ComputePassTimestampWrites {
+                                    query_set: &ts.query_set,
+                                    beginning_of_pass_write_index: Some(6),
+                                    end_of_pass_write_index: Some(7),
+                                }
+                            })
+                        } else {
+                            None
+                        };
+                        #[cfg(not(feature = "debug_vis"))]
+                        let bake_ts = None;
+
+                        let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("BakeBricksPass"),
+                            timestamp_writes: bake_ts,
+                        });
+                        cpass.set_pipeline(&self.bake_brick_pipeline);
+                        cpass.set_bind_group(0, &self.bake_brick_bg, &[]);
+                        cpass.dispatch_workgroups_indirect(&self.bake_indirect_buf, 0);
+                    }
                 }
+            }
+
+            // 3b. Quarter-Res Conservative Cone-Marching Depth Pre-Pass (width/4 x height/4 R32Float)
+            #[cfg(feature = "debug_vis")]
+            let did_prepass = !use_debug;
+            #[cfg(not(feature = "debug_vis"))]
+            let did_prepass = true;
+
+            if did_prepass {
+                #[cfg(feature = "debug_vis")]
+                let pre_ts = if record_ts {
+                    self.debug.timestamps.as_ref().map(|ts| {
+                        wgpu::RenderPassTimestampWrites {
+                            query_set: &ts.query_set,
+                            beginning_of_pass_write_index: Some(18),
+                            end_of_pass_write_index: Some(19),
+                        }
+                    })
+                } else {
+                    None
+                };
+                #[cfg(not(feature = "debug_vis"))]
+                let pre_ts = None;
+
+                let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("DepthPrepassPass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &self.prepass_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: pre_ts,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                rpass.set_pipeline(&self.prepass_pipeline);
+                rpass.set_bind_group(0, &self.prepass_bg, &[]);
+                rpass.draw(0..3, 0..1);
             }
 
             // 4. Primary Fullscreen Ray-March Pass -> Linear HDR target (no depth buffer)
@@ -2462,8 +2923,8 @@ mod gpu {
                     self.debug.timestamps.as_ref().map(|ts| {
                         wgpu::RenderPassTimestampWrites {
                             query_set: &ts.query_set,
-                            beginning_of_pass_write_index: Some(4),
-                            end_of_pass_write_index: Some(5),
+                            beginning_of_pass_write_index: Some(8),
+                            end_of_pass_write_index: Some(9),
                         }
                     })
                 } else {
@@ -2511,8 +2972,8 @@ mod gpu {
                     self.debug.timestamps.as_ref().map(|ts| {
                         wgpu::RenderPassTimestampWrites {
                             query_set: &ts.query_set,
-                            beginning_of_pass_write_index: Some(6),
-                            end_of_pass_write_index: Some(7),
+                            beginning_of_pass_write_index: Some(10),
+                            end_of_pass_write_index: Some(11),
                         }
                     })
                 } else {
@@ -2560,8 +3021,8 @@ mod gpu {
                     self.debug.timestamps.as_ref().map(|ts| {
                         wgpu::RenderPassTimestampWrites {
                             query_set: &ts.query_set,
-                            beginning_of_pass_write_index: Some(8),
-                            end_of_pass_write_index: Some(9),
+                            beginning_of_pass_write_index: Some(12),
+                            end_of_pass_write_index: Some(13),
                         }
                     })
                 } else {
@@ -2596,8 +3057,8 @@ mod gpu {
                     self.debug.timestamps.as_ref().map(|ts| {
                         wgpu::RenderPassTimestampWrites {
                             query_set: &ts.query_set,
-                            beginning_of_pass_write_index: Some(10),
-                            end_of_pass_write_index: Some(11),
+                            beginning_of_pass_write_index: Some(14),
+                            end_of_pass_write_index: Some(15),
                         }
                     })
                 } else {
@@ -2653,8 +3114,8 @@ mod gpu {
                     self.debug.timestamps.as_ref().map(|ts| {
                         wgpu::RenderPassTimestampWrites {
                             query_set: &ts.query_set,
-                            beginning_of_pass_write_index: Some(12),
-                            end_of_pass_write_index: Some(13),
+                            beginning_of_pass_write_index: Some(16),
+                            end_of_pass_write_index: Some(17),
                         }
                     })
                 } else {
@@ -2695,11 +3156,24 @@ mod gpu {
                 rpass.draw(0..3, 0..1);
             }
 
+            // Non-blocking 16-byte GPU allocator telemetry copy [free_top, job_count, total_baked, total_freed]
+            let do_stats_copy = !update.freeze_gpu
+                && !self.stats_in_flight.load(Ordering::Acquire);
+            if do_stats_copy {
+                encoder.copy_buffer_to_buffer(
+                    &self.alloc_state_buf,
+                    0,
+                    &self.stats_readback_buf,
+                    0,
+                    STATS_READBACK_BYTES,
+                );
+            }
+
             // Optional async readbacks (Click-to-Probe & 3D Brick Atlas Z-Slice Inspector)
             #[cfg(feature = "debug_vis")]
             let do_slice_copy = if let Some(z) = request_atlas_slice_z {
                 if !self.debug.slice_in_flight.load(Ordering::Acquire) {
-                    let z_clamped = z.min(ATLAS_TEXEL_DIM - 1);
+                    let z_clamped = z.min(ATLAS_TEXEL_DIM_Z - 1);
                     encoder.copy_texture_to_buffer(
                         wgpu::TexelCopyTextureInfo {
                             texture: &self.brick_atlas_tex,
@@ -2715,7 +3189,7 @@ mod gpu {
                             buffer: &self.debug.atlas_slice_readback_buf,
                             layout: wgpu::TexelCopyBufferLayout {
                                 offset: 0,
-                                bytes_per_row: Some(ATLAS_TEXEL_DIM),
+                                bytes_per_row: Some(ATLAS_TEXEL_DIM * 4),
                                 rows_per_image: Some(ATLAS_TEXEL_DIM),
                             },
                         },
@@ -2768,6 +3242,30 @@ mod gpu {
                 self.debug.last_cpu_timings = ((t_enc0 - t_pack0) as f32, (t_done - t_enc0) as f32);
             }
 
+            if do_stats_copy {
+                self.stats_in_flight.store(true, Ordering::Release);
+                let buf = Arc::clone(&self.stats_readback_buf);
+                let in_flight = Arc::clone(&self.stats_in_flight);
+                let slot = Arc::clone(&self.stats_result);
+                let slice = buf.slice(..);
+                let buf_cb = Arc::clone(&buf);
+                slice.map_async(wgpu::MapMode::Read, move |res| {
+                    if res.is_ok() {
+                        if let Ok(mapped) = buf_cb.slice(..).get_mapped_range() {
+                            if mapped.len() >= STATS_READBACK_BYTES as usize {
+                                let vals: &[u32] =
+                                    bytemuck::cast_slice(&mapped[..STATS_READBACK_BYTES as usize]);
+                                if let Ok(mut guard) = slot.lock() {
+                                    *guard = Some([vals[0], vals[1], vals[2], vals[3]]);
+                                }
+                            }
+                        }
+                        buf_cb.unmap();
+                    }
+                    in_flight.store(false, Ordering::Release);
+                });
+            }
+
             #[cfg(feature = "debug_vis")]
             if record_ts {
                 if let Some(ts) = &self.debug.timestamps {
@@ -2776,8 +3274,6 @@ mod gpu {
                     let in_flight = Arc::clone(&ts.in_flight);
                     let slot = Arc::clone(&ts.result);
                     let period_ns = ts.period_ns as f64;
-                    let did_ptr = ptr_count > 0;
-                    let did_bake = job_count > 0;
                     let slice = buf.slice(..);
                     let buf_cb = Arc::clone(&buf);
                     slice.map_async(wgpu::MapMode::Read, move |res| {
@@ -2794,15 +3290,26 @@ mod gpu {
                                             0.0
                                         }
                                     };
+                                    let reclaim_ms = if did_reclaim { diff_ms(0, 1) } else { 0.0 };
+                                    let classify_ms = if did_classify {
+                                        diff_ms(2, 3) + diff_ms(4, 5)
+                                    } else {
+                                        0.0
+                                    };
+                                    let prepass_ms = if did_prepass { diff_ms(18, 19) } else { 0.0 };
                                     let gpu_t = GpuPassTimings {
                                         supported: true,
-                                        update_pointers_ms: if did_ptr { diff_ms(0, 1) } else { 0.0 },
-                                        bake_bricks_ms: if did_bake { diff_ms(2, 3) } else { 0.0 },
-                                        raymarch_ms: diff_ms(4, 5),
-                                        subpixel_ms: diff_ms(6, 7),
-                                        bloom_h_ms: diff_ms(8, 9),
-                                        bloom_v_ms: diff_ms(10, 11),
-                                        composite_ms: diff_ms(12, 13),
+                                        update_pointers_ms: reclaim_ms + classify_ms,
+                                        bake_bricks_ms: if did_classify {
+                                            diff_ms(6, 7)
+                                        } else {
+                                            0.0
+                                        },
+                                        raymarch_ms: prepass_ms + diff_ms(8, 9),
+                                        subpixel_ms: diff_ms(10, 11),
+                                        bloom_h_ms: diff_ms(12, 13),
+                                        bloom_v_ms: diff_ms(14, 15),
+                                        composite_ms: diff_ms(16, 17),
                                     };
                                     if let Ok(mut guard) = slot.lock() {
                                         *guard = Some(gpu_t);
@@ -2853,7 +3360,8 @@ mod gpu {
                 slice.map_async(wgpu::MapMode::Read, move |res| {
                     if res.is_ok() {
                         if let Ok(mapped) = buf_cb.slice(..).get_mapped_range() {
-                            let signed: Vec<i8> = mapped.iter().map(|&b| b as i8).collect();
+                            let signed: Vec<i8> =
+                                mapped.chunks_exact(4).map(|px| px[0] as i8).collect();
                             if let Ok(mut guard) = slot.lock() {
                                 *guard = Some(signed);
                             }
@@ -2899,7 +3407,8 @@ mod tests {
         assert_eq!(std::mem::size_of::<BodyGpu>(), 288);
         assert_eq!(std::mem::size_of::<LevelMetaGpu>(), 32);
         assert_eq!(std::mem::size_of::<BrickJobGpu>(), 32);
-        assert_eq!(std::mem::size_of::<PointerUpdateGpu>(), 8);
+        assert_eq!(std::mem::size_of::<ReclaimTaskGpu>(), 32);
+        assert_eq!(std::mem::size_of::<ClassifyParamsGpu>(), 96);
     }
 
     #[test]

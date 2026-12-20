@@ -5,8 +5,8 @@
 use wasm_bindgen::{Clamped, JsCast};
 
 use crate::clipmap::{
-    ATLAS_MAX_BRICKS, ATLAS_TEXEL_DIM, BRICK_RES, CLIPMAP_LEVELS, ClipmapManager,
-    MAX_BRICKS_PER_FRAME, brick_index_to_atlas_origin, voxel_spacing_at_level,
+    ATLAS_MAX_BRICKS, ATLAS_TEXEL_DIM, ATLAS_TEXEL_DIM_Z, BRICK_RES, CLIPMAP_LEVELS,
+    ClipmapManager, MAX_BRICKS_PER_FRAME, brick_index_to_atlas_origin, voxel_spacing_at_level,
 };
 use crate::debug::{
     DEBUG_MODE_NAMES, DebugState, FLAG_DISABLE_OCTAVE_FADE, OVL_DOMINANT_LIGHT,
@@ -182,6 +182,7 @@ impl DebugUi {
             bench_opts.push_str(&format!(r#"<option value="{i}">{}</option>"#, sc.label()));
         }
 
+        let max_z = ATLAS_TEXEL_DIM_Z - 1;
         let drawer_html = format!(
             r#"
             <div class="dbg-sec">
@@ -244,7 +245,7 @@ impl DebugUi {
             <div class="dbg-sec">
               <div class="dbg-row">
                 <span class="dbg-title">Brick Atlas &amp; Streaming</span>
-                <span id="dbg-atlas-text">0 / 32768</span>
+                <span id="dbg-atlas-text">0 / {ATLAS_MAX_BRICKS}</span>
               </div>
               <div class="dbg-bar-bg"><div id="dbg-atlas-bar"></div></div>
               <div id="dbg-stream-text" style="font-size:10px;color:#94a3b8;">Baked: 0 | Freed: 0 | 0.0 MB/s</div>
@@ -261,8 +262,8 @@ impl DebugUi {
                 <label class="dbg-check"><input type="checkbox" id="dbg-pip-enable" /> 3D Brick Atlas Slice (PiP)</label>
                 <button id="dbg-pip-clear" type="button" style="padding:2px 5px;font-size:10px;">Full Atlas</button>
               </div>
-              <div class="dbg-row"><span>Z Slice</span><span id="dbg-pip-label">Z=0 / 255</span></div>
-              <input id="dbg-pip-slider" type="range" min="0" max="255" step="1" value="0" />
+              <div class="dbg-row"><span>Z Slice</span><span id="dbg-pip-label">Z=0 / {max_z}</span></div>
+              <input id="dbg-pip-slider" type="range" min="0" max="{max_z}" step="1" value="0" />
               <canvas id="dbg-pip-canvas" width="256" height="256"></canvas>
             </div>
             "#
@@ -397,9 +398,12 @@ impl DebugUi {
             self.pip_label
                 .set_text_content(Some(&format!("Brick #{bid} Z={local_z}/7")));
         } else {
-            self.pip_slider.set_max("255");
-            self.pip_label
-                .set_text_content(Some(&format!("Z={} / 255", dbg.pip_slice_z.min(255))));
+            let max_z = ATLAS_TEXEL_DIM_Z - 1;
+            self.pip_slider.set_max(&max_z.to_string());
+            self.pip_label.set_text_content(Some(&format!(
+                "Z={} / {max_z}",
+                dbg.pip_slice_z.min(max_z)
+            )));
         }
     }
 

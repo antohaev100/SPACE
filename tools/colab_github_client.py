@@ -206,11 +206,13 @@ def print_report_summary(report: dict, out_dir: pathlib.Path) -> None:
     print("\n--- BENCHMARK SUMMARY ---")
     for sc in scenarios:
         sid = sc.get("id", "?")
-        fps = sc.get("avg_fps")
-        rm = sc.get("gpu_raymarch_avg_ms")
-        bake = sc.get("gpu_bake_bricks_avg_ms")
-        atlas = sc.get("atlas_used_end", "-")
-        levels = sc.get("active_levels_end", "-")
+        perf = sc.get("perf") if isinstance(sc.get("perf"), dict) else sc
+        passes = perf.get("gpu_passes_avg_ms") if isinstance(perf.get("gpu_passes_avg_ms"), dict) else {}
+        fps = perf.get("avg_fps")
+        rm = passes.get("raymarch", perf.get("gpu_raymarch_avg_ms"))
+        bake = passes.get("bake_bricks", perf.get("gpu_bake_bricks_avg_ms"))
+        atlas = perf.get("atlas_used_end", "-")
+        levels = perf.get("active_levels_end", "-")
         fps_s = f"{fps:.1f} FPS" if isinstance(fps, (int, float)) else "-"
         rm_s = f"raymarch={rm:.2f}ms" if isinstance(rm, (int, float)) else ""
         bake_s = f"bake={bake:.3f}ms" if isinstance(bake, (int, float)) else ""
@@ -423,6 +425,9 @@ def main() -> None:
                 print(f"  {p.as_posix()}")
 
     if final_label != LABEL_DONE:
+        if comment_body:
+            print("\n--- WORKER COMMENT ---", file=sys.stderr)
+            print(comment_body, file=sys.stderr)
         print(f"\nJob #{issue_number} failed. See issue: {issue_url}", file=sys.stderr)
         sys.exit(1)
 

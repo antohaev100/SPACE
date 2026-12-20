@@ -175,7 +175,8 @@ fn brick_atlas_uvw(brick_idx: u32, local_frac: vec3<f32>) -> vec3<f32> {
     let by = (brick_idx >> 5u) & 31u;
     let bz = brick_idx >> 10u;
     let origin_texel = vec3<f32>(f32(bx * 8u), f32(by * 8u), f32(bz * 8u));
-    return (origin_texel + 0.5 + clamp(local_frac, vec3<f32>(0.0), vec3<f32>(1.0)) * 7.0) / ATLAS_TEXEL_DIM;
+    return (origin_texel + 0.5 + clamp(local_frac, vec3<f32>(0.0), vec3<f32>(1.0)) * 7.0)
+        / vec3<f32>(ATLAS_TEXEL_DIM, ATLAS_TEXEL_DIM, ATLAS_TEXEL_DIM_Z);
 }
 
 fn sample_brick_sdf(brick_idx: u32, local_frac: vec3<f32>, voxel_spacing: f32) -> f32 {
@@ -488,21 +489,23 @@ fn trace_shadow_dbg(
                     let t_xyz = (cell + lmeta.origin_mod.xyz) & vec3<u32>(31u);
                     let slot = k * GRID_SLOTS_PER_LEVEL + t_xyz.z * 1024u + t_xyz.y * 32u + t_xyz.x;
                     let ptr = pointer_grids[slot];
-                    if (ptr >= GPU_CELL_BRICK_OFFSET) {
-                        let local_frac = (rel - vec3<f32>(cell) * b_l) / b_l;
-                        d = sample_brick_sdf(ptr - GPU_CELL_BRICK_OFFSET, local_frac, s_l);
-                        brick_samples = brick_samples + 1u;
-                        handled = true;
-                        break;
-                    } else if (ptr == GPU_CELL_SOLID) {
-                        return vec4<f32>(mix(1.0, 0.04, shadow_fade), f32(steps_done), f32(brick_samples), f32(analytic_sdf_evals));
-                    } else if (ptr == GPU_CELL_EMPTY) {
+                    if (ptr == GPU_CELL_EMPTY) {
                         let local_in_cell = rel - vec3<f32>(cell) * b_l;
                         let step_exit = cell_exit_distance(local_in_cell, light_dir, b_l);
                         t = t + max(step_exit + max(s_l * 0.05, 1e-4), base_eps * 2.5);
                         handled = true;
                         d = 1e30;
                         break;
+                    } else if (s_l <= sample_s * 6.0) {
+                        if (ptr >= GPU_CELL_BRICK_OFFSET) {
+                            let local_frac = (rel - vec3<f32>(cell) * b_l) / b_l;
+                            d = sample_brick_sdf(ptr - GPU_CELL_BRICK_OFFSET, local_frac, s_l);
+                            brick_samples = brick_samples + 1u;
+                            handled = true;
+                            break;
+                        } else if (ptr == GPU_CELL_SOLID) {
+                            break;
+                        }
                     }
                 }
                 k = next_populated_level(occ_lo, occ_hi, k + 1u);
@@ -955,8 +958,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             }
 
             let target_voxel = max(0.001, t * pixel_angle);
+            let cheb = max(abs(p.x), max(abs(p.y), abs(p.z)));
+            let min_s = max(target_voxel, cheb * (1.0 / 136.0));
             let min_l = select(
-                u32(clamp(floor(log2(target_voxel * 1000.0)), 0.0, 53.0)),
+                u32(clamp(floor(log2(min_s * 1000.0)), 0.0, 53.0)),
                 u32(clamp(debug.forced_level, 0, 53)),
                 debug.forced_level >= 0,
             );
@@ -968,9 +973,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             while (k < CLIPMAP_LEVELS) {
                 let lmeta = level_metas[k];
                 let s_l = lmeta.rel_origin_voxel.w;
-                if (debug.forced_level < 0 && s_l > target_voxel * 12.0) {
-                    break;
-                }
                 let b_l = s_l * 8.0;
                 let grid_span = b_l * 32.0;
                 let rel = p - lmeta.rel_origin_voxel.xyz;
@@ -988,7 +990,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                     let ptr = pointer_grids[slot];
 
                     if (ptr == GPU_CELL_EMPTY) {
-                        // Fast inner DDA loop across consecutive verified-empty cells in level k
+                        // Fast inner DDA loop directly in level k (matches production raymarch.wgsl)
                         var t_cur = t;
                         for (var dda: u32 = 0u; dda < 16u; dda = dda + 1u) {
                             let rel_c = rd * t_cur - lmeta.rel_origin_voxel.xyz;
@@ -1014,51 +1016,57 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                         air_clearance = 0.0;
                         handled_by_clipmap = true;
                         break;
-                    } else if (debug.forced_level >= 0 || s_l <= target_voxel * 4.5) {
+                    } else if (debug.forced_level >= 0 || s_l <= target_voxel * 20.0) {
                         if (ptr == GPU_CELL_SOLID) {
-                            hit_surface = true;
-                            hit_tier = 1u;
-                            t_hit = max(0.0, t - s_l * 0.5);
-                            hit_level = k;
-                            hit_toroidal_slot = t_xyz;
-                            hit_brick_uvw = (rel - vec3<f32>(cell) * b_l) / b_l;
-                            hit_brick_sdf = -s_l;
-                            handled_by_clipmap = true;
+                            // Never snap to a flat cube face; hand off to exact analytical SDF refinement
                             break;
                         } else if (ptr >= GPU_CELL_BRICK_OFFSET) {
-                            cost = cost + 2u;
                             let brick_idx = ptr - GPU_CELL_BRICK_OFFSET;
-                            let local_frac = (rel - vec3<f32>(cell) * b_l) / b_l;
-                            let d = sample_brick_sdf(brick_idx, local_frac, s_l);
-                            primary_brick_samples = primary_brick_samples + 1u;
-                            if (debug.forced_level < 0 && t < 6.0 && target_voxel < 0.011 && d < 0.13 && target_body.biome_params.y > 0.05 && cost < 180u) {
-                                break;
+                            let cell_min = lmeta.rel_origin_voxel.xyz + vec3<f32>(cell) * b_l;
+                            let inv_bl = 1.0 / b_l;
+                            var t_b = t;
+                            for (var bs: u32 = 0u; bs < 8u; bs = bs + 1u) {
+                                let local_frac = (rd * t_b - cell_min) * inv_bl;
+                                if (any(local_frac < vec3<f32>(0.0)) || any(local_frac >= vec3<f32>(1.0))) {
+                                    break;
+                                }
+                                cost = cost + 2u;
+                                let d = sample_brick_sdf(brick_idx, local_frac, s_l);
+                                primary_brick_samples = primary_brick_samples + 1u;
+                                let eps_b = max(0.0005, max(0.001, t_b * pixel_angle) * 0.55);
+                                let brick_eps = max(eps_b * 0.45, s_l * 0.04);
+                                if (d < brick_eps) {
+                                    hit_surface = true;
+                                    hit_tier = 1u;
+                                    t_hit = max(0.0, t_b + min(d, 0.0) * 0.55);
+                                    hit_brick_idx = brick_idx;
+                                    hit_level = k;
+                                    hit_brick_uvw = local_frac;
+                                    hit_brick_sdf = d;
+                                    hit_toroidal_slot = t_xyz;
+                                    break;
+                                }
+                                if (d < min_d) {
+                                    min_d = d;
+                                    min_eps = brick_eps;
+                                    min_t = t_b;
+                                    min_brick_idx = brick_idx;
+                                    min_level = k;
+                                    min_tier = 1u;
+                                }
+                                let max_cell_step = cell_exit_distance(local_frac * b_l, rd, b_l) + max(s_l * 0.05, 1e-4);
+                                let relax = select(0.62, 0.78, d > s_l * 1.1);
+                                let step_d = max(d * relax, brick_eps * 0.6);
+                                if (step_d >= max_cell_step) {
+                                    t_b = t_b + max_cell_step;
+                                    break;
+                                }
+                                t_b = t_b + step_d;
+                                if (t_b > t_exit || cost >= 720u) {
+                                    break;
+                                }
                             }
-                            let brick_eps = max(eps * 0.45, s_l * 0.04);
-                            if (d < brick_eps) {
-                                hit_surface = true;
-                                hit_tier = 1u;
-                                t_hit = max(0.0, t + min(d, 0.0) * 0.55);
-                                hit_brick_idx = brick_idx;
-                                hit_level = k;
-                                hit_brick_uvw = local_frac;
-                                hit_brick_sdf = d;
-                                hit_toroidal_slot = t_xyz;
-                                handled_by_clipmap = true;
-                                break;
-                            }
-                            if (d < min_d) {
-                                min_d = d;
-                                min_eps = brick_eps;
-                                min_t = t;
-                                min_brick_idx = brick_idx;
-                                min_level = k;
-                                min_tier = 1u;
-                            }
-                            let local_in_cell = local_frac * b_l;
-                            let max_cell_step = cell_exit_distance(local_in_cell, rd, b_l) + max(s_l * 0.05, 1e-4);
-                            let relax = select(0.62, 0.78, d > s_l * 1.1);
-                            t = t + min(max(d * relax, brick_eps * 0.6), max_cell_step);
+                            t = t_b;
                             prev_was_analytic = false;
                             air_clearance = 0.0;
                             handled_by_clipmap = true;
@@ -1552,7 +1560,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             }
 
             // BIT 3: Dirty / Recently Baked Bricks (30-frame cyan fade)
-            if ((debug.overlay_flags & (1u << 3u)) != 0u && hit_brick_idx < 32768u) {
+            if ((debug.overlay_flags & (1u << 3u)) != 0u && hit_brick_idx < ATLAS_MAX_BRICKS) {
                 let bake_f = brick_bake_frame[hit_brick_idx];
                 if (bake_f > 0u && debug.frame_index >= bake_f) {
                     let age = debug.frame_index - bake_f;

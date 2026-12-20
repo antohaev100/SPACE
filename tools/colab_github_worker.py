@@ -169,15 +169,20 @@ def post_comment(repo: str, token: str, issue_number: int, body: str) -> None:
         raise RuntimeError(f"Failed commenting on issue #{issue_number}: HTTP {status} {resp}")
 
 
-def close_issue(repo: str, token: str, issue_number: int) -> None:
+def close_issue_with_label(repo: str, token: str, issue: dict, final_label: str) -> None:
+    number = issue["number"]
+    existing = [lbl["name"] for lbl in issue.get("labels", []) if isinstance(lbl, dict)]
+    job_labels = {LABEL_QUEUED, LABEL_RUNNING, LABEL_DONE, LABEL_FAILED}
+    kept = [lbl for lbl in existing if lbl not in job_labels]
+    kept.append(final_label)
     status, resp = gh_request(
         "PATCH",
-        f"{API_BASE}/repos/{repo}/issues/{issue_number}",
+        f"{API_BASE}/repos/{repo}/issues/{number}",
         token,
-        payload={"state": "closed"},
+        payload={"state": "closed", "labels": kept},
     )
     if status != 200:
-        raise RuntimeError(f"Failed closing issue #{issue_number}: HTTP {status} {resp}")
+        raise RuntimeError(f"Failed closing issue #{number}: HTTP {status} {resp}")
 
 
 def parse_issue_config(body: str) -> dict:
@@ -225,16 +230,25 @@ def git_auth_args(token: str) -> list[str]:
     return ["-c", f"http.https://github.com/.extraheader=AUTHORIZATION: basic {basic}"]
 
 
-def build_artifacts_tar_gz() -> bytes | None:
+def build_artifacts_tar_gz(report_json: dict | None = None) -> bytes | None:
     if not ARTIFACTS_DIR.is_dir():
         return None
+    allowed_dirs: set[str] | None = None
+    if isinstance(report_json, dict) and isinstance(report_json.get("scenarios"), list):
+        ids = {str(sc.get("id")) for sc in report_json["scenarios"] if isinstance(sc, dict) and sc.get("id")}
+        if ids:
+            allowed_dirs = ids
     buf = io.BytesIO()
     file_count = 0
     with tarfile.open(fileobj=buf, mode="w:gz", compresslevel=1) as tf:
         for item in sorted(ARTIFACTS_DIR.rglob("*")):
-            if item.is_file() and item.suffix in (".png", ".json"):
-                tf.add(item, arcname=item.relative_to(ARTIFACTS_DIR).as_posix())
-                file_count += 1
+            if not (item.is_file() and item.suffix in (".png", ".json")):
+                continue
+            rel = item.relative_to(ARTIFACTS_DIR)
+            if allowed_dirs is not None and len(rel.parts) > 1 and rel.parts[0] not in allowed_dirs:
+                continue
+            tf.add(item, arcname=rel.as_posix())
+            file_count += 1
     if file_count == 0:
         return None
     return buf.getvalue()
@@ -444,11 +458,13 @@ def format_summary_comment(
         lines.append("|---|---:|---:|---:|---:|---|")
         for sc in report["scenarios"]:
             sid = sc.get("id", "?")
-            fps = sc.get("avg_fps")
-            rm = sc.get("gpu_raymarch_avg_ms")
-            bake = sc.get("gpu_bake_bricks_avg_ms")
-            atlas = sc.get("atlas_used_end", "-")
-            levels = sc.get("active_levels_end", "-")
+            perf = sc.get("perf") if isinstance(sc.get("perf"), dict) else sc
+            passes = perf.get("gpu_passes_avg_ms") if isinstance(perf.get("gpu_passes_avg_ms"), dict) else {}
+            fps = perf.get("avg_fps")
+            rm = passes.get("raymarch", perf.get("gpu_raymarch_avg_ms"))
+            bake = passes.get("bake_bricks", perf.get("gpu_bake_bricks_avg_ms"))
+            atlas = perf.get("atlas_used_end", "-")
+            levels = perf.get("active_levels_end", "-")
             fps_s = f"{fps:.1f}" if isinstance(fps, (int, float)) else "-"
             rm_s = f"{rm:.2f}" if isinstance(rm, (int, float)) else "-"
             bake_s = f"{bake:.3f}" if isinstance(bake, (int, float)) else "-"
@@ -492,8 +508,7 @@ def process_issue(repo: str, token: str, issue: dict) -> None:
             info = handle_health(colab_gpu_env())
             comment = "### Colab GPU Worker Health\n```json\n" + json.dumps(info, indent=2) + "\n```"
             post_comment(repo, token, number, comment)
-            set_issue_job_label(repo, token, issue, LABEL_DONE)
-            close_issue(repo, token, number)
+            close_issue_with_label(repo, token, issue, LABEL_DONE)
             print(f"[github-worker] Completed health check issue #{number}", flush=True)
             return
 
@@ -530,7 +545,7 @@ def process_issue(repo: str, token: str, issue: dict) -> None:
         uploaded_assets: list[str] = []
         if upload_artifacts and ARTIFACTS_DIR.is_dir():
             report_file = ARTIFACTS_DIR / "report.json"
-            tar_bytes = build_artifacts_tar_gz()
+            tar_bytes = build_artifacts_tar_gz(res.get("report"))
             if report_file.is_file() or tar_bytes is not None:
                 tag = f"job-{number}"
                 rel = create_or_replace_release(
@@ -566,8 +581,7 @@ def process_issue(repo: str, token: str, issue: dict) -> None:
 
         comment = format_summary_comment(number, res, release_url, uploaded_assets)
         post_comment(repo, token, number, comment)
-        set_issue_job_label(repo, token, issue, LABEL_DONE if rc == 0 else LABEL_FAILED)
-        close_issue(repo, token, number)
+        close_issue_with_label(repo, token, issue, LABEL_DONE if rc == 0 else LABEL_FAILED)
         print(
             f"[github-worker] Completed issue #{number} (rc={rc}, elapsed={elapsed:.1f}s, assets={uploaded_assets})",
             flush=True,
@@ -580,8 +594,7 @@ def process_issue(repo: str, token: str, issue: dict) -> None:
                 f"### Colab GPU Benchmark — WORKER ERROR\n\n```\n{tb[-4000:]}\n```"
             )
             post_comment(repo, token, number, err_comment)
-            set_issue_job_label(repo, token, issue, LABEL_FAILED)
-            close_issue(repo, token, number)
+            close_issue_with_label(repo, token, issue, LABEL_FAILED)
         except Exception as cleanup_exc:
             print(f"[github-worker] Failed reporting error on issue #{number}: {cleanup_exc}", flush=True)
 
