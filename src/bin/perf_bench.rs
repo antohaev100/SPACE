@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde::Serialize;
-use solar_sdf_engine::clipmap::ClipmapManager;
+use solar_sdf_engine::clipmap::{ClipmapManager, ClipmapUpdateOutput};
 use solar_sdf_engine::debug::{
     DebugState, OVL_BRICK_WIREFRAME, OVL_LEVEL_BOUNDS, OVL_PRECISION_GRID, OVL_TOROIDAL_SEAMS,
 };
@@ -1352,22 +1352,25 @@ fn run_debug_pass(
 
         if let Some(m_col) = moment_ticks.iter().position(|&t| t == tick) {
             // Freeze-and-sweep: render every requested debug view from identical frozen world & clipmap state
+            let frozen_update = ClipmapUpdateOutput::frozen();
             for (v_row, view) in views.iter().enumerate() {
                 let mut view_dbg = DebugState::default();
                 view_dbg.frame_index = sim_dbg.frame_index;
                 view_dbg.mode = view.mode;
                 view_dbg.overlay_flags = view.overlay_flags;
 
+                let view_update = if v_row == 0 { &update } else { &frozen_update };
                 let _ = renderer.render(
                     &state,
                     system,
                     &clipmap,
-                    &update,
+                    view_update,
                     sim_time_sec,
                     &view_dbg,
                     None,
                 );
                 let _ = renderer.take_gpu_timings();
+                let _ = renderer.take_clipmap_stats();
                 if view.mode == 8 {
                     let stats = renderer.analyze_headless_frame(false, true)?;
                     if stats.invalid_normal_ratio > invalid_normal_max {
@@ -1389,6 +1392,7 @@ fn run_debug_pass(
                 None,
             );
             let _ = renderer.take_gpu_timings();
+            let _ = renderer.take_clipmap_stats();
         }
         sim_time_sec += fixed_dt as f32;
     }
@@ -1517,6 +1521,11 @@ fn main() {
             if let Some(gpu_t) = renderer.take_gpu_timings() {
                 last_gpu = gpu_t;
             }
+            if let Some([free_top, _job_cnt, tot_baked, tot_freed]) =
+                renderer.take_clipmap_stats()
+            {
+                clipmap.apply_gpu_stats(free_top, tot_baked, tot_freed);
+            }
             let t_frame1 = now_ms();
             let sample = FrameTimings {
                 frame_dt_ms: (t_frame1 - t_frame0) as f32,
@@ -1527,9 +1536,9 @@ fn main() {
                 cpu_encode_submit_ms: enc_ms,
                 cpu_hud_ms: 0.0,
                 gpu: last_gpu,
-                bricks_baked: update.brick_jobs.len() as u32,
+                bricks_baked: clipmap.bricks_baked_last_frame as u32,
                 bricks_freed: clipmap.bricks_freed_last_frame as u32,
-                pointer_updates: update.pointer_updates.len() as u32,
+                pointer_updates: update.reclaim_tasks.len() as u32,
             };
             let status = bench.status_text();
             if status != last_status && status.contains("measure 1/") {

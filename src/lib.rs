@@ -18,7 +18,9 @@ mod wasm_app {
     use wasm_bindgen::prelude::*;
 
     #[cfg(feature = "debug_vis")]
-    use crate::clipmap::{ATLAS_MAX_BRICKS, ClipmapUpdateOutput, brick_index_to_atlas_origin};
+    use crate::clipmap::{
+        ATLAS_MAX_BRICKS, ATLAS_TEXEL_DIM_Z, ClipmapUpdateOutput, brick_index_to_atlas_origin,
+    };
     use crate::clipmap::ClipmapManager;
     #[cfg(feature = "debug_vis")]
     use crate::debug::{
@@ -189,12 +191,7 @@ mod wasm_app {
             let update = {
                 self.debug.frame_index = self.debug.frame_index.wrapping_add(1);
                 if self.debug.freeze_streaming() {
-                    ClipmapUpdateOutput {
-                        brick_jobs: Vec::new(),
-                        pointer_updates: Vec::new(),
-                        cleared_levels: Vec::new(),
-                        clear_all_pointers: false,
-                    }
+                    ClipmapUpdateOutput::frozen()
                 } else {
                     self.clipmap.update_with_forced_level(
                         self.state.position,
@@ -220,12 +217,6 @@ mod wasm_app {
 
             #[cfg(feature = "debug_vis")]
             let (pack_ms, enc_ms, hud_ms) = {
-                self.debug.record_streaming(
-                    update.brick_jobs.len(),
-                    self.clipmap.bricks_freed_last_frame,
-                    dt,
-                );
-
                 // Throttled GPU atlas Z-slice readback when PiP inspector is open
                 let mut req_slice_z = None;
                 if self.debug.drawer_open && self.debug.pip_enabled {
@@ -236,7 +227,7 @@ mod wasm_app {
                             let [_ox, _oy, oz] = brick_index_to_atlas_origin(bid);
                             oz + self.debug.pip_slice_z.min(7)
                         } else {
-                            self.debug.pip_slice_z.min(255)
+                            self.debug.pip_slice_z.min(ATLAS_TEXEL_DIM_Z - 1)
                         };
                         req_slice_z = Some(z);
                     }
@@ -252,6 +243,17 @@ mod wasm_app {
                     req_slice_z,
                 );
                 self.debug.pending_probe_pixel = None;
+
+                if let Some([free_top, _job_cnt, tot_baked, tot_freed]) =
+                    self.renderer.take_clipmap_stats()
+                {
+                    self.clipmap.apply_gpu_stats(free_top, tot_baked, tot_freed);
+                }
+                self.debug.record_streaming(
+                    self.clipmap.bricks_baked_last_frame,
+                    self.clipmap.bricks_freed_last_frame,
+                    dt,
+                );
 
                 let t_hud0 = perf_now_ms();
                 if let Some(gpu_t) = self.renderer.take_gpu_timings() {
@@ -285,6 +287,11 @@ mod wasm_app {
                     &update,
                     time_sec,
                 );
+                if let Some([free_top, _job_cnt, tot_baked, tot_freed]) =
+                    self.renderer.take_clipmap_stats()
+                {
+                    self.clipmap.apply_gpu_stats(free_top, tot_baked, tot_freed);
+                }
             }
 
             // Debounced localStorage auto-save (skip during scripted benchmarks)
@@ -332,9 +339,9 @@ mod wasm_app {
                     cpu_encode_submit_ms: enc_ms,
                     cpu_hud_ms: hud_ms + extra_hud_ms,
                     gpu: self.profiler.last_gpu,
-                    bricks_baked: update.brick_jobs.len() as u32,
+                    bricks_baked: self.clipmap.bricks_baked_last_frame as u32,
                     bricks_freed: self.clipmap.bricks_freed_last_frame as u32,
-                    pointer_updates: update.pointer_updates.len() as u32,
+                    pointer_updates: update.reclaim_tasks.len() as u32,
                 };
                 self.profiler.push_frame(sample);
 

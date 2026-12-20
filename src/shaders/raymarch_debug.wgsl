@@ -175,7 +175,8 @@ fn brick_atlas_uvw(brick_idx: u32, local_frac: vec3<f32>) -> vec3<f32> {
     let by = (brick_idx >> 5u) & 31u;
     let bz = brick_idx >> 10u;
     let origin_texel = vec3<f32>(f32(bx * 8u), f32(by * 8u), f32(bz * 8u));
-    return (origin_texel + 0.5 + clamp(local_frac, vec3<f32>(0.0), vec3<f32>(1.0)) * 7.0) / ATLAS_TEXEL_DIM;
+    return (origin_texel + 0.5 + clamp(local_frac, vec3<f32>(0.0), vec3<f32>(1.0)) * 7.0)
+        / vec3<f32>(ATLAS_TEXEL_DIM, ATLAS_TEXEL_DIM, ATLAS_TEXEL_DIM_Z);
 }
 
 fn sample_brick_sdf(brick_idx: u32, local_frac: vec3<f32>, voxel_spacing: f32) -> f32 {
@@ -1580,7 +1581,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             }
 
             // BIT 3: Dirty / Recently Baked Bricks (30-frame cyan fade)
-            if ((debug.overlay_flags & (1u << 3u)) != 0u && hit_brick_idx < 32768u) {
+            if ((debug.overlay_flags & (1u << 3u)) != 0u && hit_brick_idx < ATLAS_MAX_BRICKS) {
                 let bake_f = brick_bake_frame[hit_brick_idx];
                 if (bake_f > 0u && debug.frame_index >= bake_f) {
                     let age = debug.frame_index - bake_f;
