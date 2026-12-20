@@ -199,11 +199,35 @@ def cleanup_release(repo: str, token: str, tag: str, release_id: int | None) -> 
     gh_request("DELETE", f"{API_BASE}/repos/{repo}/git/refs/tags/{tag}", token)
 
 
+def _fmt_hw(hw: dict | None) -> str:
+    if not isinstance(hw, dict):
+        return ""
+    parts = []
+    vp = hw.get("vram_peak_mb")
+    vt = hw.get("vram_total_mb")
+    if isinstance(vp, (int, float)):
+        parts.append(f"VRAM={vp:.0f}/{vt:.0f}MB" if isinstance(vt, (int, float)) else f"VRAM={vp:.0f}MB")
+    ga = hw.get("gpu_util_avg_pct")
+    if isinstance(ga, (int, float)):
+        parts.append(f"GPU={ga:.0f}%")
+    rr = hw.get("ram_rss_mb")
+    if isinstance(rr, (int, float)):
+        parts.append(f"RAM={rr:.0f}MB")
+    cu = hw.get("cpu_util_pct")
+    if isinstance(cu, (int, float)):
+        parts.append(f"CPU={cu:.0f}%")
+    return " ".join(parts)
+
+
 def print_report_summary(report: dict, out_dir: pathlib.Path) -> None:
     scenarios = report.get("scenarios")
     if not isinstance(scenarios, list):
         return
     print("\n--- BENCHMARK SUMMARY ---")
+    meta = report.get("meta") if isinstance(report.get("meta"), dict) else {}
+    suite_hw = _fmt_hw(meta.get("system_metrics"))
+    if suite_hw:
+        print(f"  [Suite Hardware] {suite_hw}")
     for sc in scenarios:
         sid = sc.get("id", "?")
         perf = sc.get("perf") if isinstance(sc.get("perf"), dict) else sc
@@ -216,7 +240,9 @@ def print_report_summary(report: dict, out_dir: pathlib.Path) -> None:
         fps_s = f"{fps:.1f} FPS" if isinstance(fps, (int, float)) else "-"
         rm_s = f"raymarch={rm:.2f}ms" if isinstance(rm, (int, float)) else ""
         bake_s = f"bake={bake:.3f}ms" if isinstance(bake, (int, float)) else ""
-        print(f"  {sid}: {fps_s} | {rm_s} {bake_s} | atlas={atlas} | levels={levels}")
+        hw_s = _fmt_hw(perf.get("system_metrics"))
+        hw_part = f" | {hw_s}" if hw_s else ""
+        print(f"  {sid}: {fps_s} | {rm_s} {bake_s} | atlas={atlas} | levels={levels}{hw_part}")
     print(f"Report saved at: {out_dir / 'report.json'}")
 
 

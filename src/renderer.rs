@@ -22,6 +22,8 @@ use crate::profiler::{GpuPassTimings, now_ms};
 pub const MAX_STARS_GPU: usize = 32;
 pub const MAX_PLANETS_GPU: usize = 32;
 pub const MAX_MOONS_GPU: usize = 32;
+pub const MATERIALS_PER_BODY: usize = 32;
+pub const TOTAL_MATERIALS_GPU: usize = (MAX_PLANETS_GPU + MAX_MOONS_GPU) * MATERIALS_PER_BODY;
 
 pub const SDF_WGSL: &str = include_str!("shaders/sdf.wgsl");
 pub const BAKE_BRICK_WGSL: &str = include_str!("shaders/bake_brick.wgsl");
@@ -117,12 +119,684 @@ pub struct ClassifyParamsGpu {
     pub active_levels: [[u32; 4]; 4],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct MaterialPbrGpu {
+    pub base_color_metallic: [f32; 4],    // rgb = base_color, w = metallic
+    pub rough_spec_opac_aniso: [f32; 4],  // x = roughness, y = specular, z = opacity, w = anisotropy
+    pub emissive_col_str: [f32; 4],       // rgb = emissive_color, w = emissive_strength
+    pub sss_col_str: [f32; 4],            // rgb = subsurface_color, w = subsurface_strength
+    pub tangent_water_flags: [f32; 4],    // x = tangent_mode, y = is_water, z = foliage_sheen, w = detail_gain
+}
+
 pub struct PackedScene {
     pub frame: FrameUniformsGpu,
     pub stars: [StarGpu; MAX_STARS_GPU],
     pub planets: [BodyGpu; MAX_PLANETS_GPU],
     pub moons: [BodyGpu; MAX_MOONS_GPU],
     pub level_metas: [LevelMetaGpu; CLIPMAP_LEVELS],
+}
+
+fn mix3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+    ]
+}
+
+fn mul3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] * b[0], a[1] * b[1], a[2] * b[2]]
+}
+
+fn scale3(a: [f32; 3], s: f32) -> [f32; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+fn clamp3(a: [f32; 3], lo: f32, hi: f32) -> [f32; 3] {
+    [a[0].clamp(lo, hi), a[1].clamp(lo, hi), a[2].clamp(lo, hi)]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_pbr(
+    base: [f32; 3],
+    metallic: f32,
+    roughness: f32,
+    specular: f32,
+    opacity: f32,
+    anisotropy: f32,
+    emissive: [f32; 3],
+    emissive_str: f32,
+    sss: [f32; 3],
+    sss_str: f32,
+    tangent_mode: f32,
+    is_water: f32,
+    foliage_sheen: f32,
+    detail_gain: f32,
+) -> MaterialPbrGpu {
+    let b = clamp3(base, 0.005, 0.98);
+    MaterialPbrGpu {
+        base_color_metallic: [b[0], b[1], b[2], metallic.clamp(0.0, 1.0)],
+        rough_spec_opac_aniso: [
+            roughness.clamp(0.04, 0.98),
+            specular.clamp(0.0, 1.0),
+            opacity.clamp(0.05, 1.0),
+            anisotropy.clamp(-0.95, 0.95),
+        ],
+        emissive_col_str: [emissive[0], emissive[1], emissive[2], emissive_str.max(0.0)],
+        sss_col_str: [sss[0], sss[1], sss[2], sss_str.clamp(0.0, 1.0)],
+        tangent_water_flags: [tangent_mode, is_water, foliage_sheen, detail_gain],
+    }
+}
+
+fn populate_body_materials(
+    out: &mut [MaterialPbrGpu],
+    pal: &crate::solar_system::BodyPalette,
+    clim: &crate::solar_system::BodyClimate,
+    terrain_roughness: f32,
+) {
+    let is_volcanic = clim.archetype == crate::solar_system::BodyArchetype::RockyVolcanic;
+    let is_wet = clim.wetness > 0.5;
+    let rock_metal = if is_volcanic { 0.16 } else { 0.06 };
+    let z3 = [0.0; 3];
+
+    let default_plain = make_pbr(
+        pal.plain,
+        0.0,
+        terrain_roughness.clamp(0.35, 0.94),
+        0.22,
+        1.0,
+        0.0,
+        z3,
+        0.0,
+        z3,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.16,
+    );
+    for slot in out.iter_mut() {
+        *slot = default_plain;
+    }
+
+    // 0: Continental Plain / Soil
+    out[0] = default_plain;
+
+    // 1: Deep Ocean Water
+    out[1] = make_pbr(
+        pal.ocean,
+        0.0,
+        0.07,
+        0.85,
+        0.86,
+        0.15,
+        z3,
+        0.0,
+        mul3(pal.ocean, [0.45, 1.35, 1.45]),
+        0.18,
+        2.0,
+        1.0,
+        0.0,
+        0.06,
+    );
+
+    // 2: Shallow Coastal Lagoon Water
+    let shallow_col = mix3(
+        [
+            pal.ocean[0] * 1.65 + 0.02,
+            pal.ocean[1] * 1.65 + 0.08,
+            pal.ocean[2] * 1.65 + 0.08,
+        ],
+        pal.basin,
+        0.30,
+    );
+    out[2] = make_pbr(
+        shallow_col,
+        0.0,
+        0.09,
+        0.78,
+        0.74,
+        0.12,
+        z3,
+        0.0,
+        mul3(shallow_col, [0.55, 1.30, 1.25]),
+        0.30,
+        2.0,
+        1.0,
+        0.0,
+        0.08,
+    );
+
+    // 3: Glacier / Polar Snow & Ice (strong cyan-white subsurface scattering)
+    out[3] = make_pbr(
+        pal.ice,
+        0.0,
+        0.28,
+        0.52,
+        0.92,
+        0.10,
+        z3,
+        0.0,
+        [0.58, 0.84, 1.0],
+        0.44,
+        0.0,
+        0.0,
+        0.0,
+        0.10,
+    );
+
+    // 4: Dry Ocean Basin / Silt Bed
+    out[4] = make_pbr(
+        mix3(pal.ocean, pal.basin, 0.60),
+        if is_volcanic { 0.10 } else { 0.0 },
+        (terrain_roughness + 0.08).clamp(0.35, 0.94),
+        0.18,
+        1.0,
+        0.0,
+        z3,
+        0.0,
+        z3,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.16,
+    );
+
+    // 5: Beach & Wind-Sculpted Sand Dunes (anisotropic wind-ripple glint)
+    out[5] = make_pbr(
+        pal.dune,
+        0.0,
+        0.70,
+        0.26,
+        1.0,
+        0.32,
+        z3,
+        0.0,
+        scale3(pal.dune, 0.85),
+        0.08,
+        3.0,
+        0.0,
+        0.0,
+        0.14,
+    );
+
+    // 6: Lush Meadow Turf (matte velvety grass + emerald-gold backlit SSS)
+    let meadow_col = mul3(pal.flora, [0.64, 0.90, 0.36]);
+    out[6] = make_pbr(
+        meadow_col,
+        0.0,
+        0.93,
+        0.04,
+        1.0,
+        0.0,
+        z3,
+        0.0,
+        mul3(pal.flora, [1.10, 1.30, 0.35]),
+        0.36,
+        0.0,
+        0.0,
+        0.85,
+        0.20,
+    );
+
+    // 7: Deep Forest Floor / Shaded Moss
+    let forest_col = mul3(pal.flora, [0.36, 0.56, 0.32]);
+    out[7] = make_pbr(
+        forest_col,
+        0.0,
+        0.94,
+        0.04,
+        1.0,
+        0.0,
+        z3,
+        0.0,
+        mul3(pal.flora, [0.75, 1.05, 0.32]),
+        0.24,
+        0.0,
+        0.0,
+        0.70,
+        0.20,
+    );
+
+    // 8: Savanna / Dry Steppe
+    let savanna_col = mul3(mix3(pal.flora, pal.dune, 0.58), [0.96, 0.88, 0.56]);
+    out[8] = make_pbr(
+        savanna_col,
+        0.0,
+        0.88,
+        0.08,
+        1.0,
+        0.08,
+        z3,
+        0.0,
+        mul3(savanna_col, [1.15, 1.0, 0.55]),
+        0.16,
+        0.0,
+        0.0,
+        0.45,
+        0.18,
+    );
+
+    // 9: Alpine Rock / Exposed Cliff
+    out[9] = make_pbr(
+        pal.ridge,
+        rock_metal,
+        0.68,
+        0.32,
+        1.0,
+        0.15,
+        z3,
+        0.0,
+        z3,
+        0.0,
+        3.0,
+        0.0,
+        0.0,
+        0.18,
+    );
+
+    // 10: High Mountain Peak / Frost Scree
+    out[10] = make_pbr(
+        pal.peak,
+        rock_metal * 0.5,
+        0.58,
+        0.38,
+        1.0,
+        0.10,
+        z3,
+        0.0,
+        [0.75, 0.88, 0.98],
+        0.10,
+        0.0,
+        0.0,
+        0.0,
+        0.14,
+    );
+
+    // 11: Inland Lake Water / Dry Salt Playa
+    if is_wet {
+        let lake_col = mul3(pal.ocean, [0.95, 1.25, 1.05]);
+        out[11] = make_pbr(
+            lake_col,
+            0.0,
+            0.08,
+            0.80,
+            0.78,
+            0.12,
+            z3,
+            0.0,
+            mul3(lake_col, [0.55, 1.28, 1.15]),
+            0.26,
+            2.0,
+            1.0,
+            0.0,
+            0.06,
+        );
+    } else {
+        out[11] = make_pbr(
+            mix3(pal.dune, [0.68, 0.64, 0.58], 0.50),
+            0.05,
+            0.44,
+            0.48,
+            1.0,
+            0.10,
+            z3,
+            0.0,
+            z3,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.14,
+        );
+    }
+
+    // 12: Tree Trunk (furrowed vertical bark with vertical anisotropy)
+    out[12] = make_pbr(
+        mix3([0.18, 0.11, 0.06], scale3(pal.ridge, 0.38), 0.32),
+        0.0,
+        0.88,
+        0.10,
+        1.0,
+        0.55,
+        z3,
+        0.0,
+        z3,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.18,
+    );
+
+    // 13: Tree Branches (slightly lighter bark limbs)
+    out[13] = make_pbr(
+        mix3([0.24, 0.15, 0.08], scale3(pal.ridge, 0.44), 0.28),
+        0.0,
+        0.86,
+        0.12,
+        1.0,
+        0.50,
+        z3,
+        0.0,
+        z3,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.18,
+    );
+
+    // 14: Tree Canopy Foliage (translucent shadows + lush sunlit SSS)
+    out[14] = make_pbr(
+        mul3(pal.flora, [0.88, 0.96, 0.78]),
+        0.0,
+        0.82,
+        0.10,
+        0.74,
+        0.0,
+        z3,
+        0.0,
+        mul3(pal.flora, [1.25, 1.45, 0.40]),
+        0.56,
+        0.0,
+        0.0,
+        0.65,
+        0.18,
+    );
+
+    // 15: Boulder (weathered mineral stone)
+    out[15] = make_pbr(
+        mix3(pal.ridge, pal.plain, 0.30),
+        if is_volcanic { 0.22 } else { 0.10 },
+        0.72,
+        0.26,
+        1.0,
+        0.12,
+        z3,
+        0.0,
+        z3,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.20,
+    );
+
+    // 16: Bush / Tall Shrub (translucent leaves + warm SSS)
+    out[16] = make_pbr(
+        scale3(pal.flora, 0.94),
+        0.0,
+        0.84,
+        0.09,
+        0.80,
+        0.0,
+        z3,
+        0.0,
+        mul3(pal.flora, [1.18, 1.35, 0.38]),
+        0.46,
+        0.0,
+        0.0,
+        0.60,
+        0.18,
+    );
+
+    // 17: Cobble / Large Rock
+    out[17] = make_pbr(
+        mix3(pal.ridge, pal.basin, 0.35),
+        0.08,
+        0.70,
+        0.24,
+        1.0,
+        0.0,
+        z3,
+        0.0,
+        z3,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.18,
+    );
+
+    // 18: Pinecone / Fruit / Fallen Leaf
+    out[18] = make_pbr(
+        mix3(mul3(pal.flora, [1.35, 0.92, 0.50]), [0.38, 0.20, 0.09], 0.45),
+        0.0,
+        0.72,
+        0.16,
+        1.0,
+        0.0,
+        z3,
+        0.0,
+        [0.85, 0.52, 0.18],
+        0.20,
+        0.0,
+        0.0,
+        0.0,
+        0.14,
+    );
+
+    // 19: Pebble / Acorn / Nut
+    out[19] = make_pbr(
+        mix3(
+            mix3(pal.ridge, pal.dune, 0.45),
+            [0.32, 0.19, 0.10],
+            clim.flora_density * 0.65,
+        ),
+        0.06,
+        0.58,
+        0.28,
+        1.0,
+        0.0,
+        z3,
+        0.0,
+        z3,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.16,
+    );
+
+    // 20: Natural Pellet / Humus
+    out[20] = make_pbr(
+        mix3([0.22, 0.16, 0.10], scale3(pal.plain, 0.60), 0.40),
+        0.0,
+        0.84,
+        0.10,
+        1.0,
+        0.0,
+        z3,
+        0.0,
+        z3,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.16,
+    );
+
+    // 21: Sunlit Grass Tuft Crown
+    out[21] = make_pbr(
+        mul3(pal.flora, [0.85, 1.12, 0.38]),
+        0.0,
+        0.88,
+        0.05,
+        0.78,
+        0.0,
+        z3,
+        0.0,
+        mul3(pal.flora, [1.25, 1.48, 0.42]),
+        0.52,
+        0.0,
+        0.0,
+        0.90,
+        0.16,
+    );
+
+    // 22: Gravel / Volcanic Magma Fissure (emissive glow + GI source on volcanic worlds!)
+    if is_volcanic {
+        out[22] = make_pbr(
+            [0.24, 0.04, 0.01],
+            0.0,
+            0.35,
+            0.30,
+            1.0,
+            0.0,
+            [1.0, 0.30, 0.04],
+            3.2,
+            [1.0, 0.45, 0.10],
+            0.25,
+            0.0,
+            0.0,
+            0.0,
+            0.12,
+        );
+    } else {
+        out[22] = make_pbr(
+            mix3(pal.ridge, pal.dune, 0.40),
+            0.10,
+            0.68,
+            0.26,
+            1.0,
+            0.0,
+            z3,
+            0.0,
+            z3,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.18,
+        );
+    }
+
+    // 23: Gas Giant Cloud Zone (bright swirling cloud deck)
+    out[23] = make_pbr(
+        mix3(pal.plain, pal.peak, 0.35),
+        0.0,
+        0.78,
+        0.12,
+        1.0,
+        0.40,
+        z3,
+        0.0,
+        mix3(pal.peak, pal.dune, 0.40),
+        0.35,
+        3.0,
+        0.0,
+        0.0,
+        0.10,
+    );
+
+    // 24: Gas Giant Storm Belt (deep atmospheric eddy band)
+    out[24] = make_pbr(
+        mix3(pal.ridge, pal.basin, 0.35),
+        0.0,
+        0.74,
+        0.14,
+        1.0,
+        0.45,
+        z3,
+        0.0,
+        pal.dune,
+        0.24,
+        3.0,
+        0.0,
+        0.0,
+        0.10,
+    );
+
+    // 25: Frozen Sea Ice / Slush Pack
+    out[25] = make_pbr(
+        mix3(pal.ocean, pal.ice, 0.78),
+        0.0,
+        0.24,
+        0.58,
+        0.90,
+        0.12,
+        z3,
+        0.0,
+        [0.52, 0.80, 0.96],
+        0.38,
+        0.0,
+        0.35,
+        0.0,
+        0.10,
+    );
+
+    // 26: Meadow Wildflower / Clover Accent
+    out[26] = make_pbr(
+        [0.86, 0.82, 0.44],
+        0.0,
+        0.82,
+        0.06,
+        0.92,
+        0.0,
+        z3,
+        0.0,
+        [0.95, 0.90, 0.52],
+        0.42,
+        0.0,
+        0.0,
+        0.50,
+        0.10,
+    );
+
+    // 27: Exposed Metallic Mineral Vein (anisotropic brushed metallic rock)
+    out[27] = make_pbr(
+        mix3(pal.ridge, [0.76, 0.72, 0.64], 0.55),
+        0.72,
+        0.26,
+        0.82,
+        1.0,
+        0.38,
+        z3,
+        0.0,
+        z3,
+        0.0,
+        3.0,
+        0.0,
+        0.0,
+        0.12,
+    );
+}
+
+pub fn build_system_materials(system: &SolarSystem) -> Vec<MaterialPbrGpu> {
+    let mut table = vec![MaterialPbrGpu::zeroed(); TOTAL_MATERIALS_GPU];
+    for (i, p) in system.planets.iter().take(MAX_PLANETS_GPU).enumerate() {
+        let base = i * MATERIALS_PER_BODY;
+        populate_body_materials(
+            &mut table[base..base + MATERIALS_PER_BODY],
+            &p.palette,
+            &p.climate,
+            p.terrain_roughness,
+        );
+    }
+    for (i, m) in system.moons.iter().take(MAX_MOONS_GPU).enumerate() {
+        let base = (MAX_PLANETS_GPU + i) * MATERIALS_PER_BODY;
+        populate_body_materials(
+            &mut table[base..base + MATERIALS_PER_BODY],
+            &m.palette,
+            &m.climate,
+            m.terrain_roughness,
+        );
+    }
+    table
+}
+
+fn system_material_key(system: &SolarSystem) -> u64 {
+    let mut h = system.seed ^ ((system.planets.len() as u64) << 32) ^ (system.moons.len() as u64);
+    for p in system.planets.iter().take(MAX_PLANETS_GPU) {
+        h = h.rotate_left(7) ^ (p.seed as u64);
+    }
+    for m in system.moons.iter().take(MAX_MOONS_GPU) {
+        h = h.rotate_left(11) ^ (m.seed as u64);
+    }
+    h
 }
 
 fn split_1m_i32_frac(cam_local: Vec3) -> ([i32; 4], [f32; 3]) {
@@ -555,6 +1229,8 @@ mod gpu {
         star_buf: wgpu::Buffer,
         planet_buf: wgpu::Buffer,
         moon_buf: wgpu::Buffer,
+        material_buf: wgpu::Buffer,
+        uploaded_material_seed: Option<u64>,
         level_meta_buf: wgpu::Buffer,
         pointer_grid_buf: wgpu::Buffer,
         #[allow(dead_code)]
@@ -836,6 +1512,12 @@ mod gpu {
             let moon_buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("MoonsBuffer"),
                 size: (MAX_MOONS_GPU * std::mem::size_of::<BodyGpu>()) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let material_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("MaterialPbrLutBuffer"),
+                size: (TOTAL_MATERIALS_GPU * std::mem::size_of::<MaterialPbrGpu>()) as u64,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
@@ -1364,6 +2046,7 @@ mod gpu {
                 &brick_atlas_view,
                 &brick_sampler,
                 &prepass_view,
+                &material_buf,
                 &raymarch_pipeline,
             );
 
@@ -1823,6 +2506,8 @@ mod gpu {
                 star_buf,
                 planet_buf,
                 moon_buf,
+                material_buf,
+                uploaded_material_seed: None,
                 level_meta_buf,
                 pointer_grid_buf,
                 free_stack_buf,
@@ -1915,6 +2600,7 @@ mod gpu {
             brick_atlas_view: &wgpu::TextureView,
             brick_sampler: &wgpu::Sampler,
             prepass_view: &wgpu::TextureView,
+            material_buf: &wgpu::Buffer,
             raymarch_pipeline: &wgpu::RenderPipeline,
         ) -> wgpu::BindGroup {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1956,6 +2642,10 @@ mod gpu {
                     wgpu::BindGroupEntry {
                         binding: 8,
                         resource: wgpu::BindingResource::TextureView(prepass_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 9,
+                        resource: material_buf.as_entire_binding(),
                     },
                 ],
             })
@@ -2493,6 +3183,7 @@ mod gpu {
                 &self.brick_atlas_view,
                 &self.brick_sampler,
                 &self.prepass_view,
+                &self.material_buf,
                 &self.raymarch_pipeline,
             );
 
@@ -2667,6 +3358,13 @@ mod gpu {
                 0,
                 bytemuck::cast_slice(&packed.level_metas),
             );
+            let mat_key = system_material_key(system);
+            if self.uploaded_material_seed != Some(mat_key) {
+                let mats = build_system_materials(system);
+                self.queue
+                    .write_buffer(&self.material_buf, 0, bytemuck::cast_slice(&mats));
+                self.uploaded_material_seed = Some(mat_key);
+            }
 
             let did_reclaim = !update.freeze_gpu && !update.clear_all_pointers && reclaim_count > 0;
             let did_classify = !update.freeze_gpu && active_count > 0;
@@ -3409,6 +4107,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<BrickJobGpu>(), 32);
         assert_eq!(std::mem::size_of::<ReclaimTaskGpu>(), 32);
         assert_eq!(std::mem::size_of::<ClassifyParamsGpu>(), 96);
+        assert_eq!(std::mem::size_of::<MaterialPbrGpu>(), 80);
     }
 
     #[test]

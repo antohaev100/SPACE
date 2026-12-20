@@ -10,6 +10,7 @@
 @group(0) @binding(6) var brick_atlas: texture_3d<f32>;
 @group(0) @binding(7) var brick_sampler: sampler;
 @group(0) @binding(8) var prepass_tex: texture_2d<f32>;
+@group(0) @binding(9) var<storage, read> materials: array<MaterialPbr>;
 
 struct VsOut {
     @builtin(position) clip_pos: vec4<f32>,
@@ -81,6 +82,52 @@ fn sample_brick_sdf(brick_idx: u32, local_frac: vec3<f32>, voxel_spacing: f32) -
     let uvw = brick_atlas_uvw(brick_idx, local_frac);
     let d_norm = textureSampleLevel(brick_atlas, brick_sampler, uvw, 0.0).r;
     return d_norm * (BRICK_NORM_RANGE_FACTOR * voxel_spacing);
+}
+
+/// Lossless nearest-texel read of the hard baked material ID stored in brick atlas `.g` channel.
+fn sample_brick_mat_id(brick_idx: u32, local_frac: vec3<f32>) -> u32 {
+    let bx = brick_idx & 31u;
+    let by = (brick_idx >> 5u) & 31u;
+    let bz = brick_idx >> 10u;
+    let local_i = vec3<u32>(clamp(floor(local_frac * 7.0 + 0.5), vec3<f32>(0.0), vec3<f32>(7.0)));
+    let coord = vec3<i32>(vec3<u32>(bx * 8u, by * 8u, bz * 8u) + local_i);
+    let g = textureLoad(brick_atlas, coord, 0).g;
+    return min(u32(floor(max(g, 0.0) * 127.0 + 0.5)), MATERIALS_PER_BODY - 1u);
+}
+
+/// Looks up the baked MaterialPbr for a clipmap brick hit (handles cell-boundary crossing after hit refinement).
+fn fetch_baked_material(kind: u32, idx: u32, p: vec3<f32>, brick_idx: u32, level: u32) -> MaterialPbr {
+    let base = body_material_base(kind, idx);
+    var use_brick = brick_idx;
+    var local_frac = vec3<f32>(0.5);
+    if (level < CLIPMAP_LEVELS) {
+        let lmeta = level_metas[level];
+        let s_l = lmeta.rel_origin_voxel.w;
+        let b_l = s_l * 8.0;
+        let rel = p - lmeta.rel_origin_voxel.xyz;
+        if (all(rel >= vec3<f32>(0.0)) && all(rel < vec3<f32>(b_l * 32.0))) {
+            let cell = vec3<u32>(floor(rel / b_l));
+            let t_xyz = (cell + lmeta.origin_mod.xyz) & vec3<u32>(31u);
+            let ptr = pointer_grids[level * GRID_SLOTS_PER_LEVEL + t_xyz.z * 1024u + t_xyz.y * 32u + t_xyz.x];
+            if (ptr >= GPU_CELL_BRICK_OFFSET) {
+                use_brick = ptr - GPU_CELL_BRICK_OFFSET;
+            }
+            local_frac = clamp((rel - vec3<f32>(cell) * b_l) / b_l, vec3<f32>(0.0), vec3<f32>(1.0));
+        }
+    }
+    let mat_id = sample_brick_mat_id(use_brick, local_frac);
+    return materials[base + mat_id];
+}
+
+/// Converts analytical SurfaceMat into MaterialPbr ONLY for far-orbit hits beyond populated clipmaps.
+fn material_from_surface_mat(sm: SurfaceMat) -> MaterialPbr {
+    return MaterialPbr(
+        vec4<f32>(sm.albedo, 0.0),
+        vec4<f32>(sm.roughness, sm.spec_strength, 1.0, 0.0),
+        vec4<f32>(0.0, 0.0, 0.0, 0.0),
+        vec4<f32>(0.0, 0.0, 0.0, 0.0),
+        vec4<f32>(0.0, sm.is_water, select(0.0, 0.55, sm.roughness > 0.88), 0.0),
+    );
 }
 
 /// Samples level k seamlessly across brick boundaries; falls back to exact SDF if neighbor cell isn't a brick.
@@ -226,7 +273,142 @@ fn estimate_normal(
     return safe_normalize_or(grad, radial_fb);
 }
 
-/// Secondary shadow ray toward dominant star through clipmap hierarchy + analytical fallback (Spec §3.3 & §5).
+struct SecondaryHit {
+    hit: bool,
+    t: f32,
+    mat_id: u32,
+    normal: vec3<f32>,
+};
+
+/// Fast 4-tap intra-brick gradient normal for secondary reflection & GI hits.
+fn estimate_brick_normal_fast(brick_idx: u32, local_frac: vec3<f32>, s_l: f32, fallback: vec3<f32>) -> vec3<f32> {
+    let k1 = vec3<f32>(1.0, -1.0, -1.0);
+    let k2 = vec3<f32>(-1.0, -1.0, 1.0);
+    let k3 = vec3<f32>(-1.0, 1.0, -1.0);
+    let k4 = vec3<f32>(1.0, 1.0, 1.0);
+    let h_frac = 0.95 / 8.0;
+    let d1 = sample_brick_sdf(brick_idx, local_frac + k1 * h_frac, s_l);
+    let d2 = sample_brick_sdf(brick_idx, local_frac + k2 * h_frac, s_l);
+    let d3 = sample_brick_sdf(brick_idx, local_frac + k3 * h_frac, s_l);
+    let d4 = sample_brick_sdf(brick_idx, local_frac + k4 * h_frac, s_l);
+    return safe_normalize_or(k1 * d1 + k2 * d2 + k3 * d3 + k4 * d4, fallback);
+}
+
+/// Unified clipmap secondary ray tracer (16-step empty-cell DDA + 8-step inner-brick mini-march + baked mat_id).
+/// Powers both specular reflections and 1-bounce global illumination on the exact same clipmap bricks.
+fn trace_clipmap_secondary(
+    origin: vec3<f32>,
+    dir: vec3<f32>,
+    start_t: f32,
+    max_t: f32,
+    start_voxel: f32,
+    cone_slope: f32,
+    max_iters: u32,
+    self_kind: u32,
+    self_idx: u32,
+) -> SecondaryHit {
+    let occ_lo = frame.occupancy.x;
+    let occ_hi = frame.occupancy.y;
+    let body_center = select(moons[self_idx].rel_pos_radius.xyz, planets[self_idx].rel_pos_radius.xyz, self_kind == 1u);
+    var t = start_t;
+
+    for (var iter: u32 = 0u; iter < max_iters; iter = iter + 1u) {
+        if (t > max_t) {
+            break;
+        }
+        let p = origin + dir * t;
+        let sample_s = max(start_voxel, t * cone_slope);
+        let cheb = max(abs(p.x), max(abs(p.y), abs(p.z)));
+        let min_s = max(sample_s, cheb * (1.0 / 136.0));
+        let desired_l = u32(clamp(floor(log2(max(min_s, 0.001) * 1000.0)), 0.0, 53.0));
+
+        var k = next_populated_level(occ_lo, occ_hi, desired_l);
+        var handled = false;
+        while (k < CLIPMAP_LEVELS) {
+            let lmeta = level_metas[k];
+            let s_l = lmeta.rel_origin_voxel.w;
+            let b_l = s_l * 8.0;
+            let grid_span = b_l * 32.0;
+            let rel = p - lmeta.rel_origin_voxel.xyz;
+            if (all(rel >= vec3<f32>(0.0)) && all(rel < vec3<f32>(grid_span))) {
+                let cell = vec3<u32>(floor(rel / b_l));
+                let t_xyz = (cell + lmeta.origin_mod.xyz) & vec3<u32>(31u);
+                let slot = k * GRID_SLOTS_PER_LEVEL + t_xyz.z * 1024u + t_xyz.y * 32u + t_xyz.x;
+                let ptr = pointer_grids[slot];
+                if (ptr == GPU_CELL_EMPTY) {
+                    var t_cur = t;
+                    for (var dda: u32 = 0u; dda < 16u; dda = dda + 1u) {
+                        let rel_c = (origin + dir * t_cur) - lmeta.rel_origin_voxel.xyz;
+                        if (any(rel_c < vec3<f32>(0.0)) || any(rel_c >= vec3<f32>(grid_span))) {
+                            break;
+                        }
+                        let cell_c = vec3<u32>(floor(rel_c / b_l));
+                        let tc = (cell_c + lmeta.origin_mod.xyz) & vec3<u32>(31u);
+                        let sc = k * GRID_SLOTS_PER_LEVEL + tc.z * 1024u + tc.y * 32u + tc.x;
+                        if (pointer_grids[sc] != GPU_CELL_EMPTY) {
+                            break;
+                        }
+                        let local_in_cell = rel_c - vec3<f32>(cell_c) * b_l;
+                        t_cur = t_cur + cell_exit_distance(local_in_cell, dir, b_l) + max(s_l * 0.08, 1e-4);
+                        if (t_cur > max_t) {
+                            break;
+                        }
+                    }
+                    t = t_cur;
+                    handled = true;
+                    break;
+                } else if (s_l <= sample_s * 12.0) {
+                    if (ptr >= GPU_CELL_BRICK_OFFSET) {
+                        let brick_idx = ptr - GPU_CELL_BRICK_OFFSET;
+                        let cell_min = lmeta.rel_origin_voxel.xyz + vec3<f32>(cell) * b_l;
+                        let inv_bl = 1.0 / b_l;
+                        var t_b = t;
+                        for (var bs: u32 = 0u; bs < 8u; bs = bs + 1u) {
+                            let pb = origin + dir * t_b;
+                            let local_frac = (pb - cell_min) * inv_bl;
+                            if (any(local_frac < vec3<f32>(0.0)) || any(local_frac >= vec3<f32>(1.0))) {
+                                break;
+                            }
+                            let d = sample_brick_sdf(brick_idx, local_frac, s_l);
+                            let hit_eps = max(max(start_voxel, t_b * cone_slope) * 0.65, s_l * 0.25);
+                            if (d <= hit_eps) {
+                                let mat_id = sample_brick_mat_id(brick_idx, local_frac);
+                                let hit_n = estimate_brick_normal_fast(brick_idx, local_frac, s_l, pb - body_center);
+                                return SecondaryHit(true, t_b, mat_id, hit_n);
+                            }
+                            let max_cell_step = cell_exit_distance(local_frac * b_l, dir, b_l) + max(s_l * 0.08, 1e-4);
+                            let step_d = max(d * 0.82, hit_eps * 0.75);
+                            if (step_d >= max_cell_step) {
+                                t_b = t_b + max_cell_step;
+                                break;
+                            }
+                            t_b = t_b + step_d;
+                            if (t_b > max_t) {
+                                break;
+                            }
+                        }
+                        t = t_b;
+                        handled = true;
+                        break;
+                    } else if (ptr == GPU_CELL_SOLID) {
+                        let hit_n = safe_normalize_or(p - body_center, -dir);
+                        return SecondaryHit(true, t, 0u, hit_n);
+                    }
+                }
+            }
+            k = next_populated_level(occ_lo, occ_hi, k + 1u);
+        }
+
+        if (!handled) {
+            // Outside populated clipmap bricks: ray escaped into open sky/space
+            break;
+        }
+    }
+
+    return SecondaryHit(false, max_t, 0u, vec3<f32>(0.0, 1.0, 0.0));
+}
+
+/// Secondary shadow ray toward dominant star through clipmap hierarchy (16-step empty DDA + 8-step inner-brick + baked opacity).
 fn trace_shadow(
     origin: vec3<f32>,
     light_dir: vec3<f32>,
@@ -264,48 +446,103 @@ fn trace_shadow(
     }
 
     var shade: f32 = 1.0;
-    var t: f32 = max(base_eps * 6.0, 0.015);
-    let max_t = min(star_dist, max(base_eps * 180.0, 2000.0));
+    var t: f32 = max(base_eps * 5.0, 0.015);
+    let max_t = min(star_dist, max(base_eps * 180.0, 1800.0));
     let occ_lo = frame.occupancy.x;
     let occ_hi = frame.occupancy.y;
+    let palette_base = body_material_base(self_kind, self_idx);
+    var analytic_steps: u32 = 0u;
 
-    for (var step: u32 = 0u; step < 8u; step = step + 1u) {
-        if (t > max_t) {
+    for (var step: u32 = 0u; step < 12u; step = step + 1u) {
+        if (t > max_t || shade <= 0.045) {
             break;
         }
         let p = origin + light_dir * t;
-        let sample_s = max(base_eps * 1.5, t * 0.045);
+        let sample_s = max(base_eps * 1.4, t * 0.055);
+        let cheb = max(abs(p.x), max(abs(p.y), abs(p.z)));
+        let min_s = max(sample_s, cheb * (1.0 / 136.0));
+        let desired_l = u32(clamp(floor(log2(max(min_s, 0.001) * 1000.0)), 0.0, 53.0));
 
-        // Walk populated clipmap levels from desired_l upward to coarser levels before analytical fallback
-        var d: f32 = 1e30;
         var handled = false;
-        let desired_l = u32(clamp(floor(log2(max(sample_s, 0.001) * 1000.0)), 0.0, 53.0));
         var k = next_populated_level(occ_lo, occ_hi, desired_l);
         while (k < CLIPMAP_LEVELS) {
             let lmeta = level_metas[k];
             let s_l = lmeta.rel_origin_voxel.w;
             let b_l = s_l * 8.0;
+            let grid_span = b_l * 32.0;
             let rel = p - lmeta.rel_origin_voxel.xyz;
-            if (all(rel >= vec3<f32>(0.0)) && all(rel < vec3<f32>(b_l * 32.0))) {
+            if (all(rel >= vec3<f32>(0.0)) && all(rel < vec3<f32>(grid_span))) {
                 let cell = vec3<u32>(floor(rel / b_l));
                 let t_xyz = (cell + lmeta.origin_mod.xyz) & vec3<u32>(31u);
-                let ptr = pointer_grids[k * GRID_SLOTS_PER_LEVEL + t_xyz.z * 1024u + t_xyz.y * 32u + t_xyz.x];
+                let slot = k * GRID_SLOTS_PER_LEVEL + t_xyz.z * 1024u + t_xyz.y * 32u + t_xyz.x;
+                let ptr = pointer_grids[slot];
                 if (ptr == GPU_CELL_EMPTY) {
-                    // Verified empty cell: jump cleanly to cell exit via exact DDA distance
-                    let local_in_cell = rel - vec3<f32>(cell) * b_l;
-                    let step_exit = cell_exit_distance(local_in_cell, light_dir, b_l);
-                    t = t + max(step_exit + max(s_l * 0.05, 1e-4), base_eps * 2.5);
+                    // 16-step inner empty-cell DDA loop directly in level k
+                    var t_cur = t;
+                    for (var dda: u32 = 0u; dda < 16u; dda = dda + 1u) {
+                        let rel_c = (origin + light_dir * t_cur) - lmeta.rel_origin_voxel.xyz;
+                        if (any(rel_c < vec3<f32>(0.0)) || any(rel_c >= vec3<f32>(grid_span))) {
+                            break;
+                        }
+                        let cell_c = vec3<u32>(floor(rel_c / b_l));
+                        let tc = (cell_c + lmeta.origin_mod.xyz) & vec3<u32>(31u);
+                        let sc = k * GRID_SLOTS_PER_LEVEL + tc.z * 1024u + tc.y * 32u + tc.x;
+                        if (pointer_grids[sc] != GPU_CELL_EMPTY) {
+                            break;
+                        }
+                        let local_in_cell = rel_c - vec3<f32>(cell_c) * b_l;
+                        t_cur = t_cur + max(cell_exit_distance(local_in_cell, light_dir, b_l) + max(s_l * 0.06, 1e-4), base_eps * 2.5);
+                        if (t_cur > max_t) {
+                            break;
+                        }
+                    }
+                    t = t_cur;
                     handled = true;
-                    d = 1e30;
                     break;
-                } else if (s_l <= sample_s * 6.0) {
+                } else if (s_l <= sample_s * 8.0) {
                     if (ptr >= GPU_CELL_BRICK_OFFSET) {
-                        let local_frac = (rel - vec3<f32>(cell) * b_l) / b_l;
-                        d = sample_brick_sdf(ptr - GPU_CELL_BRICK_OFFSET, local_frac, s_l);
+                        // 8-step inner-brick mini-march with baked material opacity translucency
+                        let brick_idx = ptr - GPU_CELL_BRICK_OFFSET;
+                        let cell_min = lmeta.rel_origin_voxel.xyz + vec3<f32>(cell) * b_l;
+                        let inv_bl = 1.0 / b_l;
+                        var t_b = t;
+                        for (var bs: u32 = 0u; bs < 8u; bs = bs + 1u) {
+                            let local_frac = ((origin + light_dir * t_b) - cell_min) * inv_bl;
+                            if (any(local_frac < vec3<f32>(0.0)) || any(local_frac >= vec3<f32>(1.0))) {
+                                break;
+                            }
+                            let d = sample_brick_sdf(brick_idx, local_frac, s_l);
+                            if (d <= s_l * 0.08) {
+                                let mat_id = sample_brick_mat_id(brick_idx, local_frac);
+                                let opac = materials[palette_base + mat_id].rough_spec_opac_aniso.z;
+                                if (opac >= 0.94) {
+                                    return mix(1.0, 0.04, shadow_fade);
+                                }
+                                // Translucent canopy/bush/grass: dappled light passes through!
+                                shade = max(0.04, shade * (1.0 - opac * 0.72));
+                                t_b = t_b + max(s_l * 1.6, base_eps * 3.0);
+                                if (t_b > max_t || shade <= 0.045) {
+                                    break;
+                                }
+                                continue;
+                            }
+                            shade = min(shade, clamp(8.0 * d / t_b, 0.04, 1.0));
+                            let max_cell_step = cell_exit_distance(local_frac * b_l, light_dir, b_l) + max(s_l * 0.06, 1e-4);
+                            let step_d = max(d * 0.85, max(s_l * 0.45, base_eps * 2.5));
+                            if (step_d >= max_cell_step) {
+                                t_b = t_b + max_cell_step;
+                                break;
+                            }
+                            t_b = t_b + step_d;
+                            if (t_b > max_t) {
+                                break;
+                            }
+                        }
+                        t = t_b;
                         handled = true;
                         break;
                     } else if (ptr == GPU_CELL_SOLID) {
-                        // Fall through to exact terrain SDF so steep slopes / coarse valleys never cast false square shadows
+                        // Fall through to bounded analytical check so steep coarse valleys never cast false square shadows
                         break;
                     }
                 }
@@ -314,49 +551,125 @@ fn trace_shadow(
         }
 
         if (!handled) {
-            d = eval_target_terrain_only(self_kind, self_idx, p, sample_s);
-        } else if (d > 1e20) {
-            continue;
+            if (analytic_steps >= 4u) {
+                break;
+            }
+            analytic_steps = analytic_steps + 1u;
+            let d = eval_target_terrain_only(self_kind, self_idx, p, sample_s);
+            if (d < 0.0) {
+                return mix(1.0, 0.04, shadow_fade);
+            }
+            shade = min(shade, clamp(8.0 * d / t, 0.04, 1.0));
+            if (t + d > max_t) {
+                break;
+            }
+            t = t + max(d * 0.90, base_eps * 4.0);
         }
-
-        if (d < 0.0) {
-            return mix(1.0, 0.04, shadow_fade);
-        }
-        shade = min(shade, clamp(8.0 * d / t, 0.04, 1.0));
-        if (t + d > max_t) {
-            break;
-        }
-        t = t + max(d * 0.85, base_eps * 3.0);
     }
 
     return mix(1.0, shade, shadow_fade);
 }
 
-/// 2-tap SDF ambient occlusion for shadowed terrain pixels (brick-accelerated with smooth altitude fade).
+/// Pure clipmap brick sample for fast AO (returns `default_d` if outside populated brick, zero analytical SDF cost).
+fn sample_clipmap_ao_tap(level: u32, p: vec3<f32>, default_d: f32) -> f32 {
+    if (level >= CLIPMAP_LEVELS) {
+        return default_d;
+    }
+    let lmeta = level_metas[level];
+    let s_l = lmeta.rel_origin_voxel.w;
+    let b_l = s_l * 8.0;
+    let rel = p - lmeta.rel_origin_voxel.xyz;
+    if (all(rel >= vec3<f32>(0.0)) && all(rel < vec3<f32>(b_l * 32.0))) {
+        let cell = vec3<u32>(floor(rel / b_l));
+        let t_xyz = (cell + lmeta.origin_mod.xyz) & vec3<u32>(31u);
+        let ptr = pointer_grids[level * GRID_SLOTS_PER_LEVEL + t_xyz.z * 1024u + t_xyz.y * 32u + t_xyz.x];
+        if (ptr >= GPU_CELL_BRICK_OFFSET) {
+            let local_frac = (rel - vec3<f32>(cell) * b_l) / b_l;
+            return sample_brick_sdf(ptr - GPU_CELL_BRICK_OFFSET, local_frac, s_l);
+        } else if (ptr == GPU_CELL_SOLID) {
+            return 0.0;
+        }
+    }
+    return default_d;
+}
+
+/// 2-tap pure-clipmap SDF ambient occlusion for crisp contact grounding across all surfaces.
 fn compute_sdf_ao(
-    kind: u32,
-    idx: u32,
     p: vec3<f32>,
     n: vec3<f32>,
     scale: f32,
     hit_level: u32,
 ) -> f32 {
     let ao_fade = 1.0 - smoothstep(110.0, 210.0, scale);
-    if (ao_fade <= 0.001) {
+    if (ao_fade <= 0.001 || hit_level >= CLIPMAP_LEVELS) {
         return 1.0;
     }
-    var occ: f32 = 0.0;
-    var weight: f32 = 0.62;
-    let h_base = max(scale * 3.0, 0.005);
-    for (var i: u32 = 1u; i <= 2u; i = i + 1u) {
-        let h = h_base * f32(i * i);
-        let tap_s = max(scale, h * 0.25);
-        let d = sample_level_or_exact(kind, idx, hit_level, p + n * h, tap_s);
-        occ = occ + weight * max(0.0, (h - d) / h);
-        weight = weight * 0.50;
-    }
-    let ao_raw = clamp(1.0 - occ * 0.90, 0.15, 1.0);
+    let h1 = max(scale * 3.0, 0.012);
+    let h2 = max(scale * 10.0, 0.055);
+    let d1 = sample_clipmap_ao_tap(hit_level, p + n * h1, h1);
+    let l2 = min(hit_level + 1u, CLIPMAP_LEVELS - 1u);
+    let d2 = sample_clipmap_ao_tap(l2, p + n * h2, sample_clipmap_ao_tap(hit_level, p + n * h2, h2));
+    let occ = 0.62 * max(0.0, (h1 - d1) / h1) + 0.34 * max(0.0, (h2 - d2) / h2);
+    let ao_raw = clamp(1.0 - occ * 0.88, 0.16, 1.0);
     return mix(1.0, ao_raw, ao_fade);
+}
+
+/// Fast analytical sky radiance along a secondary reflection or GI ray when it escapes clipmaps.
+fn eval_secondary_sky(dir: vec3<f32>, r_up: vec3<f32>, sun_dir: vec3<f32>, sun_rad: vec3<f32>, body: BodyGpu) -> vec3<f32> {
+    let dens = clamp(body.atmo_col_dens.w, 0.0, 1.4);
+    let day = smoothstep(-0.18, 0.35, dot(r_up, sun_dir));
+    let elev = clamp(dot(dir, r_up), 0.0, 1.0);
+    let horizon = pow(1.0 - elev, 2.5);
+    let atmo_rgb = body.atmo_col_dens.rgb;
+    let sky_base = mix(atmo_rgb * 0.52, mix(atmo_rgb, vec3<f32>(0.90, 0.94, 1.0), 0.35), horizon);
+    let mu = max(dot(dir, sun_dir), 0.0);
+    let sun_glow = sun_rad * (pow(mu, 18.0) * 0.25 + pow(mu, 96.0) * 0.90);
+    return (sky_base * sun_rad * 0.42 + sun_glow) * (dens * day) + vec3<f32>(0.008, 0.011, 0.018);
+}
+
+/// Anisotropic GGX microfacet specular BRDF with Schlick Fresnel.
+fn eval_aniso_ggx(
+    n: vec3<f32>,
+    v: vec3<f32>,
+    l: vec3<f32>,
+    t_dir: vec3<f32>,
+    b_dir: vec3<f32>,
+    roughness: f32,
+    anisotropy: f32,
+    f0: vec3<f32>,
+) -> vec3<f32> {
+    let ndotl = max(dot(n, l), 0.0);
+    let ndotv = max(dot(n, v), 1e-4);
+    if (ndotl <= 1e-4) {
+        return vec3<f32>(0.0);
+    }
+    let h = normalize(l + v);
+    let ndoth = max(dot(n, h), 0.0);
+    let vdoth = max(dot(v, h), 0.0);
+
+    let alpha = max(roughness * roughness, 0.003);
+    let aspect_a = sqrt(max(1.0 - abs(anisotropy) * 0.88, 0.12));
+    var ax = max(alpha / aspect_a, 0.003);
+    var ay = max(alpha * aspect_a, 0.003);
+    if (anisotropy < 0.0) {
+        let tmp = ax;
+        ax = ay;
+        ay = tmp;
+    }
+
+    let tdoth = dot(t_dir, h);
+    let bdoth = dot(b_dir, h);
+    let denom = (tdoth * tdoth) / (ax * ax) + (bdoth * bdoth) / (ay * ay) + ndoth * ndoth;
+    let d_term = 1.0 / (3.14159265 * ax * ay * max(denom * denom, 1e-6));
+
+    // Fast Smith-GGX height-correlated visibility approximation
+    let a2 = alpha * alpha;
+    let vis_l = ndotv * sqrt(ndotl * ndotl * (1.0 - a2) + a2);
+    let vis_v = ndotl * sqrt(ndotv * ndotv * (1.0 - a2) + a2);
+    let vis = 0.5 / max(vis_l + vis_v, 1e-4);
+
+    let f_schlick = f0 + (vec3<f32>(1.0) - f0) * pow(1.0 - vdoth, 5.0);
+    return f_schlick * (d_term * vis * ndotl);
 }
 
 /// Analytical Rayleigh + Mie atmosphere scattering (sky dome, orbital limb glow & aerial perspective).
@@ -1145,57 +1458,100 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             normal = estimate_normal(target_kind, target_idx, hit_p, hit_voxel, hit_brick_idx, hit_level);
         }
 
-        var mat = SurfaceMat(vec3<f32>(0.25, 0.42, 0.22), 0.85, 0.04, 0.0);
+        // 4a. Material lookup: 100% baked brick material_id -> MaterialPbr LUT on all clipmap hits!
+        // Falls back to analytical SurfaceMat ONLY for far-orbit hits outside populated clipmaps.
+        var pbr = MaterialPbr(
+            vec4<f32>(0.25, 0.42, 0.22, 0.0),
+            vec4<f32>(0.85, 0.10, 1.0, 0.0),
+            vec4<f32>(0.0, 0.0, 0.0, 0.0),
+            vec4<f32>(0.0, 0.0, 0.0, 0.0),
+            vec4<f32>(0.0, 0.0, 0.0, 0.0),
+        );
         if ((ablation & 8u) == 0u) {
-            mat = evaluate_body_material(body, hit_p, normal, hit_voxel, t_hit);
+            if (hit_brick_idx < ATLAS_MAX_BRICKS && hit_level < CLIPMAP_LEVELS) {
+                pbr = fetch_baked_material(target_kind, target_idx, hit_p, hit_brick_idx, hit_level);
+            } else {
+                pbr = material_from_surface_mat(evaluate_body_material(body, hit_p, normal, hit_voxel, t_hit));
+            }
         }
-        let albedo = mat.albedo;
+
+        let far_blend = smoothstep(body.rel_pos_radius.w * 3.0, body.rel_pos_radius.w * 20.0, t_hit);
+        let albedo = mix(pbr.base_color_metallic.rgb, body.far_tint.rgb, far_blend);
+        let metallic = pbr.base_color_metallic.w * (1.0 - far_blend);
+        let roughness = pbr.rough_spec_opac_aniso.x;
+        let specular = pbr.rough_spec_opac_aniso.y;
+        let anisotropy = pbr.rough_spec_opac_aniso.w;
+        let emissive_rad = pbr.emissive_col_str.rgb * pbr.emissive_col_str.w;
+        let sss_col = pbr.sss_col_str.rgb;
+        let sss_str = pbr.sss_col_str.w * (1.0 - far_blend);
+        let tangent_mode = pbr.tangent_water_flags.x;
+        let is_water = pbr.tangent_water_flags.y;
+        let foliage_sheen = pbr.tangent_water_flags.z;
+
         var shade_n = normal;
-        if (mat.is_water > 0.5 && body.ridge_dist.w < 1.5e9 && hit_voxel < 250.0) {
+        let base_ref = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(r_up.y) > 0.9);
+        let r_tang = normalize(cross(r_up, base_ref));
+        let r_bitang = cross(r_up, r_tang);
+
+        if (is_water > 0.5 && body.ridge_dist.w < 1.5e9 && hit_voxel < 250.0) {
             // Subtle analytical wind ripples on liquid ocean/lake water
             let wp = body.cam_frac_1m.xyz + hit_p;
             let t_sec = frame.pixel_angle_res_time.z;
-            let wave_scale = clamp(0.035 / max(hit_voxel * 0.06, 1.0), 0.004, 0.035);
+            let wave_scale = clamp(0.032 / max(hit_voxel * 0.06, 1.0), 0.004, 0.032);
             let wx = sin(wp.x * 0.65 + t_sec * 1.2 + wp.z * 0.35);
             let wz = cos(wp.z * 0.72 - t_sec * 0.9 + wp.x * 0.28);
-            let tang = normalize(cross(r_up, select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(r_up.y) > 0.9)));
-            let bitang = cross(r_up, tang);
-            shade_n = normalize(normal + (tang * wx + bitang * wz) * wave_scale);
-        } else if (hit_voxel < 0.12 && mat.roughness > 0.88 && body.ridge_dist.w < 1.5e9 && body.biome_params.y > 0.05) {
+            shade_n = normalize(normal + (r_tang * wx + r_bitang * wz) * wave_scale);
+        } else if (hit_voxel < 0.12 && foliage_sheen > 0.45 && body.ridge_dist.w < 1.5e9) {
             // Isotropic value-noise micro-turf normal perturbation (zero periodic waffle grid!)
             let mp = body.cam_frac_1m.xyz + hit_p;
             let micro_fade = smoothstep(0.12, 0.006, hit_voxel) * max(dot(normal, r_up), 0.0);
             let n0 = value_noise_pow2_lt1(body.cam_cell_1m.xyz, mp, 32i, 32.0, body.meta_u32.x + 907u);
-            let tang = normalize(cross(r_up, select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(r_up.y) > 0.9)));
-            let bitang = cross(r_up, tang);
-            let nx = value_noise_pow2_lt1(body.cam_cell_1m.xyz, mp + tang * 0.014, 32i, 32.0, body.meta_u32.x + 907u) - n0;
-            let nz = value_noise_pow2_lt1(body.cam_cell_1m.xyz, mp + bitang * 0.014, 32i, 32.0, body.meta_u32.x + 907u) - n0;
-            shade_n = normalize(normal + (tang * nx + bitang * nz) * (0.18 * micro_fade));
+            let nx = value_noise_pow2_lt1(body.cam_cell_1m.xyz, mp + r_tang * 0.014, 32i, 32.0, body.meta_u32.x + 907u) - n0;
+            let nz = value_noise_pow2_lt1(body.cam_cell_1m.xyz, mp + r_bitang * 0.014, 32i, 32.0, body.meta_u32.x + 907u) - n0;
+            shade_n = normalize(normal + (r_tang * nx + r_bitang * nz) * (0.16 * micro_fade));
         }
 
-        // Dominant star lighting (up to 2 brightest stars, Spec §3.3)
+        // Procedural anisotropic tangent frame (vertical bark, wave flow, or contour/latitudinal grain)
+        var aniso_t: vec3<f32>;
+        if (tangent_mode > 0.5 && tangent_mode < 1.5) {
+            // Mode 1: vertical radial axis projected onto surface (tree bark grain)
+            aniso_t = safe_normalize_or(r_up - shade_n * dot(r_up, shade_n), r_tang);
+        } else {
+            // Modes 0/2/3: horizontal contour / wave / latitudinal tangent projected onto surface
+            aniso_t = safe_normalize_or(r_tang - shade_n * dot(r_tang, shade_n), r_bitang);
+        }
+        let aniso_b = safe_normalize_or(cross(shade_n, aniso_t), r_bitang);
+
+        // 4b. Direct PBR Star Lighting (Anisotropic GGX + Metallic-Roughness + Subsurface Scattering + Clipmap Shadows)
+        let view_dir = -rd;
+        let ndotv = max(dot(shade_n, view_dir), 0.0);
+        let fresnel_v = pow(1.0 - ndotv, 4.0);
+        let terr_fresnel = pow(1.0 - max(dot(r_up, view_dir), 0.0), 3.0);
+        let f0 = mix(vec3<f32>(0.08 * specular), albedo, metallic);
+
         var direct = vec3<f32>(0.0);
         let star_count = min(frame.counts.x, 2u);
-        let ndotv = max(dot(shade_n, -rd), 0.0);
-        let fresnel = pow(1.0 - ndotv, 4.0);
-        // IQ's low-iter terrain normal Fresnel sheen for lush rolling meadows & hills
-        let terr_fresnel = pow(1.0 - max(dot(r_up, -rd), 0.0), 3.0);
         var main_sun_dir = vec3<f32>(0.0, 1.0, 0.0);
+        var main_sun_rad = vec3<f32>(1.6, 1.54, 1.42);
+
         for (var si: u32 = 0u; si < star_count; si = si + 1u) {
             let s = stars[si];
             let to_star = s.rel_pos_radius.xyz - hit_p;
             let star_dist = max(length(to_star), 1.0);
             let light_dir = to_star / star_dist;
+            let sun_radiance = s.color_lum.rgb * (s.color_lum.w * 1.75);
             if (si == 0u) {
                 main_sun_dir = light_dir;
+                main_sun_rad = sun_radiance;
             }
-            let ndotl = max(dot(shade_n, light_dir), 0.0);
+            let raw_ndotl = dot(shade_n, light_dir);
+            let ndotl = max(raw_ndotl, 0.0);
 
-            let sun_peak = max(s.color_lum.r, max(s.color_lum.g, s.color_lum.b)) * s.color_lum.w * ndotl;
+            let sun_peak = max(s.color_lum.r, max(s.color_lum.g, s.color_lum.b)) * s.color_lum.w * max(ndotl, sss_str * 0.35);
             var shadow: f32 = 1.0;
-            if ((ablation & 4u) == 0u && ndotl > 0.015 && sun_peak > 0.012) {
+            if ((ablation & 4u) == 0u && (ndotl > 0.015 || sss_str > 0.15) && sun_peak > 0.012) {
                 shadow = trace_shadow(
-                    hit_p + normal * max(hit_voxel * 4.0, 0.0015),
+                    hit_p + normal * max(hit_voxel * 4.0, 0.002),
                     light_dir,
                     star_dist,
                     target_kind,
@@ -1204,28 +1560,99 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 );
             }
 
-            let half_vec = normalize(light_dir - rd);
-            let shininess = mix(14.0, 180.0, clamp(1.0 - mat.roughness, 0.0, 1.0));
-            let spec_f = mat.spec_strength * select(1.0, 0.48 + 0.95 * fresnel, mat.is_water > 0.5);
-            let spec = pow(max(dot(shade_n, half_vec), 0.0), shininess) * spec_f;
-            let sun_radiance = s.color_lum.rgb * (s.color_lum.w * 1.75);
-            let water_sky_bounce = vec3<f32>(0.04, 0.11, 0.20) * (mat.is_water * fresnel * ndotl * 0.35);
-            // Soft grazing backlit velvet sheen on matte/grassy hills (IQ's low-iter terrain Fresnel)
-            let hill_sheen = albedo * (0.20 * terr_fresnel * (1.0 - mat.is_water) * max(dot(r_up, light_dir), 0.0));
-            direct = direct + sun_radiance * (albedo * ndotl + vec3<f32>(spec) + water_sky_bounce + hill_sheen) * shadow;
+            // Energy-conserving diffuse + anisotropic GGX specular
+            let diff_col = albedo * (1.0 - metallic);
+            let spec_col = eval_aniso_ggx(shade_n, view_dir, light_dir, aniso_t, aniso_b, roughness, anisotropy, f0);
+            let diff_term = diff_col * ndotl;
+
+            // Subsurface scattering (wrap diffuse + view-dependent backlit sun transmission)
+            var sss_term = vec3<f32>(0.0);
+            if (sss_str > 0.01) {
+                let wrap_l = max(0.0, (raw_ndotl + 0.45) / 1.45) - ndotl;
+                let back_l = normalize(light_dir + shade_n * 0.45);
+                let back_trans = pow(max(dot(view_dir, -back_l), 0.0), 3.0) * (0.28 + 0.72 * shadow);
+                sss_term = sss_col * (sss_str * (max(wrap_l, 0.0) * 0.42 * shadow + back_trans * 0.38));
+            }
+
+            // Soft grazing backlit velvet sheen on matte/grassy hills & foliage
+            let hill_sheen = albedo * (0.18 * foliage_sheen * terr_fresnel * max(dot(r_up, light_dir), 0.0));
+            direct = direct + sun_radiance * ((diff_term + spec_col + hill_sheen) * shadow + sss_term);
         }
 
-        // Only trace 2-tap SDF AO in shadow/terminator where ambient fill is actually visible
+        // 4c. Pure-Clipmap Ambient Occlusion (crisp grounding on all non-water surfaces)
         var ao: f32 = 1.0;
-        if ((ablation & 2u) == 0u && max(direct.r, max(direct.g, direct.b)) < 0.22 && mat.is_water < 0.5) {
-            ao = compute_sdf_ao(target_kind, target_idx, hit_p, normal, hit_voxel, hit_level);
+        if ((ablation & 2u) == 0u && is_water < 0.5) {
+            ao = compute_sdf_ao(hit_p, normal, hit_voxel, hit_level);
         }
-        // Atmospheric hemisphere sky fill light (balanced so shadows keep rich depth without washing out lush greens)
+
+        // 4d. Clipmap-Accelerated Specular Reflections (uses same clipmap + empty DDA + bricks + baked mat_id)
+        var refl_contrib = vec3<f32>(0.0);
+        if ((ablation & 512u) == 0u && hit_voxel < 140.0 && (is_water > 0.25 || metallic > 0.15 || roughness < 0.48)) {
+            let refl_raw = reflect(rd, shade_n);
+            let refl_dir = normalize(refl_raw + shade_n * max(0.0, 0.04 - dot(refl_raw, shade_n)));
+            let r_start = max(hit_voxel * 4.5, 0.02);
+            let r_hit = trace_clipmap_secondary(
+                hit_p + normal * r_start,
+                refl_dir,
+                r_start,
+                max(hit_voxel * 200.0, 500.0),
+                max(hit_voxel * 1.8, 0.025),
+                max(roughness * 0.18, 0.03),
+                12u,
+                target_kind,
+                target_idx,
+            );
+            var env_rad: vec3<f32>;
+            if (r_hit.hit) {
+                let r_mat = materials[body_material_base(target_kind, target_idx) + r_hit.mat_id];
+                let r_ndotl = max(dot(r_hit.normal, main_sun_dir), 0.0);
+                let r_amb = body.atmo_col_dens.rgb * (0.06 * clamp(body.atmo_col_dens.w, 0.0, 1.2)) + vec3<f32>(0.03);
+                env_rad = r_mat.base_color_metallic.rgb * (main_sun_rad * (r_ndotl * 0.85) + r_amb)
+                    + r_mat.emissive_col_str.rgb * r_mat.emissive_col_str.w;
+            } else {
+                env_rad = eval_secondary_sky(refl_dir, r_up, main_sun_dir, main_sun_rad, body);
+            }
+            let smooth_k = clamp(1.0 - roughness * roughness, 0.04, 1.0);
+            let f_env = f0 + (max(vec3<f32>(smooth_k), f0) - f0) * fresnel_v;
+            refl_contrib = env_rad * f_env * (smooth_k * select(0.55, 0.92, is_water > 0.5 || metallic > 0.35));
+        }
+
+        // 4e. Clipmap-Accelerated 1-Bounce Global Illumination (warp-coherent coarse clipmap bounce + baked mat_id)
         let day_sky = smoothstep(-0.14, 0.35, dot(r_up, main_sun_dir));
         let hemi = 0.40 + 0.60 * max(dot(shade_n, r_up), 0.0);
-        let sky_fill = body.atmo_col_dens.rgb * (0.055 * clamp(body.atmo_col_dens.w, 0.0, 1.2) * day_sky * hemi);
-        let ambient = albedo * (vec3<f32>(0.028, 0.032, 0.040) + sky_fill) * ao;
-        var lit_col = direct + ambient;
+        var sky_vis: f32 = 1.0;
+        var gi_bounce = vec3<f32>(0.0);
+        if ((ablation & 1024u) == 0u && is_water < 0.5 && hit_voxel < 100.0 && hit_brick_idx < ATLAS_MAX_BRICKS) {
+            var gi_dir = normalize(shade_n * 0.72 + main_sun_dir * 0.28);
+            if (dot(gi_dir, shade_n) < 0.25) {
+                gi_dir = shade_n;
+            }
+            let g_start = max(hit_voxel * 5.0, 0.03);
+            let g_hit = trace_clipmap_secondary(
+                hit_p + normal * g_start,
+                gi_dir,
+                g_start,
+                max(hit_voxel * 85.0, 140.0),
+                max(hit_voxel * 3.0, 0.06),
+                0.15,
+                9u,
+                target_kind,
+                target_idx,
+            );
+            if (g_hit.hit) {
+                let g_mat = materials[body_material_base(target_kind, target_idx) + g_hit.mat_id];
+                let g_ndotl = max(dot(g_hit.normal, main_sun_dir), 0.0);
+                let g_att = 1.0 / (1.0 + (g_hit.t * g_hit.t) / max(hit_voxel * hit_voxel * 1400.0, 80.0));
+                let bounce_src = g_mat.base_color_metallic.rgb * (main_sun_rad * (g_ndotl * 0.45 + 0.04))
+                    + g_mat.emissive_col_str.rgb * (g_mat.emissive_col_str.w * 0.85);
+                gi_bounce = albedo * (1.0 - metallic) * bounce_src * (0.48 * g_att * ao);
+                sky_vis = mix(1.0, 0.42, g_att);
+            }
+        }
+
+        let sky_fill = body.atmo_col_dens.rgb * (0.055 * clamp(body.atmo_col_dens.w, 0.0, 1.2) * day_sky * hemi * sky_vis);
+        let ambient = albedo * (1.0 - metallic) * (vec3<f32>(0.026, 0.030, 0.038) + sky_fill) * ao;
+        var lit_col = direct + ambient + gi_bounce + refl_contrib + emissive_rad;
         if ((ablation & 1u) == 0u) {
             lit_col = apply_atmosphere_body(lit_col, rd, t_hit, true, body);
         }

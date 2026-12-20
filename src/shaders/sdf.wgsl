@@ -49,6 +49,21 @@ struct SurfaceMat {
     is_water: f32,
 };
 
+struct MaterialPbr {
+    base_color_metallic: vec4<f32>,   // rgb = base_color, w = metallic
+    rough_spec_opac_aniso: vec4<f32>, // x = roughness, y = specular, z = opacity, w = anisotropy
+    emissive_col_str: vec4<f32>,      // rgb = emissive_color, w = emissive_strength
+    sss_col_str: vec4<f32>,           // rgb = subsurface_color, w = subsurface_strength
+    tangent_water_flags: vec4<f32>,   // x = tangent_mode, y = is_water, z = foliage_sheen, w = detail_gain
+};
+
+const MAX_PLANETS_GPU: u32 = 32u;
+const MATERIALS_PER_BODY: u32 = 32u;
+
+fn body_material_base(kind: u32, idx: u32) -> u32 {
+    return select(MAX_PLANETS_GPU + idx, idx, kind == 1u) * MATERIALS_PER_BODY;
+}
+
 const CLIPMAP_LEVELS: u32 = 54u;
 const GRID_DIM: u32 = 32u;
 const GRID_SLOTS_PER_LEVEL: u32 = 32768u;
@@ -865,6 +880,181 @@ fn evaluate_single_body_sdf_brick(body: BodyGpu, p: vec3<f32>, voxel_spacing: f3
         d_sphere = length(p - body.rel_pos_radius.xyz) - body.rel_pos_radius.w;
     }
     return evaluate_single_body_sdf_at_sph_ex(body, p, d_sphere, sph_delta, voxel_spacing, true);
+}
+
+/// Fast semantic material ID classifier (0..27) evaluated ONLY on surface-adjacent brick texels during GPU baking.
+/// Matches MaterialPbrGpu palette entries in src/renderer.rs.
+fn classify_brick_material_id(
+    body: BodyGpu,
+    p: vec3<f32>,
+    d_sphere: f32,
+    d_terrain: f32,
+    prop_id: f32,
+    is_ocean: bool,
+    voxel_spacing: f32,
+) -> u32 {
+    let max_h = max(body.cam_frac_1m.w, 1.0);
+    let ocean_lvl = body.ocean_params.x;
+    let ocean_frac = body.ocean_params.y;
+    let wetness = body.ocean_params.z;
+    let ice_frac = body.ocean_params.w;
+    let flora_density = body.biome_params.y;
+    let dune_frac = body.biome_params.z;
+
+    // 0. Gas Giant Cloud Zones & Storm Belts
+    if (body.meta_u32.w == 5u) {
+        let dir = normalize(p - body.rel_pos_radius.xyz);
+        let seed = body.meta_u32.x;
+        let n_warp1 = value_noise_split(vec3<i32>(0), dir * 4.5, seed + 17u);
+        let band_coord = dir.y * 14.0 + n_warp1 * 1.65;
+        let band_wave = 0.5 + 0.5 * sin(band_coord * 3.14159265);
+        return select(24u, 23u, band_wave > 0.48);
+    }
+
+    let radial_up = body_radial_up(body, p);
+    let lat = abs(radial_up.y);
+
+    // 1. Ocean / Coastal Lagoon / Frozen Sea Ice
+    if (is_ocean) {
+        let sea_ice_mask = smoothstep(1.0 - ice_frac * 0.85, 1.0 - ice_frac * 0.45, lat);
+        if (wetness < 0.5 || sea_ice_mask > 0.52) {
+            return 25u;
+        }
+        let depth = max(0.0, d_terrain);
+        if (depth < max_h * 0.055) {
+            return 2u;
+        }
+        return 1u;
+    }
+
+    // 2. Surface Props (Layers 12..20): direct O(1) mapping from prop_id 1..11 -> IDs 12..22
+    if (prop_id > 0.5) {
+        let pid_u = u32(clamp(floor(prop_id + 0.5), 1.0, 11.0));
+        if (pid_u == 11u && body.meta_u32.w == 4u) {
+            // Keep volcanic gravel as dark basalt cobble (17) so ID 22 stays reserved for molten magma fissures
+            return 17u;
+        }
+        return 11u + pid_u;
+    }
+
+    let alt_rel = (d_sphere - ocean_lvl) / max_h;
+
+    // 3. Dry Ocean Basin / Volcanic Magma Fissures
+    if (d_sphere < ocean_lvl + max_h * 0.008) {
+        if (body.meta_u32.w == 4u && d_sphere < ocean_lvl - max_h * 0.025 && body.ridge_dist.w < 1.5e9) {
+            let n_mag = value_noise_pow2_ge1(body.cam_cell_1m.xyz, body.cam_frac_1m.xyz + p, 7u, 1.0 / 128.0, body.meta_u32.x + 977u);
+            if (abs(n_mag) < 0.14) {
+                return 22u;
+            }
+        }
+        return 4u;
+    }
+
+    // 4. Inland Lake / Dry Salt Playa
+    if (voxel_spacing < 25000.0 && body.ridge_dist.w < 1.5e9) {
+        let n_lake = value_noise_pow2_ge1(body.cam_cell_1m.xyz, body.cam_frac_1m.xyz + p, 14u, 1.0 / 16384.0, body.meta_u32.x + 388u);
+        if (n_lake < -0.58 && alt_rel < 0.35) {
+            return 11u;
+        }
+    }
+
+    // 5. Nested Climate Biome Selection (matches evaluate_body_material weights)
+    let beach_mask = (1.0 - smoothstep(0.0, 0.014, alt_rel)) * clamp(ocean_frac * 2.0 + dune_frac, 0.0, 1.0);
+    let nb = eval_nested_biome(body, p, alt_rel, lat);
+    let temp_l2 = nb.x;
+    let moist_l2 = nb.y;
+    let sub_veg_l3 = nb.z;
+    let rock_cl_l4 = nb.w;
+
+    let ice_line = 0.94 - ice_frac * 0.62;
+    let glacier_raw = smoothstep(ice_line - 0.10, ice_line + 0.08, lat + max(alt_rel, 0.0) * 0.55)
+        + select(0.0, 0.85 * ice_frac, ice_frac > 0.65);
+    let w_glacier = clamp(glacier_raw, 0.0, 1.0) * smoothstep(0.02, 0.12, ice_frac);
+    let w_alpine = clamp(smoothstep(0.40, 0.70, alt_rel) + smoothstep(0.70, 0.94, rock_cl_l4) * 0.45, 0.0, 1.0);
+    let veg_avail = flora_density * smoothstep(0.004, 0.020, alt_rel) * (1.0 - w_glacier);
+
+    let w_meadow = veg_avail * (0.45 + 0.55 * sub_veg_l3) * smoothstep(0.22, 0.58, temp_l2) * smoothstep(0.25, 0.62, moist_l2);
+    let w_forest = veg_avail * smoothstep(0.32, 0.78, sub_veg_l3) * smoothstep(0.15, 0.45, temp_l2) * (1.0 - smoothstep(0.68, 0.92, temp_l2)) * smoothstep(0.42, 0.78, moist_l2);
+    let w_savanna = veg_avail * smoothstep(0.48, 0.85, temp_l2) * (1.0 - smoothstep(0.35, 0.72, moist_l2));
+    let w_arid = clamp((1.0 - moist_l2) * (0.35 + 0.65 * temp_l2) * (0.25 + 0.90 * dune_frac) + beach_mask * 0.90, 0.0, 1.0) * (1.0 - w_glacier);
+
+    let wm = w_meadow * w_meadow * 3.0;
+    let wf = w_forest * w_forest * 3.4;
+    let ws = w_savanna * w_savanna * 2.4;
+    let wa = w_arid * w_arid * 2.0;
+    let wr = w_alpine * w_alpine * 2.2;
+    let wg = w_glacier * w_glacier * 3.6;
+
+    var best_w: f32 = 0.04;
+    var best_id: u32 = 0u;
+    if (wg > best_w) { best_w = wg; best_id = 3u; }
+    if (wr > best_w) {
+        best_w = wr;
+        if (alt_rel > 0.68) {
+            best_id = 10u;
+        } else if (rock_cl_l4 > 0.91 && alt_rel > 0.25) {
+            best_id = 27u;
+        } else {
+            best_id = 9u;
+        }
+    }
+    if (wa > best_w) { best_w = wa; best_id = 5u; }
+    if (ws > best_w) { best_w = ws; best_id = 8u; }
+    if (wm > best_w) { best_w = wm; best_id = 6u; }
+    if (wf > best_w) { best_id = 7u; }
+
+    // Fine meadow wildflower / clover flecks baked directly into close L00..L05 bricks
+    if (best_id == 6u && voxel_spacing < 0.06 && body.ridge_dist.w < 1.5e9) {
+        let p_loc = body.cam_frac_1m.xyz + p;
+        let fl_n = value_noise_pow2_lt1(body.cam_cell_1m.xyz, p_loc, 32i, 32.0, body.meta_u32.x + 887u);
+        if (fl_n > 0.78) {
+            best_id = 26u;
+        }
+    }
+    return best_id;
+}
+
+/// Evaluates both signed distance (.x) and hard baked material ID (.y) for GPU brick baking.
+/// Only invokes procedural material classification on surface-adjacent texels (|d| <= 2.4 * voxel_spacing).
+fn evaluate_single_body_sdf_and_mat_brick(body: BodyGpu, p: vec3<f32>, voxel_spacing: f32) -> vec2<f32> {
+    let cam_dist = body.ridge_dist.w;
+    var sph_delta: f32 = 0.0;
+    var d_sphere: f32;
+    if (cam_dist < 1.5e9) {
+        sph_delta = precise_sphere_delta(body, p);
+        d_sphere = body.radial_up_shell.w + sph_delta;
+    } else {
+        d_sphere = length(p - body.rel_pos_radius.xyz) - body.rel_pos_radius.w;
+    }
+    let max_h = body.cam_frac_1m.w;
+    if (abs(d_sphere) >= max_h * 1.05 + 16.0 || max_h <= 0.0 || body.meta_u32.w == 5u) {
+        var mat_id: u32 = 0u;
+        if (body.meta_u32.w == 5u && abs(d_sphere) <= voxel_spacing * 2.4) {
+            mat_id = classify_brick_material_id(body, p, d_sphere, d_sphere, 0.0, false, voxel_spacing);
+        }
+        return vec2<f32>(d_sphere, f32(mat_id));
+    }
+    let d_terrain = evaluate_single_body_terrain_only(body, p, d_sphere, sph_delta, voxel_spacing);
+    let pr = evaluate_body_props_ex(body, p, d_sphere, d_terrain, voxel_spacing, true);
+    var d = pr.x;
+    var prop_id = pr.y;
+    var is_ocean = false;
+    let ocean_lvl = body.ocean_params.x;
+    let ocean_frac = body.ocean_params.y;
+    let wetness = body.ocean_params.z;
+    if (wetness > 0.15 && ocean_frac > 0.02) {
+        let d_ocean = d_sphere - ocean_lvl;
+        if (d_ocean < d) {
+            d = d_ocean;
+            is_ocean = true;
+            prop_id = 0.0;
+        }
+    }
+    var mat_id: u32 = 0u;
+    if (abs(d) <= voxel_spacing * 2.4) {
+        mat_id = classify_brick_material_id(body, p, d_sphere, d_terrain, prop_id, is_ocean, voxel_spacing);
+    }
+    return vec2<f32>(d, f32(mat_id));
 }
 
 fn evaluate_single_body_sdf(body: BodyGpu, p: vec3<f32>, voxel_spacing: f32) -> f32 {

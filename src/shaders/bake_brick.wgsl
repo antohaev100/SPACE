@@ -361,25 +361,39 @@ fn bake_bricks(
     for (var x: u32 = 0u; x < 8u; x = x + 1u) {
         let p = cell_min + vec3<f32>(f32(x), f32(y), f32(z)) * step_7;
         var d: f32 = norm_range;
+        var mat_id: f32 = 0.0;
 
         if (body_kind == 1u && body_idx < frame.counts.y) {
-            d = evaluate_single_body_sdf_brick(planets[body_idx], p, voxel_spacing);
+            let res = evaluate_single_body_sdf_and_mat_brick(planets[body_idx], p, voxel_spacing);
+            d = res.x;
+            mat_id = res.y;
         } else if (body_kind == 2u && body_idx < frame.counts.z) {
-            d = evaluate_single_body_sdf_brick(moons[body_idx], p, voxel_spacing);
+            let res = evaluate_single_body_sdf_and_mat_brick(moons[body_idx], p, voxel_spacing);
+            d = res.x;
+            mat_id = res.y;
         } else {
             for (var i: u32 = 0u; i < frame.counts.y; i = i + 1u) {
-                d = min(d, evaluate_single_body_sdf_brick(planets[i], p, voxel_spacing));
+                let res = evaluate_single_body_sdf_and_mat_brick(planets[i], p, voxel_spacing);
+                if (res.x < d) {
+                    d = res.x;
+                    mat_id = res.y;
+                }
             }
             for (var i: u32 = 0u; i < frame.counts.z; i = i + 1u) {
-                d = min(d, evaluate_single_body_sdf_brick(moons[i], p, voxel_spacing));
+                let res = evaluate_single_body_sdf_and_mat_brick(moons[i], p, voxel_spacing);
+                if (res.x < d) {
+                    d = res.x;
+                    mat_id = res.y;
+                }
             }
         }
 
         let d_norm = clamp(d * inv_norm, -1.0, 1.0);
+        let mat_g = clamp(mat_id, 0.0, 127.0) * (1.0 / 127.0);
         textureStore(
             brick_atlas_storage,
             atlas_origin + vec3<u32>(x, y, z),
-            vec4<f32>(d_norm, 0.0, 0.0, 1.0),
+            vec4<f32>(d_norm, mat_g, 0.0, 1.0),
         );
     }
 }
