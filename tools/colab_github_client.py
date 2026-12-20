@@ -425,6 +425,9 @@ def main() -> None:
                 print(f"  {p.as_posix()}")
 
     if final_label != LABEL_DONE:
+        if comment_body:
+            print("\n--- WORKER COMMENT ---", file=sys.stderr)
+            print(comment_body, file=sys.stderr)
         print(f"\nJob #{issue_number} failed. See issue: {issue_url}", file=sys.stderr)
         sys.exit(1)
 

@@ -389,7 +389,7 @@ impl ClipmapManager {
                     // Pixel-unique LOD lower bound: don't bake levels finer than what a pixel can resolve at d_near.
                     let d_near = (b.cam_dist - b.radius - b.max_h).max(cam_surf_dist);
                     let min_useful_s = (d_near * self.pixel_angle * 0.45).max(0.001);
-                    if s_l >= min_useful_s * 0.5 && active_levels.len() < 16 {
+                    if s_l >= min_useful_s * 0.5 && active_levels.len() < 12 {
                         needed = true;
                         break;
                     }
@@ -561,6 +561,9 @@ impl ClipmapManager {
                 }
                 if pointer_updates.len() >= MAX_POINTER_UPDATES_PER_FRAME {
                     break;
+                }
+                if self.levels[l].grid.is_none() {
+                    continue;
                 }
                 let s_l = self.levels[l].voxel_spacing;
                 let b_l = self.levels[l].brick_size;
