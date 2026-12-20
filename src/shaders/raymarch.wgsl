@@ -596,7 +596,7 @@ fn fs_prepass(in: VsOut) -> @location(0) f32 {
 
         for (var iter: u32 = 0u; iter < 140u; iter = iter + 1u) {
             if (cost >= 240u) {
-                best_safe_t = min(best_safe_t, max(0.0, t - max(t * cone_slope * 2.2, 0.05)));
+                best_safe_t = min(best_safe_t, max(0.0, t - max(t * cone_slope * 3.2, 0.25)));
                 body_hit = true;
                 break;
             }
@@ -657,7 +657,7 @@ fn fs_prepass(in: VsOut) -> @location(0) f32 {
                         break;
                     } else if (s_l <= target_voxel * 20.0) {
                         if (ptr == GPU_CELL_SOLID) {
-                            best_safe_t = min(best_safe_t, max(0.0, t - max(r_cone * 2.2, s_l * 2.0)));
+                            best_safe_t = min(best_safe_t, max(0.0, t - max(r_cone * 3.2, b_l * 1.5)));
                             body_hit = true;
                             handled = true;
                             break;
@@ -674,13 +674,16 @@ fn fs_prepass(in: VsOut) -> @location(0) f32 {
                                 cost = cost + 2u;
                                 let d = sample_brick_sdf(brick_idx, local_frac, s_l);
                                 let rc = t_b * cone_slope;
-                                if (d <= rc * 1.55 + s_l * 0.75) {
-                                    best_safe_t = min(best_safe_t, max(0.0, t_b - max(rc * 2.2, s_l * 2.0)));
+                                if (d <= rc * 1.65 + s_l * 1.0) {
+                                    best_safe_t = min(
+                                        best_safe_t,
+                                        max(0.0, t_b - max(-d, 0.0) * 1.6 - max(rc * 3.2, s_l * 4.0)),
+                                    );
                                     body_hit = true;
                                     break;
                                 }
                                 let max_cell_step = cell_exit_distance(local_frac * b_l, rd, b_l) + max(s_l * 0.05, 1e-4);
-                                let step_d = max((d - rc * 1.1) * 0.70, max(s_l * 0.25, rc * 0.25));
+                                let step_d = max((d - rc * 1.25) * 0.65, max(s_l * 0.22, rc * 0.22));
                                 if (step_d >= max_cell_step) {
                                     t_b = t_b + max_cell_step;
                                     break;
@@ -709,18 +712,21 @@ fn fs_prepass(in: VsOut) -> @location(0) f32 {
                 } else {
                     cost = cost + 5u;
                     let d = eval_target_body_at_sph(best_kind, best_idx, p, sph_pair, max(target_voxel, r_cone * 0.25));
-                    if (d <= r_cone * 1.65 + target_voxel * 1.5) {
-                        best_safe_t = min(best_safe_t, max(0.0, t - max(r_cone * 2.4, target_voxel * 2.5)));
+                    if (d <= r_cone * 1.75 + target_voxel * 1.8) {
+                        best_safe_t = min(
+                            best_safe_t,
+                            max(0.0, t - max(-d, 0.0) * 1.6 - max(r_cone * 3.2, target_voxel * 3.5)),
+                        );
                         body_hit = true;
                         break;
                     }
-                    t = t + max((d - r_cone * 1.1) * 0.72, max(target_voxel, r_cone * 0.25));
+                    t = t + max((d - r_cone * 1.25) * 0.68, max(target_voxel, r_cone * 0.22));
                 }
             }
         }
         // If loop hit the 140-iteration cap without exiting cleanly, stop conservatively before current t
         if (!body_hit && !escaped) {
-            best_safe_t = min(best_safe_t, max(0.0, t - max(t * cone_slope * 2.2, 0.05)));
+            best_safe_t = min(best_safe_t, max(0.0, t - max(t * cone_slope * 3.2, 0.25)));
         }
     }
 
@@ -951,11 +957,25 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                                 }
                                 cost = cost + 2u;
                                 let d = sample_brick_sdf(brick_idx, local_frac, s_l);
+                                // Self-healing pre-pass guard: if pre-pass ever started inside a surface, restart cleanly from t_enter
+                                if (iter == 0u && bs == 0u && t_pre > t_enter && d < 0.0) {
+                                    t_pre = t_enter;
+                                    t_b = t_enter;
+                                    break;
+                                }
                                 let eps_b = max(0.0005, max(0.001, t_b * pixel_angle) * 0.55);
                                 let brick_eps = max(eps_b * 0.45, s_l * 0.04);
                                 if (d < brick_eps) {
+                                    var th_b = max(0.0, t_b + min(d, 0.0) * 0.90);
+                                    if (d < -brick_eps * 1.5) {
+                                        let lf2 = (rd * th_b - cell_min) * inv_bl;
+                                        if (all(lf2 >= vec3<f32>(0.0)) && all(lf2 < vec3<f32>(1.0))) {
+                                            let d2 = sample_brick_sdf(brick_idx, lf2, s_l);
+                                            th_b = max(0.0, th_b + d2 * 0.85);
+                                        }
+                                    }
                                     hit_surface = true;
-                                    t_hit = max(0.0, t_b + min(d, 0.0) * 0.55);
+                                    t_hit = th_b;
                                     hit_brick_idx = brick_idx;
                                     hit_level = k;
                                     target_kind = best_kind;
@@ -1015,6 +1035,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                     } else {
                         cost = cost + 6u;
                         d = eval_target_body_at_sph(best_kind, best_idx, p, sph_pair, eval_voxel);
+                    }
+                    if (iter == 0u && t_pre > t_enter && d < 0.0) {
+                        t_pre = t_enter;
+                        t = t_enter;
+                        prev_was_analytic = false;
+                        air_clearance = 0.0;
+                        continue;
                     }
                     if (d < eps) {
                         var th = max(0.0, t + min(d, 0.0) * 0.55);
@@ -1134,15 +1161,16 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let tang = normalize(cross(r_up, select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(r_up.y) > 0.9)));
             let bitang = cross(r_up, tang);
             shade_n = normalize(normal + (tang * wx + bitang * wz) * wave_scale);
-        } else if (hit_voxel < 0.12 && body.ridge_dist.w < 1.5e9 && body.biome_params.y > 0.05) {
-            // Crisp analytical micro-turf normal perturbation at close range (~5 ALU ops, zero analytical raymarch!)
+        } else if (hit_voxel < 0.12 && mat.roughness > 0.88 && body.ridge_dist.w < 1.5e9 && body.biome_params.y > 0.05) {
+            // Isotropic value-noise micro-turf normal perturbation (zero periodic waffle grid!)
             let mp = body.cam_frac_1m.xyz + hit_p;
-            let micro_fade = smoothstep(0.12, 0.008, hit_voxel) * max(dot(normal, r_up), 0.0);
-            let bx = sin(mp.x * 42.0 + mp.z * 19.0) * cos(mp.z * 37.0 - mp.x * 13.0);
-            let bz = cos(mp.z * 46.0 + mp.x * 23.0) * sin(mp.x * 31.0 + mp.z * 17.0);
+            let micro_fade = smoothstep(0.12, 0.006, hit_voxel) * max(dot(normal, r_up), 0.0);
+            let n0 = value_noise_pow2_lt1(body.cam_cell_1m.xyz, mp, 32i, 32.0, body.meta_u32.x + 907u);
             let tang = normalize(cross(r_up, select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(r_up.y) > 0.9)));
             let bitang = cross(r_up, tang);
-            shade_n = normalize(normal + (tang * bx + bitang * bz) * (0.14 * micro_fade));
+            let nx = value_noise_pow2_lt1(body.cam_cell_1m.xyz, mp + tang * 0.014, 32i, 32.0, body.meta_u32.x + 907u) - n0;
+            let nz = value_noise_pow2_lt1(body.cam_cell_1m.xyz, mp + bitang * 0.014, 32i, 32.0, body.meta_u32.x + 907u) - n0;
+            shade_n = normalize(normal + (tang * nx + bitang * nz) * (0.18 * micro_fade));
         }
 
         // Dominant star lighting (up to 2 brightest stars, Spec §3.3)
