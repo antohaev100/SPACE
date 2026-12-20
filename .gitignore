@@ -2,7 +2,10 @@
 /dist
 /run_artifacts
 /colab_artifacts
+/results
 .colab.env.json
 .gdrive_credentials.json
 .gdrive_token.json
+.github_token
+.env
 Cargo.lock

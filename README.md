@@ -30,18 +30,22 @@ A real-time, pure-**WebGPU** procedural solar system engine written in **Rust (`
 ├── Specification.md              # Full engine specification
 ├── debug_spec.md                 # Debug visualization & probe specification
 ├── Test_spec.md                  # 3-pass headless perf/visual/debug test specification
-├── COLAB_SETUP.md                # Google Colab Vulkan + remote API runner guide
+├── COLAB_DRIVE_SETUP.md          # Google Colab runner guide (Google Drive tunnel)
+├── COLAB_GITHUB_SETUP.md         # Google Colab runner guide (GitHub Issues & Releases)
 ├── Cargo.toml                    # Crate config (default = production; debug_vis; native_bench)
 ├── build.ps1                     # Static WASM builder (production or -DebugVis)
 ├── bench.ps1                     # Local headless native GPU benchmark wrapper
-├── colab_run.ps1                 # Remote Google Colab GPU test runner wrapper
+├── colab_drive_run.ps1           # Remote Colab GPU runner wrapper (Google Drive tunnel)
+├── colab_github_run.ps1          # Remote Colab GPU runner wrapper (GitHub Issues & Releases)
 ├── .github/workflows/static.yml  # GitHub Actions: build stripped WASM & deploy Pages
 ├── web/
 │   ├── index.html                # Minimal static shell & HUD
 │   └── style.css                 # Minimal dark HUD styling
 ├── tools/
-│   ├── colab_worker.py           # Authenticated Colab HTTP + Cloudflare Tunnel worker
-│   └── colab_client.py           # Local CLI client for remote Colab execution & artifact sync
+│   ├── colab_drive_worker.py     # Colab Google Drive (+ optional HTTP tunnel) worker
+│   ├── colab_drive_client.py     # Local CLI client for Google Drive Colab execution
+│   ├── colab_github_worker.py    # Colab GitHub Issues + Releases benchmark worker
+│   └── colab_github_client.py    # CLI client for GitHub-queued Colab execution (AI Studio / local)
 ├── src/
 │   ├── lib.rs                    # WASM entrypoint, main loop, input, HUD, ?bench=1 hook
 │   ├── solar_system.rs           # Deterministic seeded system generator, f64 SDF & collision
@@ -159,20 +163,21 @@ Runs Pass 1 (CPU + GPU `TIMESTAMP_QUERY`), Pass 2 (`contact_sheet.png`, flicker/
 .\bench.ps1 --mode perf-only --compare perf_results/baseline.json
 ```
 
-### Remote Google Colab GPU Runner (`colab_run.ps1`)
-See [COLAB_SETUP.md](COLAB_SETUP.md) for the 3-cell Colab setup (`libEGL_nvidia.so.0` Vulkan ICD + Google Drive `colab_tunnel` transport). AI coding agents should also read [AGENTS.md](AGENTS.md). Once `.gdrive_credentials.json` is configured locally (and optional `.colab.env.json` fallback if desired):
+### Remote Google Colab GPU Runners
+Two remote Colab transports are available—see [AGENTS.md](AGENTS.md) for agent usage:
 
-```powershell
-# Check remote Colab GPU, commit & Drive tunnel status
-.\colab_run.ps1 --transport drive --health
+1. **Google Drive Tunnel (`colab_drive_run.ps1`)** — see [COLAB_DRIVE_SETUP.md](COLAB_DRIVE_SETUP.md) for the 3-cell Colab setup (`libEGL_nvidia.so.0` Vulkan ICD + Google Drive `colab_tunnel`). Once `.gdrive_credentials.json` is configured locally:
+   ```powershell
+   .\colab_drive_run.ps1 --transport drive --health
+   .\colab_drive_run.ps1 --transport drive --scenarios all --mode full --debug-views auto --debug-moments 3 --resolution 1280x720 --scale 0.50
+   .\colab_drive_run.ps1 --transport drive --no-pull --no-build --scenarios 09_space_to_ant_descent --mode full
+   ```
 
-# Run full 3-pass suite on Colab GPU and download report.json + PNGs into ./colab_artifacts/
-# (files are permanently deleted from Drive right after download)
-.\colab_run.ps1 --transport drive --scenarios all --mode full --debug-views auto --debug-moments 3 --resolution 1280x720 --scale 0.50
-
-# Selective scenario / debug capture (skip pull & rebuild if unchanged)
-.\colab_run.ps1 --transport drive --no-pull --no-build --scenarios 09_space_to_ant_descent --mode full
-```
+2. **GitHub Issues & Releases (`colab_github_run.ps1` / `tools/colab_github_client.py`)** — see [COLAB_GITHUB_SETUP.md](COLAB_GITHUB_SETUP.md) for the PAT-based setup that works from Google AI Studio or any terminal with zero `pip` dependencies:
+   ```bash
+   python3 tools/colab_github_client.py --health
+   python3 tools/colab_github_client.py --cleanup --scenarios all --mode full --debug-views auto --debug-moments 3 --resolution 1280x720 --scale 0.50
+   ```
 
 ---
 

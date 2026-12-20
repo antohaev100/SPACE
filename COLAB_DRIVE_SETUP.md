@@ -1,6 +1,8 @@
-# Google Colab Remote GPU Runner Setup (API + Tunnel)
+# Google Colab Remote GPU Runner Setup — Google Drive Tunnel
 
-This guide turns a **Google Colab GPU runtime** (`L4`, `T4`, or `A100`) into an automated remote test runner so **Antigravity / your local terminal** can pull, build, run `perf_bench` on the Colab GPU, and download `report.json`, `contact_sheet.png`, and `debug_matrix.png` automatically via [colab_run.ps1](colab_run.ps1).
+This guide turns a **Google Colab GPU runtime** (`L4`, `T4`, or `A100`) into an automated remote test runner over **Google Drive (`colab_tunnel`)** so your local terminal can pull, build, run `perf_bench` on the Colab GPU, and download `report.json`, `contact_sheet.png`, and `debug_matrix.png` automatically via [colab_drive_run.ps1](colab_drive_run.ps1).
+
+*(Looking to trigger Colab benchmarks from **Google AI Studio** or any terminal using only a GitHub PAT? See [COLAB_GITHUB_SETUP.md](COLAB_GITHUB_SETUP.md) instead.)*
 
 ---
 
@@ -96,7 +98,7 @@ cargo build --profile bench-native --bin perf_bench --features native_bench
 
 ---
 
-## 4. Cell 3 — Mount Google Drive (`colab_tunnel`) & Start Remote Worker
+## 4. Cell 3 — Mount Google Drive (`colab_tunnel`) & Start Drive Worker
 
 Run this cell and **leave it running**. It mounts Google Drive and starts the **Google Drive job poller** (`COLAB_DISABLE_CLOUDFLARE=1` skips `cloudflared` so you never depend on flaky `trycloudflare.com` DNS or copy URLs/tokens):
 
@@ -111,7 +113,7 @@ os.environ["SPACE_DRIVE_TUNNEL_DIR"] = tunnel_dir
 os.environ["COLAB_DISABLE_CLOUDFLARE"] = "1"  # remove this line if you also want the fallback HTTP tunnel
 
 !git -C /content/SPACE pull --ff-only
-!python3 /content/SPACE/tools/colab_worker.py
+!python3 /content/SPACE/tools/colab_drive_worker.py
 ```
 
 Look for this line in Cell 3 output:
@@ -136,26 +138,26 @@ Both job control (`job_<id>.json` / `result_<id>.json`) and PNG artifact bundles
    - Both credential types are auto-detected:
      - **OAuth 2.0 Client ID (Desktop app):** First run opens a browser consent prompt once and caches `.gdrive_token.json` (gitignored) so future runs are fully automatic.
      - **Service Account JSON:** No browser prompt needed, **but you must share the `colab_tunnel` Drive folder with the service account email (`client_email` in the JSON) as Editor.**
-3. **Optional HTTP fallback:** If `.gdrive_credentials.json` is missing and `.colab.env.json` is configured, `colab_client.py` automatically falls back to `/artifacts.tar.gz` (or parallel `/artifact/<path>`) over HTTP.
+3. **Optional HTTP fallback:** If `.gdrive_credentials.json` is missing and `.colab.env.json` is configured, `colab_drive_client.py` automatically falls back to `/artifacts.tar.gz` (or parallel `/artifact/<path>`) over HTTP.
 
 ---
 
-## 6. Running Tests Automatically from Local Terminal / Antigravity
+## 6. Running Tests Automatically from Local Terminal
 
 Once `.gdrive_credentials.json` is saved and Cell 3 is running, any local command runs directly on your **Colab GPU** and downloads `report.json` + all PNGs into `./colab_artifacts/`:
 
 ```powershell
 # Check GPU, commit & Google Drive tunnel status
-.\colab_run.ps1 --transport drive --health
+.\colab_drive_run.ps1 --transport drive --health
 
 # Run full 3-pass suite (pulls latest main, rebuilds perf_bench, runs all 9 scenarios)
-.\colab_run.ps1 --transport drive --scenarios all --mode full --debug-views auto --debug-moments 3 --resolution 1280x720 --scale 0.50
+.\colab_drive_run.ps1 --transport drive --scenarios all --mode full --debug-views auto --debug-moments 3 --resolution 1280x720 --scale 0.50
 
 # Re-run without pulling/rebuilding
-.\colab_run.ps1 --transport drive --no-pull --no-build --scenarios all --mode full --debug-views auto --debug-moments 3 --resolution 1280x720 --scale 0.50
+.\colab_drive_run.ps1 --transport drive --no-pull --no-build --scenarios all --mode full --debug-views auto --debug-moments 3 --resolution 1280x720 --scale 0.50
 
 # Selective scenario / debug capture
-.\colab_run.ps1 --transport drive --scenarios '03_planet_look_surface,09_space_to_ant_descent' --mode full --debug-views mode_1_lod_level,mode_4_primary_steps,mode_8_normals
+.\colab_drive_run.ps1 --transport drive --scenarios '03_planet_look_surface,09_space_to_ant_descent' --mode full --debug-views mode_1_lod_level,mode_4_primary_steps,mode_8_normals
 ```
 
 ### Security Notes

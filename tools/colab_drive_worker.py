@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
-Authenticated HTTP runner for Google Colab GPU execution via Cloudflare Quick Tunnel.
+Google Drive tunnel (+ optional Cloudflare Quick Tunnel HTTP) worker for Google Colab GPU execution.
 Uses only Python stdlib — zero pip dependencies required.
 
 Usage on Colab:
-    python /content/SPACE/tools/colab_worker.py
+    python3 /content/SPACE/tools/colab_drive_worker.py
 """
 
 import hmac
@@ -95,10 +95,10 @@ def run_cmd(cmd: list[str], env: dict, timeout_sec: int = 600) -> tuple[int, str
 
 
 class WorkerHandler(http.server.BaseHTTPRequestHandler):
-    server_version = "SpaceColabWorker/1.0"
+    server_version = "SpaceColabDriveWorker/1.0"
 
     def log_message(self, fmt: str, *args) -> None:
-        sys.stderr.write(f"[worker] {fmt % args}\n")
+        sys.stderr.write(f"[drive-worker] {fmt % args}\n")
 
     def _authorized(self) -> bool:
         auth = self.headers.get("Authorization", "")
@@ -354,7 +354,7 @@ def start_cloudflared_tunnel(port: int) -> subprocess.Popen | None:
             if m:
                 url = m.group(0)
                 print("\n" + "=" * 68, flush=True)
-                print("COLAB REMOTE RUNNER READY", flush=True)
+                print("COLAB REMOTE RUNNER READY (DRIVE + HTTP)", flush=True)
                 print(f"URL   : {url}", flush=True)
                 print(f"TOKEN : {TOKEN}", flush=True)
                 print("Save locally in .colab.env.json:", flush=True)
@@ -378,7 +378,7 @@ def main() -> None:
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        print("\nShutting down Colab worker...")
+        print("\nShutting down Colab Drive worker...")
     finally:
         server.shutdown()
         if tunnel is not None:

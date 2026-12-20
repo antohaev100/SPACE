@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """
-Local CLI client that triggers remote GPU benchmarks/tests on Google Colab
-and downloads report.json + PNG contact sheets & debug matrices into ./colab_artifacts/.
+Local CLI client that triggers remote GPU benchmarks/tests on Google Colab via Google Drive
+(colab_tunnel) or optional Cloudflare HTTP tunnel, and downloads report.json + PNG contact sheets
+& debug matrices into ./colab_artifacts/.
 
-Config lookup order:
+Config lookup order (HTTP fallback):
   1. --url / --token flags
   2. COLAB_URL / COLAB_TOKEN environment variables
   3. ./.colab.env.json (gitignored): {"url": "https://...", "token": "..."}
@@ -280,9 +281,11 @@ def drive_run_job(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run SPACE tests remotely on Google Colab GPU")
-    parser.add_argument("--url", help="Colab trycloudflare URL")
-    parser.add_argument("--token", help="Colab Bearer token")
+    parser = argparse.ArgumentParser(
+        description="Run SPACE tests remotely on Google Colab GPU via Google Drive tunnel"
+    )
+    parser.add_argument("--url", help="Colab trycloudflare URL (optional HTTP fallback)")
+    parser.add_argument("--token", help="Colab Bearer token (optional HTTP fallback)")
     parser.add_argument("--no-pull", action="store_true", help="Skip git pull on Colab")
     parser.add_argument("--no-build", action="store_true", help="Skip cargo build on Colab")
     parser.add_argument("--health", action="store_true", help="Only check Colab worker health")
