@@ -471,14 +471,14 @@ fn populate_body_materials(
         0.18,
     );
 
-    // 13: Tree Branches (slightly lighter bark limbs)
+    // 13: Tree Branches (harmonized bark limbs for seamless trunk-branch junctions)
     out[13] = make_pbr(
-        mix3([0.24, 0.15, 0.08], scale3(pal.ridge, 0.44), 0.28),
+        mix3([0.20, 0.125, 0.068], scale3(pal.ridge, 0.40), 0.30),
         0.0,
-        0.86,
-        0.12,
+        0.87,
+        0.11,
         1.0,
-        0.50,
+        0.52,
         z3,
         0.0,
         z3,

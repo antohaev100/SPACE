@@ -458,7 +458,7 @@ fn trace_shadow(
     }
 
     var shade: f32 = 1.0;
-    var t: f32 = max(base_eps * 5.0, 0.018);
+    var t: f32 = max(base_eps * 6.0, 0.025);
     let max_t = min(star_dist, max(base_eps * 150.0, 1400.0));
     let occ_lo = frame.occupancy.x;
     let occ_hi = frame.occupancy.y;
@@ -466,7 +466,7 @@ fn trace_shadow(
     var analytic_steps: u32 = 0u;
     var translucent_hits: u32 = 0u;
 
-    for (var step: u32 = 0u; step < 8u; step = step + 1u) {
+    for (var step: u32 = 0u; step < 10u; step = step + 1u) {
         if (t > max_t || shade <= 0.045) {
             break;
         }
@@ -523,7 +523,7 @@ fn trace_shadow(
                                 break;
                             }
                             let d = sample_brick_sdf(brick_idx, local_frac, s_l);
-                            if (d <= s_l * 0.08) {
+                            if (d < -s_l * 0.04) {
                                 let mat_id = sample_brick_mat_id(brick_idx, local_frac);
                                 let opac = materials[palette_base + mat_id].rough_spec_opac_aniso.z;
                                 if (opac >= 0.94) {
@@ -540,11 +540,12 @@ fn trace_shadow(
                                 }
                                 continue;
                             }
-                            shade = min(shade, clamp(8.0 * d / t_b, 0.04, 1.0));
-                            let max_cell_step = cell_exit_distance(local_frac * b_l, light_dir, b_l) + max(s_l * 0.08, 1e-4);
-                            let step_d = max(d * 0.90, max(s_l * 0.65, base_eps * 3.0));
+                            shade = min(shade, clamp(8.0 * max(d, 0.0) / t_b, 0.04, 1.0));
+                            let max_cell_step = cell_exit_distance(local_frac * b_l, light_dir, b_l) + max(s_l * 0.12, 1e-4);
+                            let min_progress = max(s_l * 0.65, base_eps * 3.0);
+                            let step_d = max(d * 0.90, min_progress);
                             if (step_d >= max_cell_step) {
-                                t_b = t_b + max_cell_step;
+                                t_b = t_b + max(max_cell_step, min_progress);
                                 break;
                             }
                             t_b = t_b + step_d;
@@ -1569,7 +1570,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             var shadow: f32 = 1.0;
             if ((ablation & 4u) == 0u && ndotl > 0.02 && sun_peak > 0.015) {
                 shadow = trace_shadow(
-                    hit_p + normal * max(hit_voxel * 4.0, 0.002),
+                    hit_p + normal * max(hit_voxel * 6.0, 0.008),
                     light_dir,
                     star_dist,
                     target_kind,
