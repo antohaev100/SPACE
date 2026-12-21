@@ -1784,6 +1784,7 @@ mod gpu {
         reset_alloc_pipeline: wgpu::ComputePipeline,
         prepare_frame_pipeline: wgpu::ComputePipeline,
         reclaim_pages_pipeline: wgpu::ComputePipeline,
+        evict_offscreen_pipeline: wgpu::ComputePipeline,
         prepare_reclaim_sub_indirect_pipeline: wgpu::ComputePipeline,
         reclaim_sub_pages_pipeline: wgpu::ComputePipeline,
         prepare_caps_pipeline: wgpu::ComputePipeline,
@@ -1805,6 +1806,7 @@ mod gpu {
         reset_alloc_bg: wgpu::BindGroup,
         prepare_frame_bg: wgpu::BindGroup,
         reclaim_pages_bg: wgpu::BindGroup,
+        evict_offscreen_bg: wgpu::BindGroup,
         prepare_reclaim_sub_indirect_bg: wgpu::BindGroup,
         reclaim_sub_pages_bg: wgpu::BindGroup,
         prepare_caps_bg: wgpu::BindGroup,
@@ -2262,6 +2264,8 @@ mod gpu {
             let reset_alloc_pipeline = make_compute("ResetAllocatorPipeline", "reset_allocator");
             let prepare_frame_pipeline = make_compute("PrepareFramePipeline", "prepare_frame");
             let reclaim_pages_pipeline = make_compute("ReclaimPagesPipeline", "reclaim_pages");
+            let evict_offscreen_pipeline =
+                make_compute("EvictOffscreenPipeline", "evict_offscreen_sub_pages");
             let prepare_reclaim_sub_indirect_pipeline = make_compute(
                 "PrepareReclaimSubIndirectPipeline",
                 "prepare_reclaim_sub_indirect",
@@ -2511,6 +2515,45 @@ mod gpu {
                     wgpu::BindGroupEntry {
                         binding: 9,
                         resource: reclaim_task_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 14,
+                        resource: sub_page_free_stack_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 15,
+                        resource: sub_page_meta_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 16,
+                        resource: reclaim_sub_queue_buf.as_entire_binding(),
+                    },
+                ],
+            });
+
+            let evict_offscreen_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("EvictOffscreenBG"),
+                layout: &evict_offscreen_pipeline.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: frame_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: level_meta_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: page_grid_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: alloc_state_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 8,
+                        resource: classify_params_buf.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 14,
@@ -3344,6 +3387,7 @@ mod gpu {
                 reset_alloc_pipeline,
                 prepare_frame_pipeline,
                 reclaim_pages_pipeline,
+                evict_offscreen_pipeline,
                 prepare_reclaim_sub_indirect_pipeline,
                 reclaim_sub_pages_pipeline,
                 prepare_caps_pipeline,
@@ -3363,6 +3407,7 @@ mod gpu {
                 reset_alloc_bg,
                 prepare_frame_bg,
                 reclaim_pages_bg,
+                evict_offscreen_bg,
                 prepare_reclaim_sub_indirect_bg,
                 reclaim_sub_pages_bg,
                 prepare_caps_bg,
@@ -4322,6 +4367,21 @@ mod gpu {
                         cpass.set_bind_group(0, &self.reclaim_pages_bg, &[]);
                         cpass.dispatch_workgroups(16, 16, 16 * (reclaim_count as u32));
                     }
+                }
+
+                // 1b. Off-frustum & over-detailed L2 sub-page eviction (activates when free bricks < 163k or subs < 6k)
+                if did_classify {
+                    let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("EvictOffscreenPass"),
+                        timestamp_writes: None,
+                    });
+                    cpass.set_pipeline(&self.evict_offscreen_pipeline);
+                    cpass.set_bind_group(0, &self.evict_offscreen_bg, &[]);
+                    cpass.dispatch_workgroups((MAX_SUB_PAGES as u32).div_ceil(64), 1, 1);
+                }
+
+                // 1c. Stage 2 indirect L2 brick reclamation for both scrolled-out and evicted sub-pages
+                if did_reclaim || did_classify {
                     {
                         let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                             label: Some("PrepareReclaimSubIndirectPass"),

@@ -527,6 +527,7 @@ fn trace_clipmap_secondary(
                         let brick_idx = cell_val - GPU_CELL_BRICK_OFFSET;
                         let cell_min = page_min + vec3<f32>(cell_c) * b_l;
                         let inv_bl = 1.0 / b_l;
+                        let min_safe_t = s_l * 2.8;
                         var t_b = t;
                         for (var bs: u32 = 0u; bs < brick_cap; bs = bs + 1u) {
                             let pb = origin + dir * t_b;
@@ -536,7 +537,7 @@ fn trace_clipmap_secondary(
                             }
                             let d = sample_brick_sdf(brick_idx, local_frac, s_l);
                             let hit_eps = select(max(s_l * 0.22, start_voxel * 0.35), s_l * 0.12, fast_gi);
-                            if (d <= hit_eps) {
+                            if (t_b >= min_safe_t && d <= hit_eps) {
                                 let mat_id = sample_brick_mat_id(brick_idx, local_frac);
                                 var hit_n = safe_normalize_or(pb - body_center, -dir);
                                 if (!fast_gi) {
@@ -545,7 +546,7 @@ fn trace_clipmap_secondary(
                                 return SecondaryHit(true, t_b, mat_id, hit_n);
                             }
                             let max_cell_step = cell_exit_distance(local_frac * b_l, dir, b_l) + max(s_l * 0.08, 1e-4);
-                            let step_d = max(d * 0.88, max(s_l * 0.45, start_voxel * 0.55));
+                            let step_d = max(d * 0.88, max(s_l * 0.55, start_voxel * 0.55));
                             if (step_d >= max_cell_step) {
                                 t_b = t_b + max_cell_step;
                                 break;
@@ -559,12 +560,22 @@ fn trace_clipmap_secondary(
                         handled = true;
                         break;
                     } else if (cell_val == GPU_CELL_SOLID && !fast_gi) {
+                        if (t >= b_l * 0.75) {
+                            let hit_n = safe_normalize_or(p - body_center, -dir);
+                            return SecondaryHit(true, t, 0u, hit_n);
+                        }
+                        t = t + max(b_l * 0.50, start_voxel * 2.0);
+                        handled = true;
+                        break;
+                    }
+                } else if (page_val == GPU_PAGE_SOLID && !fast_gi) {
+                    if (t >= p_l * 0.60) {
                         let hit_n = safe_normalize_or(p - body_center, -dir);
                         return SecondaryHit(true, t, 0u, hit_n);
                     }
-                } else if (page_val == GPU_PAGE_SOLID && !fast_gi) {
-                    let hit_n = safe_normalize_or(p - body_center, -dir);
-                    return SecondaryHit(true, t, 0u, hit_n);
+                    t = t + max(p_l * 0.25, start_voxel * 2.0);
+                    handled = true;
+                    break;
                 }
             }
             k = next_populated_level(occ_lo, occ_hi, k + 1u);
@@ -586,6 +597,7 @@ fn trace_shadow(
     self_kind: u32,
     self_idx: u32,
     base_eps: f32,
+    hit_level: u32,
 ) -> f32 {
     // 1. Analytical eclipse check against other planets and moons
     for (var i: u32 = 0u; i < frame.counts.y; i = i + 1u) {
@@ -633,8 +645,9 @@ fn trace_shadow(
         return ring_trans;
     }
 
+    let hit_s = select(base_eps, level_metas[hit_level].rel_origin_voxel.w, hit_level < CLIPMAP_LEVELS);
     var shade: f32 = 1.0;
-    var t: f32 = max(base_eps * 6.0, 0.025);
+    var t: f32 = max(max(base_eps * 6.0, hit_s * 2.2), 0.025);
     let max_t = min(star_dist, max(base_eps * 150.0, 1400.0));
     let occ_lo = frame.occupancy.x;
     let occ_hi = frame.occupancy.y;
@@ -719,6 +732,8 @@ fn trace_shadow(
                         let brick_idx = cell_val - GPU_CELL_BRICK_OFFSET;
                         let cell_min = page_min + vec3<f32>(cell_c) * b_l;
                         let inv_bl = 1.0 / b_l;
+                        // Coarse fallback levels cannot distinguish own terrain from occluders at t < 3.5 * s_l
+                        let min_safe_t = s_l * 3.5;
                         var t_b = t;
                         for (var bs: u32 = 0u; bs < 4u; bs = bs + 1u) {
                             let local_frac = ((origin + light_dir * t_b) - cell_min) * inv_bl;
@@ -726,26 +741,28 @@ fn trace_shadow(
                                 break;
                             }
                             let d = sample_brick_sdf(brick_idx, local_frac, s_l);
-                            if (d < -s_l * 0.04) {
-                                let mat_id = sample_brick_mat_id(brick_idx, local_frac);
-                                let opac = materials[palette_base + mat_id].rough_spec_opac_aniso.z;
-                                if (opac >= 0.94) {
-                                    return mix(1.0, 0.04, shadow_fade) * ring_trans;
+                            if (t_b >= min_safe_t) {
+                                if (d < -s_l * 0.06) {
+                                    let mat_id = sample_brick_mat_id(brick_idx, local_frac);
+                                    let opac = materials[palette_base + mat_id].rough_spec_opac_aniso.z;
+                                    if (opac >= 0.94) {
+                                        return mix(1.0, 0.04, shadow_fade) * ring_trans;
+                                    }
+                                    shade = max(0.04, shade * (1.0 - opac * 0.72));
+                                    translucent_hits = translucent_hits + 1u;
+                                    if (translucent_hits >= 2u || shade <= 0.045) {
+                                        return mix(1.0, shade, shadow_fade) * ring_trans;
+                                    }
+                                    t_b = t_b + max(s_l * 2.2, base_eps * 4.0);
+                                    if (t_b > max_t) {
+                                        break;
+                                    }
+                                    continue;
                                 }
-                                shade = max(0.04, shade * (1.0 - opac * 0.72));
-                                translucent_hits = translucent_hits + 1u;
-                                if (translucent_hits >= 2u || shade <= 0.045) {
-                                    return mix(1.0, shade, shadow_fade) * ring_trans;
-                                }
-                                t_b = t_b + max(s_l * 2.2, base_eps * 4.0);
-                                if (t_b > max_t) {
-                                    break;
-                                }
-                                continue;
+                                shade = min(shade, clamp(8.0 * max(d, 0.0) / t_b, 0.04, 1.0));
                             }
-                            shade = min(shade, clamp(8.0 * max(d, 0.0) / t_b, 0.04, 1.0));
                             let max_cell_step = cell_exit_distance(local_frac * b_l, light_dir, b_l) + max(s_l * 0.12, 1e-4);
-                            let min_progress = max(s_l * 0.65, base_eps * 3.0);
+                            let min_progress = max(s_l * 0.75, base_eps * 3.0);
                             let step_d = max(d * 0.90, min_progress);
                             if (step_d >= max_cell_step) {
                                 t_b = t_b + max(max_cell_step, min_progress);
@@ -760,10 +777,20 @@ fn trace_shadow(
                         handled = true;
                         break;
                     } else if (cell_val == GPU_CELL_SOLID) {
-                        return mix(1.0, 0.04, shadow_fade) * ring_trans;
+                        if (t >= max(b_l * 0.80, s_l * 3.5)) {
+                            return mix(1.0, 0.04, shadow_fade) * ring_trans;
+                        }
+                        t = t + max(b_l * 0.50, base_eps * 4.0);
+                        handled = true;
+                        break;
                     }
                 } else if (page_val == GPU_PAGE_SOLID) {
-                    return mix(1.0, 0.04, shadow_fade) * ring_trans;
+                    if (t >= max(p_l * 0.65, s_l * 3.5)) {
+                        return mix(1.0, 0.04, shadow_fade) * ring_trans;
+                    }
+                    t = t + max(p_l * 0.25, base_eps * 4.0);
+                    handled = true;
+                    break;
                 }
             }
             k = next_populated_level(occ_lo, occ_hi, k + 1u);
@@ -2355,13 +2382,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let sun_peak = max(s.color_lum.r, max(s.color_lum.g, s.color_lum.b)) * s.color_lum.w * ndotl;
             var shadow: f32 = 1.0;
             if ((ablation & 4u) == 0u && ndotl > 0.02 && sun_peak > 0.015) {
+                let hit_s = select(hit_voxel, level_metas[hit_level].rel_origin_voxel.w, hit_level < CLIPMAP_LEVELS);
                 shadow = trace_shadow(
-                    hit_p + normal * max(hit_voxel * 6.0, 0.008),
+                    hit_p + normal * max(max(hit_voxel * 6.0, hit_s * 2.4), 0.012),
                     light_dir,
                     star_dist,
                     target_kind,
                     target_idx,
                     hit_voxel,
+                    hit_level,
                 );
                 // Soft drifting planetary cloud shadow on sunlit surfaces (1 cheap noise tap!)
                 if (si == 0u && body.flora_col_pad.w > 0.04 && arch != 5u && body.atmo_col_dens.w > 0.02) {

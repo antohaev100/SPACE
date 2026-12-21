@@ -241,6 +241,75 @@ fn reclaim_pages(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 }
 
+/// GPU Off-Frustum & Over-Detailed Sub-Page Eviction:
+/// Activates automatically whenever free bricks < 163,840 (~31%) or free sub-pages < 6,144 (~19%),
+/// reclaiming off-frustum and overly-fine L2 sub-pages back to GPU_PAGE_SURFACE_UNALLOC so infinite
+/// 360-degree rotation or continuous low-altitude flight never saturates the 524,288-brick atlas.
+@compute @workgroup_size(64, 1, 1)
+fn evict_offscreen_sub_pages(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let sub_idx = gid.x;
+    if (sub_idx >= MAX_SUB_PAGES) {
+        return;
+    }
+    if (atomicLoad(&alloc_state[0]) >= 163840u && atomicLoad(&alloc_state[113]) >= 6144u) {
+        return;
+    }
+    let page_meta = sub_page_meta[sub_idx];
+    if (page_meta == 0xFFFFFFFFu) {
+        return;
+    }
+    let l = (page_meta >> 18u) & 63u;
+    if (l >= CLIPMAP_LEVELS || l >= classify_params.proactive_coarse_min_level) {
+        return;
+    }
+    let lmeta = level_metas[l];
+    if (lmeta.origin_mod.w == 0u) {
+        return;
+    }
+    let tpx = (page_meta >> 12u) & 63u;
+    let tpy = (page_meta >> 6u) & 63u;
+    let tpz = page_meta & 63u;
+    let slot = l * PAGE_SLOTS_PER_LEVEL + tpz * 4096u + tpy * 64u + tpx;
+    if (page_grids[slot] != (GPU_PAGE_SUB_OFFSET + sub_idx)) {
+        return;
+    }
+
+    let lpx = (tpx + 64u - lmeta.origin_mod.x) & 63u;
+    let lpy = (tpy + 64u - lmeta.origin_mod.y) & 63u;
+    let lpz = (tpz + 64u - lmeta.origin_mod.z) & 63u;
+    let s_l = lmeta.rel_origin_voxel.w;
+    let p_l = s_l * 64.0;
+    let half_diag = 0.8660254 * p_l;
+    let center = lmeta.rel_origin_voxel.xyz + (vec3<f32>(f32(lpx), f32(lpy), f32(lpz)) + vec3<f32>(0.5)) * p_l;
+
+    let cam_page = (-lmeta.rel_origin_voxel.xyz) / p_l;
+    let d_cam = max(
+        abs(f32(lpx) + 0.5 - cam_page.x),
+        max(abs(f32(lpy) + 0.5 - cam_page.y), abs(f32(lpz) + 0.5 - cam_page.z)),
+    );
+    if (d_cam <= 1.5) {
+        return;
+    }
+
+    let in_frust = page_in_frustum(center, half_diag * 1.45 + p_l);
+    let dist_near = max(length(center) - half_diag, 0.0);
+    let ideal_s = dist_near * frame.pixel_angle_res_time.x * 0.875;
+    let too_fine = ideal_s > s_l * 2.5;
+
+    if (!in_frust || too_fine) {
+        page_grids[slot] = GPU_PAGE_SURFACE_UNALLOC;
+        sub_page_meta[sub_idx] = 0xFFFFFFFFu;
+        let q_pos = atomicAdd(&alloc_state[114], 1u);
+        if (q_pos < MAX_SUB_PAGES) {
+            reclaim_sub_queue[q_pos] = sub_idx;
+        }
+        let s_pos = atomicAdd(&alloc_state[113], 1u);
+        if (s_pos < MAX_SUB_PAGES) {
+            sub_page_free_stack[s_pos] = sub_idx;
+        }
+    }
+}
+
 /// Populates indirect dispatch args for Stage 2 sub-page brick reclamation (1 WG per freed sub-page).
 @compute @workgroup_size(1, 1, 1)
 fn prepare_reclaim_sub_indirect() {
@@ -376,12 +445,12 @@ fn classify_pages(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    // Tight conservative Lipschitz margins for a 64-voxel macro-page (+ tree canopy envelope guard)
-    let empty_thresh = half_diag * 1.25;
-    let solid_thresh = half_diag * 1.45;
+    // Conservative Lipschitz margins for a 64-voxel macro-page (+ tree canopy envelope guard)
+    let empty_thresh = half_diag * 1.40;
+    let solid_thresh = half_diag * 2.10;
     let extra_prop = select(
         0.0,
-        min(p_l * 0.5, 16.0),
+        min(p_l * 0.60, 18.0),
         s_l < 12.0 && best_flora > 0.05 && best_d_sph < best_max_h + 20.0,
     );
 
@@ -664,11 +733,11 @@ fn classify_sub_pages(
             continue;
         }
 
-        let empty_thresh = half_diag * 1.15;
-        let solid_thresh = half_diag * 1.35;
+        let empty_thresh = half_diag * 1.45;
+        let solid_thresh = half_diag * 2.15;
         let extra_prop = select(
             0.0,
-            min(b_l * 0.5, 2.2),
+            min(b_l * 0.65, 3.0),
             s_l < 6.0 && best_flora > 0.05 && best_d_sph < best_max_h + 14.0,
         );
 

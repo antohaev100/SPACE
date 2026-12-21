@@ -791,7 +791,7 @@ fn evaluate_body_props_ex(
                         let lean_x = (hash2(pc.id.x, pc.id.y, seed + 1811u) - 0.5) * 0.52 * w_tree;
                         let lean_z = (hash2(pc.id.x, pc.id.y, seed + 1823u) - 0.5) * 0.52 * w_tree;
                         let ang_xz = atan2(off.y, off.x);
-                        let w_carve = nyquist_weight(0.55, voxel_spacing);
+                        let w_carve = nyquist_weight(0.95, voxel_spacing);
                         let w_bark = nyquist_weight(0.18, voxel_spacing);
 
                         if (species_mode == 1u) {
@@ -803,7 +803,7 @@ fn evaluate_body_props_ex(
                             let spire_mid = vec3<f32>(lean_x * 0.25, spire_h * 0.52, lean_z * 0.25);
                             let eq = tp - spire_mid;
                             let h_t = clamp((tp.y - spire_h * 0.16) / max(spire_h * 0.84, 0.25), 0.0, 1.0);
-                            let env_r = max(0.12, r_base * (1.0 - h_t * 0.88));
+                            let env_r = max(0.14, r_base * (1.0 - h_t * 0.86));
                             let d_env = max(length(eq.xz) - env_r, abs(eq.y) - spire_h * 0.46) * 0.78;
 
                             let w_meso = nyquist_weight(r_base * 0.85, voxel_spacing);
@@ -821,25 +821,26 @@ fn evaluate_body_props_ex(
                                 let w_trunk = nyquist_weight(trunk_r * 2.2, voxel_spacing);
                                 let flare = (1.0 - smoothstep(0.0, 0.80, base_sdf)) * trunk_r * 0.55;
                                 let bark_f = 0.028 * trunk_r * sin(ang_xz * 8.0 + base_sdf * 2.2) * w_bark;
-                                let spire_top = vec3<f32>(lean_x * 0.35, spire_h, lean_z * 0.35);
-                                let d_trunk_raw = (sd_taper_capsule(tp, vec3<f32>(0.0, -0.18, 0.0), spire_top, trunk_r + flare, trunk_r * 0.14) + bark_f) * 0.80;
+                                let spire_top = vec3<f32>(lean_x * 0.35, spire_h * 0.96, lean_z * 0.35);
+                                let d_trunk_raw = (sd_taper_capsule(tp, vec3<f32>(0.0, -0.18, 0.0), spire_top, trunk_r + flare, max(trunk_r * 0.24, 0.06 * w_tree)) + bark_f) * 0.80;
                                 let d_trunk = select(1e9, d_trunk_raw, w_trunk > 0.01);
 
                                 var d_boughs: f32 = 1e9;
                                 if (base_sdf > spire_h * 0.14) {
                                     for (var tier: u32 = 0u; tier < 5u; tier = tier + 1u) {
                                         let ft = f32(tier) * 0.25;
-                                        let ty = spire_h * (0.28 + ft * 0.66);
-                                        let tr = r_base * (1.0 - ft * 0.72);
-                                        let tc = vec3<f32>(lean_x * 0.35 * (0.28 + ft * 0.66), ty, lean_z * 0.35 * (0.28 + ft * 0.66));
+                                        let ty = spire_h * (0.26 + ft * 0.64);
+                                        let tr = r_base * (1.0 - ft * 0.66);
+                                        let tc = vec3<f32>(lean_x * 0.35 * (0.26 + ft * 0.64), ty, lean_z * 0.35 * (0.26 + ft * 0.64));
                                         let q = tp - tc;
                                         let r_hz = length(q.xz);
-                                        let droop = -0.26 * (r_hz * r_hz) / max(tr, 0.25);
-                                        let bough_lobe = 0.20 * tr * cos(ang_xz * (7.0 + f32(tier & 1u)) + f32(tier) * 1.15 + h * 11.0);
-                                        let cone_r = clamp((1.0 - clamp((q.y - droop) / max(tr * 0.82, 0.2), -0.35, 1.0)) * tr, 0.06, tr * 1.15);
-                                        let needle_carve = select(0.0, leaf_cluster_carve(q * 1.25, h + ft * 3.1) * (0.28 * tr) * w_carve, w_carve > 0.01);
-                                        let dy_band = abs(q.y - droop - tr * 0.22) - tr * 0.44;
-                                        let d_tier = (max(r_hz - (cone_r + bough_lobe), dy_band) + needle_carve) * 0.62;
+                                        let droop = -0.24 * (r_hz * r_hz) / max(tr, 0.25);
+                                        let bough_lobe = 0.16 * tr * cos(ang_xz * (7.0 + f32(tier & 1u)) + f32(tier) * 1.15 + h * 11.0);
+                                        let cone_r = clamp((1.0 - clamp((q.y - droop) / max(tr * 0.88, 0.25), -0.35, 1.0)) * tr, 0.10, tr * 1.15);
+                                        let bough_r = max(cone_r + bough_lobe, 0.14 * tr);
+                                        let needle_carve = select(0.0, leaf_cluster_carve(q * 1.15, h + ft * 3.1) * (0.16 * tr * (1.0 - ft * 0.55)) * w_carve, w_carve > 0.01);
+                                        let dy_band = abs(q.y - droop - tr * 0.18) - tr * 0.52;
+                                        let d_tier = (max(r_hz - bough_r, dy_band) + needle_carve) * 0.65;
                                         d_boughs = min(d_boughs, d_tier);
                                     }
                                 }
