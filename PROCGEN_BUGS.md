@@ -21,7 +21,7 @@ This document tracks **bugs, artifacts, and tooling issues** discovered during p
 | PG-006 | Open | Colab Tooling | Dirty local files (e.g. removed `perf_results/latest.json`) block `git checkout` on Colab worker | `tools/colab_github_worker.py` |
 | PG-007 | Documented | CLI UX | `--debug-views` rejects numeric IDs and `--out-dir` after `--` is forwarded to `perf_bench` | `tools/colab_github_client.py` / `perf_bench` |
 | PG-008 | Open | Test Harness | `15_procgen_trees_rocks` fails `vis` gate only due to stale golden reference diff (`diff_mean: 0.140`) | `golden_refs/` on Colab |
-| PG-009 | Fixed | SDF / Lipschitz | Steep hex basalt bevel grooves show red `MODE_10_BRICK_ERROR` with `0.72` scale factor | `src/shaders/sdf.wgsl` |
+| PG-009 | Partial | SDF / Lipschitz | Steep hex basalt bevel/step seams show red `MODE_10_BRICK_ERROR` (`floor` step jump) | `src/shaders/sdf.wgsl` |
 
 ---
 
@@ -88,9 +88,10 @@ This document tracks **bugs, artifacts, and tooling issues** discovered during p
 - **Potential Fix:** Regenerate/update `golden_refs/` on Colab once the current ProcGen baseline is accepted.
 - **Files:** Colab `golden_refs/` (not tracked in git)
 
-### PG-009 — Steep hex basalt bevel grooves show red `MODE_10_BRICK_ERROR`
-- **Status:** **Fixed**
-- **Symptom:** In `18_procgen_basalt` (`job #54`), `MODE_10_BRICK_ERROR` showed bright red seams along the hexagonal organ-pipe basalt column cleavage grooves.
-- **Root Cause:** Using `smoothstep(0.0, 0.075, hc.y)` multiplied by `stack_h` up to `4.8 m` created a vertical gradient far steeper than `1/0.72`, causing the `0.72` scale factor to violate Lipschitz `≤ 1` inside baked bricks.
-- **Fix Applied:** Widened the cleavage bevel to `smoothstep(0.0, 0.14, hc.y)` and lowered the Lipschitz multiplier to `0.42`.
+### PG-009 — Hex basalt bevel/step seams show red `MODE_10_BRICK_ERROR`
+- **Status:** **Partial** (improved in `f77edff`, follow-up needed)
+- **Symptom:** In `18_procgen_basalt` (`job #54` and `job #55`), `MODE_10_BRICK_ERROR` showed red seams on the hexagonal organ-pipe basalt column sides/grooves.
+- **Root Cause:** `bevel = smoothstep(0.0, 0.14, hc.y)` multiplied by `stack_h * q_steps` reduces the groove gradient, **and** `q_steps = (floor(hc.x * 5.0) + 1.0) / 5.0` still jumps discontinuously at `hc.y == 0` between adjacent columns, which violates Lipschitz continuity across a brick texel.
+- **Applied So Far:** Widened bevel to `0.14 m` and lowered the multiplier to `0.42` (`f77edff`).
+- **Potential Fix:** Smoothly drop column height inside `hc.y < 0.14` to a shared base pedestal height (already done) *or* evaluate a true analytical hexagonal prism SDF per cell + nearest neighbor cells (`min` of 7 hex prisms) so the height never jumps discontinuously.
 - **Files:** `src/shaders/sdf.wgsl`
