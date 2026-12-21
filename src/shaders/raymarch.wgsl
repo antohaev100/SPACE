@@ -2626,13 +2626,13 @@ fn pack_gbuf_hit(
         );
     }
     if (hit_surface) {
-        let meta = ((target_kind & 0xFFu) << 24u)
+        let hit_meta = ((target_kind & 0xFFu) << 24u)
             | ((target_idx & 0xFFu) << 16u)
             | (hit_level & 0xFFu);
         return vec4<u32>(
             bitcast<u32>(t_hit),
             hit_brick_idx,
-            meta,
+            hit_meta,
             pack_local_frac(hit_local_frac),
         );
     }
