@@ -877,12 +877,12 @@ fn evaluate_body_props_ex(
                         if (w_hex > 0.01) {
                             let hc = hex_basalt_column(bl.x, bl.y, 1.15, seed + 4177u + u32(bpc.id.x * 13 + bpc.id.y * 37));
                             let q_steps = (floor(hc.x * 5.0) + 1.0) / 5.0;
-                            let bevel = smoothstep(0.0, 0.075, hc.y);
+                            // Wider bevel + conservative 0.42 Lipschitz factor eliminates red MODE_10_BRICK_ERROR on hex grooves (PG-009)
+                            let bevel = smoothstep(0.0, 0.14, hc.y);
                             let h_hex = stack_h * (0.45 + 0.55 * q_steps) * bevel * outcrop_fade;
                             col_h = mix(h_env, h_hex, w_hex);
                         }
-                        // Lipschitz-safe 0.72 scale factor for stepped vertical organ-pipe columns
-                        let d_col = (base_sdf - col_h) * 0.72;
+                        let d_col = (base_sdf - col_h) * 0.42;
                         if (d_col < d) {
                             d = d_col;
                             if (col_h > 0.06) {

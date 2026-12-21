@@ -1485,11 +1485,11 @@ fn apply_procgen_basalt_pose(
     let side = v3_norm(v3_cross(obj_up, horiz_sun));
     let cam_dir = v3_norm(v3_add(v3_scale(horiz_sun, ang.cos()), v3_scale(side, ang.sin())));
 
-    let cam_h = (dist * 0.34).clamp(2.2, 12.0);
+    let cam_h = (dist * 0.38).clamp(3.0, 13.0);
     let mut pos = v3_add(v3_add(obj_base, v3_scale(cam_dir, dist)), v3_scale(obj_up, cam_h));
     let ground_d = evaluate_solar_system_sdf(pos, system, 0.02).distance;
-    if ground_d < 2.0 {
-        pos = v3_add(pos, v3_scale(obj_up, 2.0 - ground_d));
+    if ground_d < 2.6 {
+        pos = v3_add(pos, v3_scale(obj_up, 2.6 - ground_d));
     }
     let look_target = v3_add(obj_base, v3_scale(obj_up, 1.8));
     let look_dir = v3_norm(v3_sub(look_target, pos));

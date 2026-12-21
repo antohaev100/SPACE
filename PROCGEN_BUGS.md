@@ -21,6 +21,7 @@ This document tracks **bugs, artifacts, and tooling issues** discovered during p
 | PG-006 | Open | Colab Tooling | Dirty local files (e.g. removed `perf_results/latest.json`) block `git checkout` on Colab worker | `tools/colab_github_worker.py` |
 | PG-007 | Documented | CLI UX | `--debug-views` rejects numeric IDs and `--out-dir` after `--` is forwarded to `perf_bench` | `tools/colab_github_client.py` / `perf_bench` |
 | PG-008 | Open | Test Harness | `15_procgen_trees_rocks` fails `vis` gate only due to stale golden reference diff (`diff_mean: 0.140`) | `golden_refs/` on Colab |
+| PG-009 | Fixed | SDF / Lipschitz | Steep hex basalt bevel grooves show red `MODE_10_BRICK_ERROR` with `0.72` scale factor | `src/shaders/sdf.wgsl` |
 
 ---
 
@@ -86,3 +87,10 @@ This document tracks **bugs, artifacts, and tooling issues** discovered during p
 - **Root Cause:** `diff_mean: 0.1401` (`diff_max: 0.6667`) against an older golden reference in Colab's `golden_refs/` directory; visual inspection of `contact_sheet.png` showed crisp, artifact-free boreal conifers and terrain.
 - **Potential Fix:** Regenerate/update `golden_refs/` on Colab once the current ProcGen baseline is accepted.
 - **Files:** Colab `golden_refs/` (not tracked in git)
+
+### PG-009 — Steep hex basalt bevel grooves show red `MODE_10_BRICK_ERROR`
+- **Status:** **Fixed**
+- **Symptom:** In `18_procgen_basalt` (`job #54`), `MODE_10_BRICK_ERROR` showed bright red seams along the hexagonal organ-pipe basalt column cleavage grooves.
+- **Root Cause:** Using `smoothstep(0.0, 0.075, hc.y)` multiplied by `stack_h` up to `4.8 m` created a vertical gradient far steeper than `1/0.72`, causing the `0.72` scale factor to violate Lipschitz `≤ 1` inside baked bricks.
+- **Fix Applied:** Widened the cleavage bevel to `smoothstep(0.0, 0.14, hc.y)` and lowered the Lipschitz multiplier to `0.42`.
+- **Files:** `src/shaders/sdf.wgsl`
