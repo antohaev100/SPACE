@@ -1272,8 +1272,8 @@ fn apply_procgen_mangrove_pose(
             if h <= 0.50 || h <= best_h {
                 continue;
             }
-            let jx = (wgsl_hash2(cx, cy, planet.seed.wrapping_add(3163)) - 0.5) * 6.4;
-            let jy = (wgsl_hash2(cx, cy, planet.seed.wrapping_add(3181)) - 0.5) * 6.4;
+            let jx = (wgsl_hash2(cx, cy, planet.seed.wrapping_add(3163)) - 0.5) * 4.4;
+            let jy = (wgsl_hash2(cx, cy, planet.seed.wrapping_add(3181)) - 0.5) * 4.4;
             let tu = (cx as f64 + 0.5) * 16.0 + jx as f64;
             let tv = (cy as f64 + 0.5) * 16.0 + jy as f64;
             let mut obj_rel = rel_surf;
@@ -1314,20 +1314,20 @@ fn apply_procgen_mangrove_pose(
     } else {
         ((tick - warmup) as f64 / measure.saturating_sub(1).max(1) as f64).clamp(0.0, 1.0)
     };
-    // Logarithmic 4-tier hero ladder: 42 m (grove + coast) -> 13.5 m (arched prop roots & crown) -> 3.6 m (roots & shells)
-    let dist = 42.0 * (3.6 / 42.0_f64).powf(u);
-    let ang = -0.35 + u * 0.90;
+    // Logarithmic 4-tier hero ladder: 38 m (grove + coast) -> 16 m (arched prop roots & crown) -> 8.5 m (close roots & shells)
+    let dist = 38.0 * (8.5 / 38.0_f64).powf(u);
+    let ang = -0.35 + u * 0.85;
     let horiz_sun = v3_norm(v3_sub(sun_dir, v3_scale(obj_up, v3_dot(sun_dir, obj_up))));
     let side = v3_norm(v3_cross(obj_up, horiz_sun));
     let cam_dir = v3_norm(v3_add(v3_scale(horiz_sun, ang.cos()), v3_scale(side, ang.sin())));
 
-    let cam_h = (dist * 0.22).clamp(0.95, 11.0);
+    let cam_h = (dist * 0.28).clamp(2.4, 12.0);
     let mut pos = v3_add(v3_add(obj_base, v3_scale(cam_dir, dist)), v3_scale(obj_up, cam_h));
     let ground_d = evaluate_solar_system_sdf(pos, system, 0.02).distance;
-    if ground_d < 0.85 {
-        pos = v3_add(pos, v3_scale(obj_up, 0.85 - ground_d));
+    if ground_d < 2.2 {
+        pos = v3_add(pos, v3_scale(obj_up, 2.2 - ground_d));
     }
-    let aim_h = 2.4 * (1.0 - u) + 1.05 * u;
+    let aim_h = 2.6 * (1.0 - u) + 1.45 * u;
     let look_target = v3_add(obj_base, v3_scale(obj_up, aim_h));
     let look_dir = v3_norm(v3_sub(look_target, pos));
 
