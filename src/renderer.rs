@@ -33,14 +33,14 @@ pub const BAKE_BRICK_WGSL: &str = include_str!("shaders/bake_brick.wgsl");
 pub const RAYMARCH_WGSL: &str = include_str!("shaders/raymarch.wgsl");
 pub const SUBPIXEL_WGSL: &str = include_str!("shaders/subpixel.wgsl");
 pub const PREPARE_TAIL_WGSL: &str = r#"
-const MAX_TAIL_RAYS: u32 = 1048576u;
+const MAX_TAIL_RAYS_LIMIT: u32 = 4194304u;
 
 @group(0) @binding(0) var<storage, read> tail_state: array<u32>;
 @group(0) @binding(1) var<storage, read_write> tail_indirect: array<u32>;
 
 @compute @workgroup_size(1, 1, 1)
 fn cs_prepare_tail_indirect() {
-    let cnt = min(tail_state[0], MAX_TAIL_RAYS);
+    let cnt = min(tail_state[0], MAX_TAIL_RAYS_LIMIT);
     tail_indirect[0] = (cnt + 63u) / 64u;
     tail_indirect[1] = 1u;
     tail_indirect[2] = 1u;
@@ -1708,8 +1708,7 @@ mod gpu {
 
     const ALLOC_STATE_U32S: usize = 128;
     const STATS_READBACK_BYTES: u64 = 16; // [free_top, job_count, total_baked, total_freed]
-    const MAX_TAIL_RAYS: usize = 1_048_576; // 1M compacted tail rays (64 MB VRAM)
-    const TAIL_RAY_STATE_BYTES: u64 = 64; // 4 x vec4<u32/f32>
+    const TAIL_RAY_STATE_BYTES: u64 = 48; // 3 x vec4<u32/f32> (100% lossless, <=95 MiB at 1080p)
     #[cfg(feature = "debug_vis")]
     const ATLAS_SLICE_BYTES: usize = (ATLAS_TEXEL_DIM as usize) * (ATLAS_TEXEL_DIM as usize) * 4; // 262,144 (Rgba8Snorm)
     #[cfg(feature = "debug_vis")]
@@ -2271,12 +2270,7 @@ mod gpu {
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT,
                 mapped_at_creation: false,
             });
-            let tail_queue_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("RaymarchTailQueueBuf"),
-                size: (MAX_TAIL_RAYS as u64) * TAIL_RAY_STATE_BYTES,
-                usage: wgpu::BufferUsages::STORAGE,
-                mapped_at_creation: false,
-            });
+            let tail_queue_buf = Self::create_tail_queue_buffer(&device, width, height);
             let tail_state_buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("RaymarchTailStateBuf"),
                 size: 16,
@@ -3865,6 +3859,22 @@ mod gpu {
             })
         }
 
+        fn create_tail_queue_buffer(
+            device: &wgpu::Device,
+            width: u32,
+            height: u32,
+        ) -> wgpu::Buffer {
+            // Sized to 100% of screen pixels (capped at 128 MiB WebGPU default storage binding limit)
+            let max_pixels = (128u64 * 1024 * 1024) / TAIL_RAY_STATE_BYTES;
+            let pixels = ((width.max(1) as u64) * (height.max(1) as u64)).min(max_pixels);
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("RaymarchTailQueueBuf"),
+                size: pixels * TAIL_RAY_STATE_BYTES,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            })
+        }
+
         #[allow(clippy::too_many_arguments)]
         fn create_raymarch_bg0(
             device: &wgpu::Device,
@@ -4546,6 +4556,7 @@ mod gpu {
             self.bloom_b_tex = bb_t;
             self.bloom_b_view = bb_v;
             self.gbuf_buf = Self::create_gbuf_buffer(&self.device, w, h);
+            self.tail_queue_buf = Self::create_tail_queue_buffer(&self.device, w, h);
             self.raymarch_march_bg1 = Self::create_raymarch_march_bg1(
                 &self.device,
                 &self.raymarch_march_bgl1,

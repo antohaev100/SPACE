@@ -12,14 +12,13 @@
 @group(0) @binding(8) var prepass_tex: texture_2d<f32>;
 @group(0) @binding(10) var<storage, read> sub_pages: array<u32>;
 
-const MAX_TAIL_RAYS: u32 = 1048576u; // 1M compacted tail rays (64 MB VRAM)
-const FAST_PASS_COST_CAP: u32 = 128u; // Wavefront Pass 1 cap: finishes fast pixels quickly, compacts grazing tail
+const MAX_TAIL_RAYS_LIMIT: u32 = 2796202u; // 128 MiB / 48 B (fits >100% of 1080p)
+const FAST_PASS_COST_CAP: u32 = 200u; // Wavefront Pass 1 cap: finishes ~80-90% of pixels directly, compacts true grazing tail
 
 struct TailRayState {
-    px_masks: vec4<u32>,  // x = (py << 16) | px, y = skip_mask_planets, z = skip_mask_moons, w = (attempt << 24) | (best_kind << 16) | best_idx
-    t_state: vec4<f32>,   // x = t, y = t_limit, z = nearest_star_t, w = min_d
-    min_state: vec4<f32>, // x = min_t, y = min_eps, z = t_enter, w = f32(cost)
-    min_hit: vec4<u32>,   // x = min_brick_idx, y = min_level, z = hit_star_idx, w = packed min_local_frac
+    px_masks: vec4<u32>,  // x=(py<<16)|px, y=skip_mask_planets, z=skip_mask_moons, w=packed(idx:6, kind:2, attempt:2, cost:10, min_level:6, star_idx:6)
+    t_state: vec4<f32>,   // x=t, y=t_limit, z=nearest_star_t, w=min_d
+    min_hit: vec4<u32>,   // x=bitcast<u32>(min_t), y=bitcast<u32>(min_eps), z=min_brick_idx, w=packed min_local_frac
 };
 
 // Group 1 bindings: march pipelines bind (0,1,2,3) [total 8 storage bufs]; shade binds (0,4,5) [total 6 storage bufs].
@@ -2765,12 +2764,22 @@ fn cs_raymarch_primary(
             if (res.deferred) {
                 deferred_ray = true;
                 let px_packed = (gid.y << 16u) | (gid.x & 0xFFFFu);
-                let body_packed = (attempt << 24u) | ((best_kind & 0xFFu) << 16u) | (best_idx & 0xFFFFu);
+                let star_packed = select(hit_star_idx & 0x3Fu, 63u, hit_star_idx == 0xFFFFFFFFu);
+                let meta_packed = (best_idx & 0x3Fu)
+                    | ((best_kind & 0x3u) << 6u)
+                    | ((attempt & 0x3u) << 8u)
+                    | ((min(res.cost, 1023u) & 0x3FFu) << 10u)
+                    | ((min(res.min_level, 63u) & 0x3Fu) << 20u)
+                    | (star_packed << 26u);
                 tail_payload = TailRayState(
-                    vec4<u32>(px_packed, skip_mask_planets, skip_mask_moons, body_packed),
+                    vec4<u32>(px_packed, skip_mask_planets, skip_mask_moons, meta_packed),
                     vec4<f32>(res.t, t_limit, nearest_star_t, res.min_d),
-                    vec4<f32>(res.min_t, res.min_eps, t_enter, f32(res.cost)),
-                    vec4<u32>(res.min_brick_idx, res.min_level, hit_star_idx, pack_local_frac(res.min_local_frac)),
+                    vec4<u32>(
+                        bitcast<u32>(res.min_t),
+                        bitcast<u32>(res.min_eps),
+                        res.min_brick_idx,
+                        pack_local_frac(res.min_local_frac),
+                    ),
                 );
                 if (res.min_d < res.min_eps * 2.5) {
                     hit_surface = true;
@@ -2824,7 +2833,8 @@ fn cs_raymarch_primary(
     }
     if (deferred_ray) {
         let slot = wg_base_slot + local_slot;
-        if (slot < MAX_TAIL_RAYS) {
+        let max_tail = min(dims.x * dims.y, MAX_TAIL_RAYS_LIMIT);
+        if (slot < max_tail) {
             tail_queue[slot] = tail_payload;
             return;
         }
@@ -2848,14 +2858,15 @@ fn cs_raymarch_primary(
 @compute @workgroup_size(64, 1, 1)
 fn cs_raymarch_tail(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.x;
-    let cnt = min(atomicLoad(&tail_state[0]), MAX_TAIL_RAYS);
+    let dims = frame.occupancy.zw;
+    let max_tail = min(dims.x * dims.y, MAX_TAIL_RAYS_LIMIT);
+    let cnt = min(atomicLoad(&tail_state[0]), max_tail);
     if (idx >= cnt) {
         return;
     }
 
     let st = tail_queue[idx];
     let px = vec2<u32>(st.px_masks.x & 0xFFFFu, st.px_masks.x >> 16u);
-    let dims = frame.occupancy.zw;
     if (px.x >= dims.x || px.y >= dims.y) {
         return;
     }
@@ -2878,11 +2889,15 @@ fn cs_raymarch_tail(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     var skip_mask_planets = st.px_masks.y;
     var skip_mask_moons = st.px_masks.z;
-    let attempt_start = st.px_masks.w >> 24u;
-    let cur_kind = (st.px_masks.w >> 16u) & 0xFFu;
-    let cur_idx = st.px_masks.w & 0xFFFFu;
+    let meta_packed = st.px_masks.w;
+    let cur_idx = meta_packed & 0x3Fu;
+    let cur_kind = (meta_packed >> 6u) & 0x3u;
+    let attempt_start = (meta_packed >> 8u) & 0x3u;
+    let cur_cost = (meta_packed >> 10u) & 0x3FFu;
+    let saved_min_level = (meta_packed >> 20u) & 0x3Fu;
+    let star_packed = (meta_packed >> 26u) & 0x3Fu;
+    let hit_star_idx = select(star_packed, 0xFFFFFFFFu, star_packed == 63u);
     let nearest_star_t = st.t_state.z;
-    let hit_star_idx = st.min_hit.z;
 
     var hit_surface = false;
     var t_hit: f32 = 1e30;
@@ -2899,19 +2914,19 @@ fn cs_raymarch_tail(@builtin(global_invocation_id) gid: vec3<u32>) {
         occ_hi,
         cur_kind,
         cur_idx,
-        st.min_state.z,
+        0.0,
         st.t_state.y,
         st.t_state.x,
-        st.min_state.z,
-        u32(st.min_state.w + 0.5),
+        0.0,
+        cur_cost,
         cost_cap,
         cost_cap,
         false,
         st.t_state.w,
-        st.min_state.y,
-        st.min_state.x,
-        st.min_hit.x,
-        st.min_hit.y,
+        bitcast<f32>(st.min_hit.y),
+        bitcast<f32>(st.min_hit.x),
+        st.min_hit.z,
+        saved_min_level,
         unpack_local_frac(st.min_hit.w),
     );
     if (res0.hit_surface) {

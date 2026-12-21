@@ -294,7 +294,7 @@ fn evict_offscreen_sub_pages(@builtin(global_invocation_id) gid: vec3<u32>) {
     let in_frust = page_in_frustum(center, half_diag * 1.45 + p_l);
     let dist_near = max(length(center) - half_diag, 0.0);
     let ideal_s = dist_near * frame.pixel_angle_res_time.x * 0.875;
-    let too_fine = ideal_s > s_l * 2.15;
+    let too_fine = ideal_s > s_l * 2.35;
 
     if (!in_frust || too_fine) {
         page_grids[slot] = GPU_PAGE_SURFACE_UNALLOC;
