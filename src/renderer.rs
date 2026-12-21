@@ -1387,6 +1387,24 @@ fn populate_body_materials(
         0.0,
         0.26,
     );
+
+    // 61: Translucent Blue Glacial Ice Serac (crystalline sapphire-cyan ice with strong SSS)
+    out[61] = make_pbr(
+        mix3([0.38, 0.56, 0.72], scale3(pal.ocean, 0.85), 0.30),
+        0.0,
+        0.28,
+        0.48,
+        0.92,
+        0.42,
+        z3,
+        0.0,
+        [0.12, 0.38, 0.72],
+        0.65,
+        3.0,
+        0.0,
+        0.0,
+        0.18,
+    );
 }
 
 pub fn build_system_materials(system: &SolarSystem) -> Vec<MaterialPbrGpu> {

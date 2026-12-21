@@ -679,7 +679,8 @@ fn sd_hex_prism_y(p: vec3<f32>, r: f32, top_h: f32) -> f32 {
 ///   19.0 = Mangrove Prop-Root Bark, 20.0 = Mangrove Waxy Canopy, 21.0 = Tide-Line Oyster/Barnacle Shell,
 ///   22.0 = Columnar Volcanic Basalt Outcrop, 23.0 = Sun-Bleached Coastal Driftwood,
 ///   24.0 = Tide-Pool Coral/Limestone Boulder, 25.0 = Volcanic Sulfur Fumarole Chimney,
-///   26.0 = Glowing Volcanic Vent Core, 27.0 = Arid Canyon Sandstone Hoodoo.
+///   26.0 = Glowing Volcanic Vent Core, 27.0 = Arid Canyon Sandstone Hoodoo,
+///   28.0 = Translucent Blue Glacial Ice Serac.
 fn evaluate_body_props_ex(
     body: BodyGpu,
     p: vec3<f32>,
@@ -1051,6 +1052,41 @@ fn evaluate_body_props_ex(
                     d = d_hoodoo;
                     prop_id = 27.0; // Stratified sandstone hoodoo
                     prop_var = h_sz;
+                }
+            }
+        }
+    }
+
+    // --- Layer 12i: Glacial Ice Seracs & Cleaved Ice Spires (arch == 3u) ---
+    // Nested ice-fall fields (64 m at p_proj -> 16 m cell -> tilted cleaved glacial wedge + secondary blade).
+    if (arch == 3u && voxel_spacing < 4.5 && base_sdf > -0.6 && base_sdf < 9.5) {
+        let w_serac = nyquist_weight(1.3, voxel_spacing);
+        if (w_serac > 0.005) {
+            let g_field = value_noise_pow2_ge1(body.cam_cell_1m.xyz, body.cam_frac_1m.xyz + p_proj, 6u, 1.0 / 64.0, seed + 7103u);
+            let g_thresh = 0.68 - 0.24 * clamp(g_field, -0.5, 0.8);
+            let gpc = prop_cell_2d_ge1(cam_uv, frac_uv, 4u, 16.0, 0.0625);
+            let gh = hash2(gpc.id.x, gpc.id.y, seed + 7121u);
+            if (gh > g_thresh) {
+                let jx = (hash2(gpc.id.x, gpc.id.y, seed + 7147u) - 0.5) * 4.0;
+                let jy = (hash2(gpc.id.x, gpc.id.y, seed + 7159u) - 0.5) * 4.0;
+                let gp = vec3<f32>(gpc.duv.x - jx, base_sdf, gpc.duv.y - jy);
+                let g_sz = clamp((gh - g_thresh) / max(1.0 - g_thresh, 0.05), 0.0, 1.0);
+                let g_h = (2.8 + g_sz * 4.8) * w_serac;
+                let g_ang = gh * 6.2831853;
+                let gd = vec2<f32>(cos(g_ang), sin(g_ang));
+                let g_tip = vec3<f32>(gd.x * g_h * 0.28, g_h, gd.y * g_h * 0.28);
+                let g_rad = (1.10 + g_sz * 0.72) * w_serac;
+                // Sharp planar crystalline cleavage faces
+                let facet = (abs(gp.x * gd.y - gp.z * gd.x) * 0.42 + abs(gp.x * gd.x + gp.z * gd.y) * 0.14) * w_serac;
+                let d_main = (sd_taper_capsule(gp, vec3<f32>(0.0, -0.45, 0.0), g_tip, g_rad, g_rad * 0.18) + facet) * 0.68;
+                // Secondary leaning ice shard
+                let s_tip = vec3<f32>(-gd.y * g_h * 0.24, g_h * 0.66, gd.x * g_h * 0.24);
+                let d_sub = (sd_taper_capsule(gp, vec3<f32>(-gd.y * 0.55 * w_serac, -0.40, gd.x * 0.55 * w_serac), s_tip, g_rad * 0.62, g_rad * 0.14) + facet * 0.6) * 0.70;
+                let d_serac = min(d_main, d_sub);
+                if (d_serac < d) {
+                    d = d_serac;
+                    prop_id = 28.0; // Translucent blue glacial ice serac
+                    prop_var = g_sz;
                 }
             }
         }
