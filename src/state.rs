@@ -21,11 +21,12 @@ pub const DEFAULT_FOV_DEG: f32 = 75.0;
 pub const MIN_SPEED_MULTIPLIER: f64 = 0.0625;
 pub const MAX_SPEED_MULTIPLIER: f64 = 1.0e13; // Cross 60 AU solar system in fractions of a second
 pub const STORAGE_KEY: &str = "solar_sdf_engine_state_v01";
+pub const SETTINGS_FILE: &str = "solar_sdf_settings.json";
 
 /// Fixed GPU VRAM footprint allocated regardless of viewport size or resolution scale.
 pub fn fixed_vram_bytes() -> u64 {
     let u32_bytes = std::mem::size_of::<u32>() as u64;
-    let brick_atlas = (ATLAS_TEXEL_DIM as u64) * (ATLAS_TEXEL_DIM as u64) * (ATLAS_TEXEL_DIM_Z as u64) * 4;
+    let brick_atlas = (ATLAS_TEXEL_DIM as u64) * (ATLAS_TEXEL_DIM as u64) * (ATLAS_TEXEL_DIM_Z as u64) * 4; // rgba8snorm (4 B/texel)
     let page_grid = (CLIPMAP_LEVELS as u64) * (PAGE_SLOTS_PER_LEVEL as u64) * u32_bytes;
     let sub_page_pool = (MAX_SUB_PAGES as u64) * (SUB_PAGE_SLOTS as u64) * u32_bytes;
     let sub_page_aux = 3 * (MAX_SUB_PAGES as u64) * u32_bytes;
@@ -681,11 +682,8 @@ impl EngineState {
         }
     }
 
-    pub fn load_from_storage() -> Option<PersistedState> {
-        let window = web_sys::window()?;
-        let storage = window.local_storage().ok()??;
-        let raw = storage.get_item(STORAGE_KEY).ok()??;
-        let parsed: PersistedState = serde_json::from_str(&raw).ok()?;
+    fn parse_persisted(raw: &str) -> Option<PersistedState> {
+        let parsed: PersistedState = serde_json::from_str(raw).ok()?;
         if !parsed.player_scale.is_finite()
             || !parsed.resolution_scale.is_finite()
             || !parsed.fov_deg.is_finite()
@@ -697,6 +695,21 @@ impl EngineState {
         Some(parsed)
     }
 
+    #[cfg(target_arch = "wasm32")]
+    pub fn load_from_storage() -> Option<PersistedState> {
+        let window = web_sys::window()?;
+        let storage = window.local_storage().ok()??;
+        let raw = storage.get_item(STORAGE_KEY).ok()??;
+        Self::parse_persisted(&raw)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn load_from_storage() -> Option<PersistedState> {
+        let raw = std::fs::read_to_string(SETTINGS_FILE).ok()?;
+        Self::parse_persisted(&raw)
+    }
+
+    #[cfg(target_arch = "wasm32")]
     pub fn save_to_storage(&mut self) -> bool {
         let Some(window) = web_sys::window() else {
             return false;
@@ -707,6 +720,19 @@ impl EngineState {
         let payload = self.to_persisted();
         if let Ok(json) = serde_json::to_string(&payload) {
             if storage.set_item(STORAGE_KEY, &json).is_ok() {
+                self.dirty_save = false;
+                self.time_since_save = 0.0;
+                return true;
+            }
+        }
+        false
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn save_to_storage(&mut self) -> bool {
+        let payload = self.to_persisted();
+        if let Ok(json) = serde_json::to_string_pretty(&payload) {
+            if std::fs::write(SETTINGS_FILE, json).is_ok() {
                 self.dirty_save = false;
                 self.time_since_save = 0.0;
                 return true;

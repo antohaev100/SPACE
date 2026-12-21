@@ -1818,7 +1818,7 @@ mod gpu {
     const STATS_READBACK_BYTES: u64 = 16; // [free_top, job_count, total_baked, total_freed]
     const TAIL_RAY_STATE_BYTES: u64 = 48; // 3 x vec4<u32/f32> (100% lossless, <=95 MiB at 1080p)
     #[cfg(feature = "debug_vis")]
-    const ATLAS_SLICE_BYTES: usize = (ATLAS_TEXEL_DIM as usize) * (ATLAS_TEXEL_DIM as usize) * 4; // 262,144 (Rgba8Snorm)
+    const ATLAS_SLICE_BYTES: usize = (ATLAS_TEXEL_DIM as usize) * (ATLAS_TEXEL_DIM as usize) * 4; // Rgba8Snorm
     #[cfg(feature = "debug_vis")]
     const TS_QUERY_COUNT: u32 = 20; // 10 passes x (begin, end)
     #[cfg(feature = "debug_vis")]
@@ -1914,6 +1914,10 @@ mod gpu {
         adapter_driver: String,
         #[cfg(not(target_arch = "wasm32"))]
         bench_gpu: HeadlessBenchGpu,
+        #[cfg(feature = "desktop")]
+        desktop_instance: Option<wgpu::Instance>,
+        #[cfg(feature = "desktop")]
+        desktop_surface: Option<(wgpu::Surface<'static>, wgpu::SurfaceConfiguration)>,
         device: wgpu::Device,
         queue: wgpu::Queue,
         width: u32,
@@ -2075,24 +2079,29 @@ mod gpu {
                 .await
                 .map_err(|e| format!("WebGPU adapter unavailable in this browser: {e:?}"))?;
 
+            #[allow(unused_mut)]
+            let mut req_features = wgpu::Features::empty();
             #[cfg(feature = "debug_vis")]
-            let req_features = if adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
-                wgpu::Features::TIMESTAMP_QUERY
-            } else {
-                wgpu::Features::empty()
-            };
-            #[cfg(not(feature = "debug_vis"))]
-            let req_features = wgpu::Features::empty();
+            if adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+                req_features |= wgpu::Features::TIMESTAMP_QUERY;
+            }
 
             let adapter_limits = adapter.limits();
             let adapter_max_buffer_size = adapter_limits.max_buffer_size;
             let mut required_limits =
                 wgpu::Limits::defaults().using_resolution(adapter_limits.clone());
-            // Dawn allocates a staging buffer matching the 3D brick atlas (1.5 GiB for 512x512x1536 rgba8snorm)
+            // Dawn allocates a staging buffer matching the 3D brick atlas (1.875 GiB for 512x512x1920 rgba8snorm)
             // during lazy zero-init, so raise max_buffer_size up to what the adapter supports (capped at 2 GiB).
             required_limits.max_buffer_size = required_limits
                 .max_buffer_size
                 .max(adapter_limits.max_buffer_size.min(2 * 1024 * 1024 * 1024));
+            required_limits.max_storage_buffer_binding_size = required_limits
+                .max_storage_buffer_binding_size
+                .max(
+                    adapter_limits
+                        .max_storage_buffer_binding_size
+                        .min(2 * 1024 * 1024 * 1024 - 4),
+                );
 
             let (device, queue) = adapter
                 .request_device(&wgpu::DeviceDescriptor {
@@ -2158,14 +2167,12 @@ mod gpu {
                 format!("{} ({})", info.driver, info.driver_info)
             };
 
+            #[allow(unused_mut)]
+            let mut req_features = wgpu::Features::empty();
             #[cfg(feature = "debug_vis")]
-            let req_features = if adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
-                wgpu::Features::TIMESTAMP_QUERY
-            } else {
-                wgpu::Features::empty()
-            };
-            #[cfg(not(feature = "debug_vis"))]
-            let req_features = wgpu::Features::empty();
+            if adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+                req_features |= wgpu::Features::TIMESTAMP_QUERY;
+            }
 
             let adapter_limits = adapter.limits();
             let adapter_max_buffer_size = adapter_limits.max_buffer_size;
@@ -2174,6 +2181,13 @@ mod gpu {
             required_limits.max_buffer_size = required_limits
                 .max_buffer_size
                 .max(adapter_limits.max_buffer_size.min(2 * 1024 * 1024 * 1024));
+            required_limits.max_storage_buffer_binding_size = required_limits
+                .max_storage_buffer_binding_size
+                .max(
+                    adapter_limits
+                        .max_storage_buffer_binding_size
+                        .min(2 * 1024 * 1024 * 1024 - 4),
+                );
 
             let (device, queue) = adapter
                 .request_device(&wgpu::DeviceDescriptor {
@@ -2231,6 +2245,143 @@ mod gpu {
             )
         }
 
+        #[cfg(feature = "desktop")]
+        pub async fn new_window(
+            window: Arc<winit::window::Window>,
+            width: u32,
+            height: u32,
+        ) -> Result<Self, String> {
+            let width = width.max(64);
+            let height = height.max(64);
+            let instance =
+                wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+            let surface = instance
+                .create_surface(window)
+                .map_err(|e| format!("Failed to create native window surface: {e:?}"))?;
+
+            let adapter = instance
+                .request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::HighPerformance,
+                    compatible_surface: Some(&surface),
+                    force_fallback_adapter: false,
+                    ..Default::default()
+                })
+                .await
+                .map_err(|e| format!("Native GPU adapter unavailable: {e:?}"))?;
+
+            let info = adapter.get_info();
+            let adapter_name = format!("{} ({:?})", info.name, info.backend);
+            let adapter_driver = if info.driver_info.is_empty() {
+                info.driver.clone()
+            } else {
+                format!("{} ({})", info.driver, info.driver_info)
+            };
+
+            #[allow(unused_mut)]
+            let mut req_features = wgpu::Features::empty();
+            #[cfg(feature = "debug_vis")]
+            if adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+                req_features |= wgpu::Features::TIMESTAMP_QUERY;
+            }
+
+            let adapter_limits = adapter.limits();
+            let adapter_max_buffer_size = adapter_limits.max_buffer_size;
+            let mut required_limits =
+                wgpu::Limits::defaults().using_resolution(adapter_limits.clone());
+            required_limits.max_buffer_size = required_limits
+                .max_buffer_size
+                .max(adapter_limits.max_buffer_size.min(2 * 1024 * 1024 * 1024));
+            required_limits.max_storage_buffer_binding_size = required_limits
+                .max_storage_buffer_binding_size
+                .max(
+                    adapter_limits
+                        .max_storage_buffer_binding_size
+                        .min(2 * 1024 * 1024 * 1024 - 4),
+                );
+
+            let (device, queue) = adapter
+                .request_device(&wgpu::DeviceDescriptor {
+                    label: Some("SolarSDF Desktop Device"),
+                    required_features: req_features,
+                    required_limits,
+                    ..Default::default()
+                })
+                .await
+                .map_err(|e| format!("Failed to request native GPU device: {e:?}"))?;
+
+            let caps = surface.get_capabilities(&adapter);
+            // Prefer non-sRGB swapchain format since fs_composite applies ACES + gamma explicitly
+            let format = caps
+                .formats
+                .iter()
+                .copied()
+                .find(|f| {
+                    !matches!(
+                        f,
+                        wgpu::TextureFormat::Bgra8UnormSrgb | wgpu::TextureFormat::Rgba8UnormSrgb
+                    )
+                })
+                .unwrap_or(caps.formats[0]);
+
+            let config = wgpu::SurfaceConfiguration {
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                format,
+                color_space: wgpu::SurfaceColorSpace::Auto,
+                width,
+                height,
+                present_mode: wgpu::PresentMode::Fifo,
+                alpha_mode: caps.alpha_modes[0],
+                view_formats: vec![],
+                desired_maximum_frame_latency: 2,
+            };
+            surface.configure(&device, &config);
+
+            // Minimal unused fallback target so init_common signature stays unchanged.
+            let headless_tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("DesktopFallbackTarget"),
+                size: wgpu::Extent3d {
+                    width: 64,
+                    height: 64,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            let headless_view = headless_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let headless_readback_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("DesktopFallbackReadback"),
+                size: 256 * 64,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+
+            let mut renderer = Self::init_common(
+                device,
+                queue,
+                format,
+                req_features,
+                width,
+                height,
+                adapter_max_buffer_size,
+                headless_tex,
+                headless_view,
+                headless_readback_buf,
+                256,
+                adapter_name,
+                adapter_driver,
+            )?;
+            renderer.desktop_instance = Some(instance);
+            renderer.desktop_surface = Some((surface, config));
+            Ok(renderer)
+        }
+
         #[allow(clippy::too_many_arguments)]
         fn init_common(
             device: wgpu::Device,
@@ -2249,6 +2400,22 @@ mod gpu {
             #[cfg(not(target_arch = "wasm32"))] adapter_name: String,
             #[cfg(not(target_arch = "wasm32"))] adapter_driver: String,
         ) -> Result<Self, String> {
+            device.on_uncaptured_error(Arc::new(|err| {
+                #[cfg(target_arch = "wasm32")]
+                web_sys::console::error_1(&wasm_bindgen::JsValue::from_str(&format!(
+                    "[WebGPU uncaptured error] {err}"
+                )));
+                #[cfg(not(target_arch = "wasm32"))]
+                eprintln!("[GPU uncaptured error] {err}");
+            }));
+            device.set_device_lost_callback(|reason, msg| {
+                #[cfg(target_arch = "wasm32")]
+                web_sys::console::error_1(&wasm_bindgen::JsValue::from_str(&format!(
+                    "[WebGPU device lost] {reason:?}: {msg}"
+                )));
+                #[cfg(not(target_arch = "wasm32"))]
+                eprintln!("[GPU device lost] {reason:?}: {msg}");
+            });
 
             // --- Allocate GPU Buffers (Spec §4) ---
             let frame_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -2410,7 +2577,7 @@ mod gpu {
                 mapped_at_creation: false,
             }));
 
-            // 256 x 256 x 1024 rgba8snorm 3D Brick Atlas (131,072 bricks = 256 MB VRAM, direct textureStore)
+            // 512 x 512 x 1920 rgba8snorm 3D Brick Atlas (983,040 bricks = 1.875 GiB VRAM, direct textureStore)
             #[cfg(feature = "debug_vis")]
             let atlas_usage = wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::STORAGE_BINDING
@@ -2419,6 +2586,8 @@ mod gpu {
             let atlas_usage =
                 wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING;
 
+            #[cfg(not(target_arch = "wasm32"))]
+            let oom_guard = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
             let brick_atlas_tex = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("BrickAtlas3D"),
                 size: wgpu::Extent3d {
@@ -2434,6 +2603,10 @@ mod gpu {
                 view_formats: &[],
                 texture_binding_view_dimension: None,
             });
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(err) = pollster::block_on(oom_guard.pop()) {
+                return Err(format!("Out of GPU memory allocating BrickAtlas3D: {err}"));
+            }
             let brick_atlas_view =
                 brick_atlas_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
@@ -3600,6 +3773,10 @@ mod gpu {
                             binding: 11,
                             resource: sub_page_buf.as_entire_binding(),
                         },
+                        wgpu::BindGroupEntry {
+                            binding: 12,
+                            resource: material_buf.as_entire_binding(),
+                        },
                     ],
                 });
 
@@ -3837,6 +4014,10 @@ mod gpu {
                 adapter_driver,
                 #[cfg(not(target_arch = "wasm32"))]
                 bench_gpu,
+                #[cfg(feature = "desktop")]
+                desktop_instance: None,
+                #[cfg(feature = "desktop")]
+                desktop_surface: None,
                 device,
                 queue,
                 width,
@@ -4273,6 +4454,31 @@ mod gpu {
             self.adapter_max_buffer_size
         }
 
+        #[cfg(feature = "desktop")]
+        pub fn device(&self) -> &wgpu::Device {
+            &self.device
+        }
+
+        #[cfg(feature = "desktop")]
+        pub fn queue(&self) -> &wgpu::Queue {
+            &self.queue
+        }
+
+        #[cfg(feature = "desktop")]
+        pub fn desktop_surface_format(&self) -> Option<wgpu::TextureFormat> {
+            self.desktop_surface.as_ref().map(|(_, cfg)| cfg.format)
+        }
+
+        pub fn gpu_limits_summary(&self) -> String {
+            let l = self.device.limits();
+            format!(
+                "max_buffer={:.0} MiB, max_storage_binding={:.0} MiB, max_tex_3d={}",
+                l.max_buffer_size as f64 / (1024.0 * 1024.0),
+                l.max_storage_buffer_binding_size as f64 / (1024.0 * 1024.0),
+                l.max_texture_dimension_3d
+            )
+        }
+
         #[cfg(not(target_arch = "wasm32"))]
         pub fn adapter_name(&self) -> &str {
             &self.adapter_name
@@ -4491,7 +4697,9 @@ mod gpu {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
                 texture_binding_view_dimension: None,
             });
@@ -4648,6 +4856,7 @@ mod gpu {
             self.surface.configure(&self.device, &self.config);
 
             let (pre_t, pre_v) = Self::create_prepass_target(&self.device, w, h);
+            self.prepass_tex.destroy();
             self.prepass_tex = pre_t;
             self.prepass_view = pre_v;
             self.raymarch_bg0 = Self::create_raymarch_bg0(
@@ -4667,12 +4876,115 @@ mod gpu {
 
             let (hdr_t, hdr_v, ba_t, ba_v, bb_t, bb_v) =
                 Self::create_hdr_targets(&self.device, w, h);
+            self.hdr_tex.destroy();
+            self.bloom_a_tex.destroy();
+            self.bloom_b_tex.destroy();
             self.hdr_tex = hdr_t;
             self.hdr_view = hdr_v;
             self.bloom_a_tex = ba_t;
             self.bloom_a_view = ba_v;
             self.bloom_b_tex = bb_t;
             self.bloom_b_view = bb_v;
+            self.gbuf_buf.destroy();
+            self.tail_queue_buf.destroy();
+            self.gbuf_buf = Self::create_gbuf_buffer(&self.device, w, h);
+            self.tail_queue_buf = Self::create_tail_queue_buffer(&self.device, w, h);
+            self.raymarch_march_bg1 = Self::create_raymarch_march_bg1(
+                &self.device,
+                &self.raymarch_march_bgl1,
+                &self.gbuf_buf,
+                &self.tail_queue_buf,
+                &self.tail_state_buf,
+                &self.demand_buf,
+            );
+            self.raymarch_shade_bg1 = Self::create_raymarch_shade_bg1(
+                &self.device,
+                &self.raymarch_shade_bgl1,
+                &self.gbuf_buf,
+                &self.hdr_view,
+                &self.material_buf,
+            );
+
+            let (bh, bv, comp) = Self::create_post_bind_groups(
+                &self.device,
+                &self.frame_buf,
+                &self.hdr_view,
+                &self.bloom_a_view,
+                &self.bloom_b_view,
+                &self.linear_sampler,
+                &self.bloom_h_pipeline,
+                &self.bloom_v_pipeline,
+                &self.composite_pipeline,
+            );
+            self.bloom_h_bg = bh;
+            self.bloom_v_bg = bv;
+            self.composite_bg = comp;
+
+            #[cfg(feature = "debug_vis")]
+            {
+                self.debug.composite_debug_bg = Self::create_composite_debug_bg(
+                    &self.device,
+                    &self.hdr_view,
+                    &self.bloom_b_view,
+                    &self.linear_sampler,
+                    &self.debug.debug_cfg_buf,
+                    &self.debug.composite_debug_pipeline,
+                );
+            }
+        }
+
+        #[cfg(feature = "desktop")]
+        pub fn resize_desktop(&mut self, render_w: u32, render_h: u32, surface_w: u32, surface_h: u32) {
+            let sw = surface_w.max(64);
+            let sh = surface_h.max(64);
+            if let Some((ref surface, ref mut config)) = self.desktop_surface {
+                if config.width != sw || config.height != sh {
+                    config.width = sw;
+                    config.height = sh;
+                    surface.configure(&self.device, config);
+                }
+            }
+
+            let w = render_w.max(64);
+            let h = render_h.max(64);
+            if w == self.width && h == self.height {
+                return;
+            }
+            self.width = w;
+            self.height = h;
+
+            let (pre_t, pre_v) = Self::create_prepass_target(&self.device, w, h);
+            self.prepass_tex.destroy();
+            self.prepass_tex = pre_t;
+            self.prepass_view = pre_v;
+            self.raymarch_bg0 = Self::create_raymarch_bg0(
+                &self.device,
+                &self.raymarch_bgl0,
+                &self.frame_buf,
+                &self.star_buf,
+                &self.planet_buf,
+                &self.moon_buf,
+                &self.level_meta_buf,
+                &self.page_grid_buf,
+                &self.sub_page_buf,
+                &self.brick_atlas_view,
+                &self.brick_sampler,
+                &self.prepass_view,
+            );
+
+            let (hdr_t, hdr_v, ba_t, ba_v, bb_t, bb_v) =
+                Self::create_hdr_targets(&self.device, w, h);
+            self.hdr_tex.destroy();
+            self.bloom_a_tex.destroy();
+            self.bloom_b_tex.destroy();
+            self.hdr_tex = hdr_t;
+            self.hdr_view = hdr_v;
+            self.bloom_a_tex = ba_t;
+            self.bloom_a_view = ba_v;
+            self.bloom_b_tex = bb_t;
+            self.bloom_b_view = bb_v;
+            self.gbuf_buf.destroy();
+            self.tail_queue_buf.destroy();
             self.gbuf_buf = Self::create_gbuf_buffer(&self.device, w, h);
             self.tail_queue_buf = Self::create_tail_queue_buffer(&self.device, w, h);
             self.raymarch_march_bg1 = Self::create_raymarch_march_bg1(
@@ -4793,6 +5105,62 @@ mod gpu {
                 trigger_probe,
                 request_atlas_slice_z,
                 t_pack0,
+                #[cfg(feature = "desktop")]
+                None,
+            );
+            self.debug.last_cpu_timings
+        }
+
+        #[cfg(feature = "desktop")]
+        #[allow(clippy::too_many_arguments)]
+        pub fn render_with_overlay(
+            &mut self,
+            state: &EngineState,
+            system: &SolarSystem,
+            clipmap: &ClipmapManager,
+            update: &ClipmapUpdateOutput,
+            time_sec: f32,
+            debug_state: &DebugState,
+            overlay_cb: &mut dyn FnMut(
+                &wgpu::Device,
+                &wgpu::Queue,
+                &mut wgpu::CommandEncoder,
+                &wgpu::TextureView,
+                u32,
+                u32,
+            ),
+        ) -> (f32, f32) {
+            let t_pack0 = now_ms();
+            let use_debug = debug_state.needs_debug_pipeline();
+            let trigger_probe = debug_state.pending_probe_pixel.is_some()
+                && !self.debug.probe_in_flight.load(Ordering::Acquire);
+
+            if use_debug {
+                let basis = quat_basis(state.orientation);
+                let dbg_gpu = debug_state.to_gpu(
+                    basis.forward,
+                    state.player_scale,
+                    state.collided_last_frame,
+                    state.last_collision_normal,
+                );
+                self.queue
+                    .write_buffer(&self.debug.debug_cfg_buf, 0, bytemuck::bytes_of(&dbg_gpu));
+            }
+
+            let frame_idx = debug_state.frame_index.max(1);
+
+            self.render_inner(
+                state,
+                system,
+                clipmap,
+                update,
+                time_sec,
+                frame_idx,
+                use_debug,
+                trigger_probe,
+                None,
+                t_pack0,
+                Some(overlay_cb),
             );
             self.debug.last_cpu_timings
         }
@@ -4822,6 +5190,17 @@ mod gpu {
             #[cfg(feature = "debug_vis")] trigger_probe: bool,
             #[cfg(feature = "debug_vis")] request_atlas_slice_z: Option<u32>,
             #[cfg(feature = "debug_vis")] t_pack0: f64,
+            #[cfg(feature = "desktop")]
+            overlay_cb: Option<
+                &mut dyn FnMut(
+                    &wgpu::Device,
+                    &wgpu::Queue,
+                    &mut wgpu::CommandEncoder,
+                    &wgpu::TextureView,
+                    u32,
+                    u32,
+                ),
+            >,
         ) {
             let active_count = update.active_levels.len().min(MAX_ACTIVE_LEVELS);
             let reclaim_count = if update.clear_all_pointers {
@@ -5429,7 +5808,27 @@ mod gpu {
                 .create_view(&wgpu::TextureViewDescriptor::default());
             #[cfg(target_arch = "wasm32")]
             let swap_view = &swap_view_owned;
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(all(not(target_arch = "wasm32"), feature = "desktop"))]
+            let frame_tex_opt = if let Some((ref surface, ref config)) = self.desktop_surface {
+                match surface.get_current_texture() {
+                    wgpu::CurrentSurfaceTexture::Success(t)
+                    | wgpu::CurrentSurfaceTexture::Suboptimal(t) => Some(t),
+                    wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                        surface.configure(&self.device, config);
+                        return;
+                    }
+                    _ => return,
+                }
+            } else {
+                None
+            };
+            #[cfg(all(not(target_arch = "wasm32"), feature = "desktop"))]
+            let swap_view_owned = frame_tex_opt
+                .as_ref()
+                .map(|t| t.texture.create_view(&wgpu::TextureViewDescriptor::default()));
+            #[cfg(all(not(target_arch = "wasm32"), feature = "desktop"))]
+            let swap_view = swap_view_owned.as_ref().unwrap_or(&self.headless_view);
+            #[cfg(all(not(target_arch = "wasm32"), not(feature = "desktop")))]
             let swap_view = &self.headless_view;
 
             {
@@ -5478,6 +5877,23 @@ mod gpu {
                     rpass.set_bind_group(0, &self.composite_bg, &[]);
                 }
                 rpass.draw(0..3, 0..1);
+            }
+
+            #[cfg(feature = "desktop")]
+            if let Some(cb) = overlay_cb {
+                let (sw, sh) = self
+                    .desktop_surface
+                    .as_ref()
+                    .map(|(_, cfg)| (cfg.width, cfg.height))
+                    .unwrap_or((self.width, self.height));
+                cb(
+                    &self.device,
+                    &self.queue,
+                    &mut encoder,
+                    swap_view,
+                    sw,
+                    sh,
+                );
             }
 
             // Non-blocking 16-byte GPU allocator telemetry copy [free_top, job_count, total_baked, total_freed]
@@ -5559,6 +5975,10 @@ mod gpu {
             self.queue.submit(std::iter::once(encoder.finish()));
             #[cfg(target_arch = "wasm32")]
             self.queue.present(frame_tex);
+            #[cfg(all(not(target_arch = "wasm32"), feature = "desktop"))]
+            if let Some(frame_tex) = frame_tex_opt {
+                self.queue.present(frame_tex);
+            }
 
             #[cfg(feature = "debug_vis")]
             {

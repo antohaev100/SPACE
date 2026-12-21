@@ -73,6 +73,7 @@ struct NormalDebugResult {
 @group(0) @binding(9) var<storage, read_write> probe_out: DebugProbeOut;
 @group(0) @binding(10) var<storage, read> brick_bake_frame: array<u32>;
 @group(0) @binding(11) var<storage, read> sub_pages: array<u32>;
+@group(0) @binding(12) var<storage, read> materials: array<MaterialPbr>;
 
 struct VsOut {
     @builtin(position) clip_pos: vec4<f32>,
@@ -184,6 +185,16 @@ fn sample_brick_sdf(brick_idx: u32, local_frac: vec3<f32>, voxel_spacing: f32) -
     let uvw = brick_atlas_uvw(brick_idx, local_frac);
     let d_norm = textureSampleLevel(brick_atlas, brick_sampler, uvw, 0.0).r;
     return d_norm * (BRICK_NORM_RANGE_FACTOR * voxel_spacing);
+}
+
+fn sample_brick_mat_id_dbg(brick_idx: u32, local_frac: vec3<f32>) -> u32 {
+    let bx = brick_idx & 63u;
+    let by = (brick_idx >> 6u) & 63u;
+    let bz = brick_idx >> 12u;
+    let local_i = vec3<i32>(clamp(round(clamp(local_frac, vec3<f32>(0.0), vec3<f32>(1.0)) * 7.0), vec3<f32>(0.0), vec3<f32>(7.0)));
+    let coord = vec3<i32>(i32(bx * 8u), i32(by * 8u), i32(bz * 8u)) + local_i;
+    let g = textureLoad(brick_atlas, coord, 0).g;
+    return min(u32(floor(max(g, 0.0) * 127.0 + 0.5)), MATERIALS_PER_BODY - 1u);
 }
 
 struct SparseLookupDbg {
@@ -719,21 +730,7 @@ fn apply_scene_atmosphere_dbg(base_col: vec3<f32>, rd: vec3<f32>, hit_t: f32, hi
 }
 
 fn deep_space_backdrop(rd: vec3<f32>) -> vec3<f32> {
-    let scaled = rd * 260.0;
-    let cell = floor(scaled);
-    let local = scaled - cell;
-    let h = hash3(i32(cell.x), i32(cell.y), i32(cell.z), 4242u);
-    if (h > 0.992) {
-        let jx = hash3(i32(cell.x), i32(cell.y), i32(cell.z), 9137u);
-        let jy = hash3(i32(cell.x), i32(cell.y), i32(cell.z), 6211u);
-        let jz = hash3(i32(cell.x), i32(cell.y), i32(cell.z), 3571u);
-        let center = vec3<f32>(0.25 + 0.5 * jx, 0.25 + 0.5 * jy, 0.25 + 0.5 * jz);
-        let dist2 = dot(local - center, local - center);
-        let spot = exp(-dist2 * 38.0);
-        let b = (h - 0.992) / 0.008;
-        let tint = vec3<f32>(0.84 + 0.16 * jx, 0.89, 0.95 + 0.05 * jy);
-        return tint * (b * b * spot * 0.32);
-    }
+    let _unused = rd;
     return vec3<f32>(0.0012, 0.0016, 0.0028);
 }
 
@@ -1356,7 +1353,20 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         normal_brick_samples = normal_result.brick_samples;
         normal_analytic_sdf_evals = normal_result.analytic_sdf_evals;
         let mat = evaluate_body_material(body, hit_p, normal, hit_voxel, t_hit);
-        let albedo = mat.albedo;
+        var albedo = mat.albedo;
+        if (hit_tier == 1u && hit_level < CLIPMAP_LEVELS) {
+            var mat_brick = hit_brick_idx;
+            var mat_frac = clamp(hit_brick_uvw, vec3<f32>(0.0), vec3<f32>(1.0));
+            let lu_mat = lookup_sparse_brick_dbg(hit_level, hit_p);
+            if (lu_mat.state == 4u) {
+                mat_brick = lu_mat.brick_idx;
+                mat_frac = lu_mat.local_frac;
+            }
+            if (mat_brick < ATLAS_MAX_BRICKS) {
+                let mat_id = sample_brick_mat_id_dbg(mat_brick, mat_frac);
+                albedo = materials[body_material_base(target_kind, target_idx) + mat_id].base_color_metallic.rgb;
+            }
+        }
 
         // Evaluate exact SDF + octave stats when needed for mode 10, overlay bit 8, or probe
         var exact_info = vec3<f32>(0.0, 0.0, 1.0);

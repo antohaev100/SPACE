@@ -1281,11 +1281,11 @@ fn apply_scene_atmosphere(base_col: vec3<f32>, rd: vec3<f32>, hit_t: f32, hit_su
     return col;
 }
 
-/// Realistic deep-space backdrop: inclined Milky Way star-cloud + dark dust rift + multi-spectral pinpoint stars.
+/// Deep-space backdrop: inclined Milky Way dust cloud band (no flickering procedural pinpoint stars).
 fn deep_space_backdrop(rd: vec3<f32>) -> vec3<f32> {
     var col = vec3<f32>(0.0010, 0.0014, 0.0024);
 
-    // 1. Inclined galactic plane Milky Way band with dark interstellar dust lane & faint nebulae
+    // Inclined galactic plane Milky Way band with dark interstellar dust lane & faint nebulae
     let gal_n = normalize(vec3<f32>(0.34, 0.76, -0.55));
     let gal_lat = abs(dot(rd, gal_n));
     let mw_band = exp(-gal_lat * gal_lat * 18.0);
@@ -1299,44 +1299,6 @@ fn deep_space_backdrop(rd: vec3<f32>) -> vec3<f32> {
         let mw_lum = mw_band * (0.28 + 0.72 * m1) * (0.55 + 0.45 * m2) * core_boost * (1.0 - dust_rift * 0.78);
         let mw_tint = mix(vec3<f32>(0.32, 0.40, 0.56), vec3<f32>(0.58, 0.46, 0.34), clamp(core_boost - 0.55, 0.0, 1.0));
         col = col + mw_tint * (mw_lum * 0.042);
-    }
-
-    // 2. Bright foreground stars (spectral colors: O/B blue-white, A/F white, G yellow, K/M amber)
-    let scaled1 = rd * 240.0;
-    let cell1 = floor(scaled1);
-    let local1 = scaled1 - cell1;
-    let h1 = hash3(i32(cell1.x), i32(cell1.y), i32(cell1.z), 4242u);
-    if (h1 > 0.990) {
-        let jx = hash3(i32(cell1.x), i32(cell1.y), i32(cell1.z), 9137u);
-        let jy = hash3(i32(cell1.x), i32(cell1.y), i32(cell1.z), 6211u);
-        let jz = hash3(i32(cell1.x), i32(cell1.y), i32(cell1.z), 3571u);
-        let center = vec3<f32>(0.22 + 0.56 * jx, 0.22 + 0.56 * jy, 0.22 + 0.56 * jz);
-        let dist2 = dot(local1 - center, local1 - center);
-        let spot = exp(-dist2 * 44.0);
-        let b = (h1 - 0.990) / 0.010;
-        let spec_t = jx;
-        let tint = select(
-            mix(vec3<f32>(0.74, 0.85, 1.0), vec3<f32>(1.0, 0.98, 0.94), spec_t * 2.0),
-            mix(vec3<f32>(1.0, 0.96, 0.84), vec3<f32>(1.0, 0.74, 0.50), (spec_t - 0.5) * 2.0),
-            spec_t > 0.5,
-        );
-        col = col + tint * (b * b * spot * 0.58);
-    }
-
-    // 3. Faint Milky Way dense star dust layer
-    let scaled2 = rd * 520.0;
-    let cell2 = floor(scaled2);
-    let local2 = scaled2 - cell2;
-    let h2 = hash3(i32(cell2.x), i32(cell2.y), i32(cell2.z), 7727u);
-    let thresh2 = 0.988 - mw_band * 0.018;
-    if (h2 > thresh2) {
-        let jx2 = hash3(i32(cell2.x), i32(cell2.y), i32(cell2.z), 5119u);
-        let jy2 = hash3(i32(cell2.x), i32(cell2.y), i32(cell2.z), 2903u);
-        let jz2 = hash3(i32(cell2.x), i32(cell2.y), i32(cell2.z), 1601u);
-        let c2 = vec3<f32>(0.25 + 0.5 * jx2, 0.25 + 0.5 * jy2, 0.25 + 0.5 * jz2);
-        let d2 = dot(local2 - c2, local2 - c2);
-        let b2 = (h2 - thresh2) / max(1.0 - thresh2, 0.001);
-        col = col + vec3<f32>(0.84, 0.88, 0.96) * (b2 * exp(-d2 * 52.0) * (0.14 + 0.16 * mw_band));
     }
 
     return col;
