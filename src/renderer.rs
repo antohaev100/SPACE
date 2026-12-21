@@ -1265,22 +1265,22 @@ fn populate_body_materials(
         0.28,
     );
 
-    // 55: Columnar Volcanic Basalt Outcrop (dark charcoal-slate with matte mineral cleavage faces)
+    // 55: Columnar Volcanic Basalt Outcrop (weathered dark slate-charcoal so hex facets catch sunlight clearly)
     out[55] = make_pbr(
-        mix3([0.058, 0.062, 0.068], scale3(pal.ridge, 0.28), 0.22),
-        0.06,
-        0.72,
-        0.26,
+        mix3([0.115, 0.120, 0.128], scale3(pal.ridge, 0.45), 0.22),
+        0.04,
+        0.78,
+        0.22,
         1.0,
-        0.08,
+        0.06,
         z3,
         0.0,
         z3,
         0.0,
         3.0,
         0.0,
-        0.12,
-        0.30,
+        0.10,
+        0.28,
     );
 }
 

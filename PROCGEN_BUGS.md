@@ -21,7 +21,7 @@ This document tracks **bugs, artifacts, and tooling issues** discovered during p
 | PG-006 | Open | Colab Tooling | Dirty local files (e.g. removed `perf_results/latest.json`) block `git checkout` on Colab worker | `tools/colab_github_worker.py` |
 | PG-007 | Documented | CLI UX | `--debug-views` rejects numeric IDs and `--out-dir` after `--` is forwarded to `perf_bench` | `tools/colab_github_client.py` / `perf_bench` |
 | PG-008 | Open | Test Harness | `15_procgen_trees_rocks` fails `vis` gate only due to stale golden reference diff (`diff_mean: 0.140`) | `golden_refs/` on Colab |
-| PG-009 | Partial | SDF / Lipschitz | Steep hex basalt bevel/step seams show red `MODE_10_BRICK_ERROR` (`floor` step jump) | `src/shaders/sdf.wgsl` |
+| PG-009 | Fixed | SDF / Lipschitz | Hex basalt `floor()` step seams showed red `MODE_10_BRICK_ERROR` | `01af5a7` (`src/shaders/sdf.wgsl`) |
 
 ---
 
@@ -89,9 +89,8 @@ This document tracks **bugs, artifacts, and tooling issues** discovered during p
 - **Files:** Colab `golden_refs/` (not tracked in git)
 
 ### PG-009 — Hex basalt bevel/step seams show red `MODE_10_BRICK_ERROR`
-- **Status:** **Partial** (improved in `f77edff`, follow-up needed)
+- **Status:** **Fixed** (`01af5a7`)
 - **Symptom:** In `18_procgen_basalt` (`job #54` and `job #55`), `MODE_10_BRICK_ERROR` showed red seams on the hexagonal organ-pipe basalt column sides/grooves.
-- **Root Cause:** `bevel = smoothstep(0.0, 0.14, hc.y)` multiplied by `stack_h * q_steps` reduces the groove gradient, **and** `q_steps = (floor(hc.x * 5.0) + 1.0) / 5.0` still jumps discontinuously at `hc.y == 0` between adjacent columns, which violates Lipschitz continuity across a brick texel.
-- **Applied So Far:** Widened bevel to `0.14 m` and lowered the multiplier to `0.42` (`f77edff`).
-- **Potential Fix:** Smoothly drop column height inside `hc.y < 0.14` to a shared base pedestal height (already done) *or* evaluate a true analytical hexagonal prism SDF per cell + nearest neighbor cells (`min` of 7 hex prisms) so the height never jumps discontinuously.
+- **Root Cause:** `q_steps = (floor(hc.x * 5.0) + 1.0) / 5.0` jumped discontinuously at `hc.y == 0` between adjacent columns, violating Lipschitz continuity inside baked bricks.
+- **Fix Applied:** Replaced the heightfield grid with a true Euclidean analytical 7-hex-prism SDF (`sd_hex_prism_y`, `01af5a7`). In `job #56`, `MODE_10_BRICK_ERROR` is **solid dark blue** across every basalt column and `MODE_8_NORMALS` shows crisp flat hexagonal faces (`48.7 FPS`, `bake=2.851ms`).
 - **Files:** `src/shaders/sdf.wgsl`
