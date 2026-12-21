@@ -9,3 +9,4 @@
 .github_token
 .env
 Cargo.lock
+__pycache__
