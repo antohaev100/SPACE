@@ -3,9 +3,18 @@ use crate::profiler::{ClipmapTimings, now_ms};
 use crate::solar_system::{SolarSystem, Vec3, evaluate_solar_system_sdf, v3_len, v3_sub};
 
 pub const CLIPMAP_LEVELS: usize = 54; // L = 0 (1 mm) to L = 53 (~60 AU)
-pub const BRICK_RES: u32 = 8; // 8 x 8 x 8 distance samples per brick
-pub const GRID_DIM: usize = 32; // 32 x 32 x 32 brick slots per level
-pub const GRID_SLOTS_PER_LEVEL: usize = GRID_DIM * GRID_DIM * GRID_DIM; // 32,768
+pub const BRICK_RES: u32 = 8; // 8 x 8 x 8 distance + material_id samples per brick
+
+// 2-Level Sparse Toroidal Clipmap (Spec v0.3 §2.2–2.5):
+//   L1 Macro Page Table: 64^3 toroidal macro-pages per level x 54 levels = 54.0 MB VRAM
+//   L2 Sparse Sub-Page Pool: 16,384 sub-pages x 8^3 brick pointers = 32.0 MB VRAM
+//   Virtual per-level grid: 512^3 bricks = 4096^3 voxels
+pub const PAGE_GRID_DIM: usize = 64;
+pub const PAGE_SLOTS_PER_LEVEL: usize = PAGE_GRID_DIM * PAGE_GRID_DIM * PAGE_GRID_DIM; // 262,144
+pub const PAGE_SUB_DIM: usize = 8; // 8 x 8 x 8 bricks per macro-page
+pub const SUB_PAGE_SLOTS: usize = PAGE_SUB_DIM * PAGE_SUB_DIM * PAGE_SUB_DIM; // 512
+pub const MAX_SUB_PAGES: u32 = 16_384; // 32 MB sparse L2 pool
+pub const FRUSTUM_SHIFT_PAGES: f64 = 18.0; // +18 pages forward -> 50 pages (3,200 voxels) forward reach
 
 // 3D Brick Atlas: 256 x 256 x 1024 rgba8snorm texels = 32 x 32 x 128 = 131,072 bricks (256 MB VRAM)
 pub const ATLAS_BRICKS_PER_AXIS: u32 = 32;
@@ -15,14 +24,24 @@ pub const ATLAS_TEXEL_DIM_Z: u32 = ATLAS_BRICKS_Z * BRICK_RES; // 1024 (Z)
 pub const ATLAS_MAX_BRICKS: u32 =
     ATLAS_BRICKS_PER_AXIS * ATLAS_BRICKS_PER_AXIS * ATLAS_BRICKS_Z; // 131,072
 
-// GPU pointer encoding (0 = UNINIT so clear_buffer resets the 54-level buffer instantly)
+// L1 Macro Page Table states (0 = UNINIT so clear_buffer resets instantly)
+pub const GPU_PAGE_UNINIT: u32 = 0;
+pub const GPU_PAGE_EMPTY: u32 = 1;
+pub const GPU_PAGE_SOLID: u32 = 2;
+pub const GPU_PAGE_SURFACE_UNALLOC: u32 = 3;
+pub const GPU_PAGE_SUB_OFFSET: u32 = 4; // val >= 4 -> sub_idx = val - 4
+
+// L2 Sub-Page Brick Pointer states
 pub const GPU_CELL_UNINIT: u32 = 0;
 pub const GPU_CELL_EMPTY: u32 = 1;
 pub const GPU_CELL_SOLID: u32 = 2;
-pub const GPU_CELL_BRICK_OFFSET: u32 = 3;
+pub const GPU_CELL_BRICK_OFFSET: u32 = 3; // 3..0x7FFF_FFFF -> brick_idx = val - 3
+pub const GPU_CELL_UNBAKED_FLAG: u32 = 0x8000_0000; // high bit set -> unbaked surface cell (low bits store body kind/idx)
 
-pub const MAX_ACTIVE_LEVELS: usize = 16;
-pub const MAX_BRICKS_PER_FRAME: usize = 4096;
+pub const MAX_ACTIVE_LEVELS: usize = 24;
+pub const MAX_BRICKS_PER_FRAME: usize = 8192;
+pub const MAX_DEMAND_PAGES: usize = 1024;
+pub const DEMAND_BUF_U32S: usize = 46_088; // ~184 KB lock-free ray-guided demand buffer
 
 /// Voxel spacing s(L) = 0.001 * 2^L meters (Spec §2.2).
 #[inline]
@@ -34,6 +53,12 @@ pub fn voxel_spacing_at_level(level: usize) -> f64 {
 #[inline]
 pub fn brick_size_at_level(level: usize) -> f64 {
     (BRICK_RES as f64) * voxel_spacing_at_level(level)
+}
+
+/// World-space width of one 8x8x8-brick macro-page (64 voxels) at level L.
+#[inline]
+pub fn page_size_at_level(level: usize) -> f64 {
+    (PAGE_SUB_DIM as f64) * brick_size_at_level(level)
 }
 
 /// Normalization half-range for bricks: ± half_brick_diagonal (Spec §4).
@@ -51,10 +76,10 @@ pub fn compute_pixel_angle(horizontal_fov: f32, viewport_width: u32, resolution_
     (2.0 * ((horizontal_fov as f64) * 0.5).tan()) / eff_w
 }
 
-/// Positive modulo for toroidal 32^3 clipmap indexing.
+/// Positive modulo for toroidal 64^3 macro-page clipmap indexing.
 #[inline]
 pub fn toroidal_mod(coord: i64) -> usize {
-    coord.rem_euclid(GRID_DIM as i64) as usize
+    coord.rem_euclid(PAGE_GRID_DIM as i64) as usize
 }
 
 #[inline]
@@ -69,9 +94,9 @@ pub fn brick_index_to_atlas_origin(brick_index: u32) -> [u32; 3] {
 pub struct ReclaimTask {
     pub level: u32,
     pub full_clear: bool,
-    pub x_mask: u32,
-    pub y_mask: u32,
-    pub z_mask: u32,
+    pub x_mask: u64,
+    pub y_mask: u64,
+    pub z_mask: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -79,7 +104,8 @@ pub struct LevelState {
     pub level: usize,
     pub voxel_spacing: f64,
     pub brick_size: f64,
-    pub origin_brick: [i64; 3],
+    pub page_size: f64,
+    pub origin_page: [i64; 3],
     pub initialized: bool,
     pub active_this_frame: bool,
 }
@@ -90,7 +116,8 @@ impl LevelState {
             level,
             voxel_spacing: voxel_spacing_at_level(level),
             brick_size: brick_size_at_level(level),
-            origin_brick: [0, 0, 0],
+            page_size: page_size_at_level(level),
+            origin_page: [0, 0, 0],
             initialized: false,
             active_this_frame: false,
         }
@@ -117,8 +144,9 @@ impl ClipmapUpdateOutput {
     }
 }
 
-/// Manages 54 clipmap toroidal origins and occupancy bitmask on the CPU while delegating
-/// cell classification, brick allocation, reclamation, and baking 100% to GPU compute shaders.
+/// Manages 54 clipmap frustum-shifted toroidal macro-page origins and the occupancy bitmask on CPU
+/// while delegating page classification, sparse L2 sub-page allocation, ray-guided brick streaming,
+/// 2-stage reclamation, and 8x8x8 baking 100% to GPU compute shaders.
 pub struct ClipmapManager {
     pub levels: Vec<LevelState>,
     pub occupancy_mask: u64,
@@ -196,7 +224,7 @@ impl ClipmapManager {
         for lvl in &mut self.levels {
             lvl.initialized = false;
             lvl.active_this_frame = false;
-            lvl.origin_brick = [0, 0, 0];
+            lvl.origin_page = [0, 0, 0];
         }
         self.occupancy_mask = 0;
         self.gpu_used_bricks = 0;
@@ -207,11 +235,12 @@ impl ClipmapManager {
         self.pending_full_clear = true;
     }
 
-    /// Updates all 54 clipmap toroidal origins, schedules GPU slice reclamation for scrolled/deactivated
-    /// levels, and refreshes the 64-bit occupancy bitmask. Cell SDF classification & brick allocation run on GPU.
+    /// Updates all 54 frustum-shifted toroidal macro-page origins, schedules 2-stage GPU reclamation
+    /// for scrolled/deactivated levels, and refreshes the 64-bit occupancy bitmask.
     pub fn update(
         &mut self,
         camera_pos: Vec3,
+        cam_forward: Vec3,
         horizontal_fov: f32,
         viewport_width: u32,
         resolution_scale: f32,
@@ -219,6 +248,7 @@ impl ClipmapManager {
     ) -> ClipmapUpdateOutput {
         self.update_internal(
             camera_pos,
+            cam_forward,
             horizontal_fov,
             viewport_width,
             resolution_scale,
@@ -231,6 +261,7 @@ impl ClipmapManager {
     pub fn update_with_forced_level(
         &mut self,
         camera_pos: Vec3,
+        cam_forward: Vec3,
         horizontal_fov: f32,
         viewport_width: u32,
         resolution_scale: f32,
@@ -239,6 +270,7 @@ impl ClipmapManager {
     ) -> ClipmapUpdateOutput {
         self.update_internal(
             camera_pos,
+            cam_forward,
             horizontal_fov,
             viewport_width,
             resolution_scale,
@@ -247,9 +279,11 @@ impl ClipmapManager {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn update_internal(
         &mut self,
         camera_pos: Vec3,
+        cam_forward: Vec3,
         horizontal_fov: f32,
         viewport_width: u32,
         resolution_scale: f32,
@@ -261,14 +295,14 @@ impl ClipmapManager {
         let clear_all_pointers = self.pending_full_clear;
         self.pending_full_clear = false;
 
-        let mut reclaim_tasks = Vec::with_capacity(16);
+        let mut reclaim_tasks = Vec::with_capacity(24);
         let mut dirty_levels_mask: u64 = 0;
 
         #[cfg(feature = "debug_vis")]
         let t0_classify = now_ms();
 
         // Exact f64 distance from camera to nearest surface: by SDF Lipschitz property,
-        // any clipmap box with half_diag < cam_surf_dist cannot cross a surface.
+        // any clipmap box whose farthest corner < cam_surf_dist cannot cross a surface.
         let cam_surf_dist = evaluate_solar_system_sdf(camera_pos, system, 0.001)
             .distance
             .abs();
@@ -294,15 +328,31 @@ impl ClipmapManager {
             });
         }
 
-        // 1. Classify which of the 54 levels intersect a non-subpixel body terrain shell at pixel-matched LOD
+        // Normalize cam_forward defensively so shift distance is always exact
+        let fwd_len = v3_len(cam_forward);
+        let fwd = if fwd_len > 1e-6 {
+            [
+                cam_forward[0] / fwd_len,
+                cam_forward[1] / fwd_len,
+                cam_forward[2] / fwd_len,
+            ]
+        } else {
+            [0.0, 0.0, -1.0]
+        };
+
+        // 1. Classify which of the 54 levels intersect a non-subpixel body terrain shell at
+        //    exact <= 1 px/sample (step_7(L) = 8/7 * s(L) <= t * pixel_angle).
         let mut active_levels: Vec<u32> = Vec::with_capacity(MAX_ACTIVE_LEVELS);
         for l in 0..CLIPMAP_LEVELS {
             let s_l = self.levels[l].voxel_spacing;
             let b_l = self.levels[l].brick_size;
-            let grid_half_diag = 16.0 * b_l * 3.0_f64.sqrt();
+            let p_l = self.levels[l].page_size;
+            // Farthest corner of a frustum-shifted 64^3 macro-page box (+18 pages forward, +-32 pages):
+            // sqrt(50^2 + 32^2 + 32^2) = 67.44 pages = 4,316 voxels.
+            let grid_max_reach = 67.5 * p_l;
 
             let mut needed = forced_level >= 0 && l == forced_level as usize;
-            if !needed && grid_half_diag >= cam_surf_dist * 0.85 {
+            if !needed && grid_max_reach >= cam_surf_dist * 0.85 {
                 for b in &bodies {
                     let angular_diam = (2.0 * b.radius) / b.cam_dist.max(1.0);
                     if angular_diam < 0.5 * self.pixel_angle {
@@ -312,12 +362,14 @@ impl ClipmapManager {
                         continue;
                     }
                     let shell_dist = (b.cam_dist - b.radius).abs();
-                    if shell_dist > grid_half_diag + b.max_h * 1.5 {
+                    if shell_dist > grid_max_reach + b.max_h * 1.5 {
                         continue;
                     }
                     let d_near = (b.cam_dist - b.radius - b.max_h).max(cam_surf_dist);
-                    let min_useful_s = (d_near * self.pixel_angle * 0.45).max(0.001);
-                    if s_l >= min_useful_s * 0.5 && active_levels.len() < MAX_ACTIVE_LEVELS {
+                    // Spec v0.3 §2.4: target_s = max(0.001, t * pixel_angle * 0.875)
+                    // Floor level at d_near has s_l in (0.5 * target_s, target_s].
+                    let target_s_near = (d_near * self.pixel_angle * 0.875).max(0.001);
+                    if s_l >= target_s_near * 0.5 && active_levels.len() < MAX_ACTIVE_LEVELS {
                         needed = true;
                         break;
                     }
@@ -332,9 +384,9 @@ impl ClipmapManager {
                     reclaim_tasks.push(ReclaimTask {
                         level: l as u32,
                         full_clear: true,
-                        x_mask: 0xFFFF_FFFF,
-                        y_mask: 0xFFFF_FFFF,
-                        z_mask: 0xFFFF_FFFF,
+                        x_mask: u64::MAX,
+                        y_mask: u64::MAX,
+                        z_mask: u64::MAX,
                     });
                 }
                 self.levels[l].initialized = false;
@@ -344,24 +396,41 @@ impl ClipmapManager {
         #[cfg(feature = "debug_vis")]
         let t1_scroll = now_ms();
 
-        // 2. Scroll toroidal origins for active levels & emit GPU slice reclamation bitmasks
+        // 2. Scroll frustum-shifted toroidal macro-page origins for active levels & emit 64-bit GPU reclaim masks
+        let half_pages = (PAGE_GRID_DIM as i64) / 2; // 32
         for &l_u32 in &active_levels {
             let l = l_u32 as usize;
-            let b_l = self.levels[l].brick_size;
-            let new_origin = [
-                (camera_pos[0] / b_l).floor() as i64 - (GRID_DIM as i64 / 2),
-                (camera_pos[1] / b_l).floor() as i64 - (GRID_DIM as i64 / 2),
-                (camera_pos[2] / b_l).floor() as i64 - (GRID_DIM as i64 / 2),
+            let p_l = self.levels[l].page_size;
+            let shift_m = FRUSTUM_SHIFT_PAGES * p_l;
+
+            let target_center_page = [
+                (camera_pos[0] + fwd[0] * shift_m) / p_l,
+                (camera_pos[1] + fwd[1] * shift_m) / p_l,
+                (camera_pos[2] + fwd[2] * shift_m) / p_l,
             ];
 
             if !self.levels[l].initialized {
-                self.levels[l].origin_brick = new_origin;
+                let new_origin = [
+                    target_center_page[0].floor() as i64 - half_pages,
+                    target_center_page[1].floor() as i64 - half_pages,
+                    target_center_page[2].floor() as i64 - half_pages,
+                ];
+                self.levels[l].origin_page = new_origin;
                 self.levels[l].initialized = true;
                 dirty_levels_mask |= 1u64 << l;
                 continue;
             }
 
-            let old_origin = self.levels[l].origin_brick;
+            let old_origin = self.levels[l].origin_page;
+            // Apply 0.85-page deadzone hysteresis so slight mouse look jitter never thrashes macro-pages
+            let mut new_origin = old_origin;
+            for a in 0..3 {
+                let cur_center = (old_origin[a] + half_pages) as f64;
+                if (target_center_page[a] - cur_center).abs() >= 0.85 {
+                    new_origin[a] = target_center_page[a].floor() as i64 - half_pages;
+                }
+            }
+
             let dx = new_origin[0] - old_origin[0];
             let dy = new_origin[1] - old_origin[1];
             let dz = new_origin[2] - old_origin[2];
@@ -370,40 +439,40 @@ impl ClipmapManager {
                 continue;
             }
 
-            if dx.abs() >= GRID_DIM as i64
-                || dy.abs() >= GRID_DIM as i64
-                || dz.abs() >= GRID_DIM as i64
+            if dx.abs() >= PAGE_GRID_DIM as i64
+                || dy.abs() >= PAGE_GRID_DIM as i64
+                || dz.abs() >= PAGE_GRID_DIM as i64
             {
                 if !clear_all_pointers {
                     reclaim_tasks.push(ReclaimTask {
                         level: l_u32,
                         full_clear: true,
-                        x_mask: 0xFFFF_FFFF,
-                        y_mask: 0xFFFF_FFFF,
-                        z_mask: 0xFFFF_FFFF,
+                        x_mask: u64::MAX,
+                        y_mask: u64::MAX,
+                        z_mask: u64::MAX,
                     });
                 }
-                self.levels[l].origin_brick = new_origin;
+                self.levels[l].origin_page = new_origin;
                 dirty_levels_mask |= 1u64 << l;
                 continue;
             }
 
-            // Compute exact 32-bit toroidal masks of scrolled-out X/Y/Z slices for GPU reclamation
-            let mut x_mask = 0u32;
-            let mut y_mask = 0u32;
-            let mut z_mask = 0u32;
-            for i in 0..GRID_DIM as i64 {
+            // Compute exact 64-bit toroidal masks of scrolled-out X/Y/Z macro-page slices for 2-stage GPU reclamation
+            let mut x_mask = 0u64;
+            let mut y_mask = 0u64;
+            let mut z_mask = 0u64;
+            for i in 0..PAGE_GRID_DIM as i64 {
                 let wx = old_origin[0] + i;
-                if wx < new_origin[0] || wx >= new_origin[0] + GRID_DIM as i64 {
-                    x_mask |= 1u32 << toroidal_mod(wx);
+                if wx < new_origin[0] || wx >= new_origin[0] + PAGE_GRID_DIM as i64 {
+                    x_mask |= 1u64 << toroidal_mod(wx);
                 }
                 let wy = old_origin[1] + i;
-                if wy < new_origin[1] || wy >= new_origin[1] + GRID_DIM as i64 {
-                    y_mask |= 1u32 << toroidal_mod(wy);
+                if wy < new_origin[1] || wy >= new_origin[1] + PAGE_GRID_DIM as i64 {
+                    y_mask |= 1u64 << toroidal_mod(wy);
                 }
                 let wz = old_origin[2] + i;
-                if wz < new_origin[2] || wz >= new_origin[2] + GRID_DIM as i64 {
-                    z_mask |= 1u32 << toroidal_mod(wz);
+                if wz < new_origin[2] || wz >= new_origin[2] + PAGE_GRID_DIM as i64 {
+                    z_mask |= 1u64 << toroidal_mod(wz);
                 }
             }
 
@@ -416,14 +485,14 @@ impl ClipmapManager {
                     z_mask,
                 });
             }
-            self.levels[l].origin_brick = new_origin;
+            self.levels[l].origin_page = new_origin;
             dirty_levels_mask |= 1u64 << l;
         }
 
         #[cfg(feature = "debug_vis")]
         let t2_bitmask = now_ms();
 
-        // 3. Refresh the 64-bit occupancy bitmask (all active levels are GPU-classified before raymarching!)
+        // 3. Refresh the 64-bit occupancy bitmask
         let mut mask = 0u64;
         for &l in &active_levels {
             mask |= 1u64 << l;
@@ -468,6 +537,7 @@ mod tests {
         assert!((voxel_spacing_at_level(10) - 1.024).abs() < 1e-9);
         assert!((voxel_spacing_at_level(23) - 8_388.608).abs() < 1e-6);
         assert!(voxel_spacing_at_level(53) > 8.9e12 && voxel_spacing_at_level(53) < 9.1e12);
+        assert!((page_size_at_level(0) - 0.064).abs() < 1e-12);
     }
 
     #[test]
@@ -476,10 +546,26 @@ mod tests {
         let spawn = planet_surface_spawn(&sys);
         let mut cm = ClipmapManager::new();
 
-        let out = cm.update(spawn.position, 75.0_f32.to_radians(), 1280, 0.75, &sys);
-        assert!(out.clear_all_pointers, "First update should initialize GPU buffers");
-        assert!(!out.active_levels.is_empty(), "Expected active clipmap levels near surface");
-        assert!(out.dirty_levels_mask != 0, "Expected dirty levels scheduled for GPU scan");
+        let out = cm.update(
+            spawn.position,
+            [0.0, 0.0, -1.0],
+            75.0_f32.to_radians(),
+            1280,
+            0.75,
+            &sys,
+        );
+        assert!(
+            out.clear_all_pointers,
+            "First update should initialize GPU buffers"
+        );
+        assert!(
+            !out.active_levels.is_empty(),
+            "Expected active clipmap levels near surface"
+        );
+        assert!(
+            out.dirty_levels_mask != 0,
+            "Expected dirty levels scheduled for GPU scan"
+        );
         assert!(cm.occupancy_mask != 0, "Expected non-zero occupancy bitmask");
 
         cm.reset_all();
@@ -500,11 +586,27 @@ mod tests {
         assert!((pa_small_screen - pa_default * 2.0).abs() < 1e-9);
         assert!((pa_high_res - pa_default * 0.5).abs() < 1e-9);
 
+        // Verify True <= 1 px/sample handover reach at 1920x1080 @ 1.0x, 75 deg FOV:
+        // t_handover(L) = 2 * s(L) / (0.875 * pixel_angle) < 3,200 * s(L) forward reach!
+        let pa_1080p = compute_pixel_angle(75.0_f32.to_radians(), 1920, 1.0);
+        let handover_voxels = 2.0 / (0.875 * pa_1080p);
+        assert!(
+            handover_voxels < 3200.0,
+            "Expected 1080p handover ({handover_voxels:.1} voxels) < 3200-voxel frustum-shifted reach"
+        );
+
         let sys = SolarSystem::generate(DEFAULT_SEED);
         let spawn = planet_surface_spawn(&sys);
         let mut cm = ClipmapManager::new();
         for _ in 0..4 {
-            cm.update(spawn.position, 35.0_f32.to_radians(), 1920, 0.5, &sys);
+            cm.update(
+                spawn.position,
+                [1.0, 0.0, 0.0],
+                35.0_f32.to_radians(),
+                1920,
+                0.5,
+                &sys,
+            );
         }
         assert!(
             cm.occupancy_mask.count_ones() >= 2,

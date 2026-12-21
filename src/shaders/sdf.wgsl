@@ -25,21 +25,23 @@ struct BodyGpu {
     basin_rough: vec4<f32>,      // rgb = basin color, w = roughness
     plain_albedo: vec4<f32>,     // rgb = plain color, w = albedo
     ridge_dist: vec4<f32>,       // rgb = ridge color, w = cam_dist
-    peak_pad: vec4<f32>,         // rgb = peak color
+    peak_pad: vec4<f32>,         // rgb = peak color, w = volcanism
     far_tint: vec4<f32>,         // rgb = conserved far tint, w = cam_macro_disp
     macro_grad_shell: vec4<f32>, // xyz = macro grad at cam, w = cam_net_shell (cam_shell - cam_macro_disp)
     ocean_params: vec4<f32>,     // x = ocean_level_m, y = ocean_frac, z = wetness, w = ice_frac
     biome_params: vec4<f32>,     // x = habitability, y = flora_density, z = dune_frac, w = cam_cont_signed
     ocean_col_arch: vec4<f32>,   // rgb = ocean/dry-bed color, w = archetype as f32
-    flora_col_pad: vec4<f32>,    // rgb = flora canopy/grass color
+    flora_col_pad: vec4<f32>,    // rgb = flora canopy/grass color, w = cloud_cover
     ice_col_pad: vec4<f32>,      // rgb = glacier/snow color, w = atmo_height_m
-    dune_col_pad: vec4<f32>,     // rgb = sand dune/beach color
+    dune_col_pad: vec4<f32>,     // rgb = sand dune/beach color, w = ring_tint_warmth
     atmo_col_dens: vec4<f32>,    // rgb = atmosphere scatter color, w = atmo_density (0 = airless)
+    ring_params: vec4<f32>,      // x = ring_inner_r, y = ring_outer_r, z = ring_density, w = crater_density
+    ring_axis_pad: vec4<f32>,    // xyz = ring plane unit normal, w = unused
 };
 
 struct LevelMeta {
-    rel_origin_voxel: vec4<f32>, // xyz = camera-relative (0,0,0) corner of 32^3 grid, w = s(L)
-    origin_mod: vec4<u32>,       // xyz = toroidal_mod(origin_brick), w = active_flag
+    rel_origin_voxel: vec4<f32>, // xyz = camera-relative (0,0,0) corner of 64^3 macro-page grid, w = s(L)
+    origin_mod: vec4<u32>,       // xyz = toroidal_mod(origin_page) in 0..63, w = active_flag
 };
 
 struct SurfaceMat {
@@ -58,32 +60,62 @@ struct MaterialPbr {
 };
 
 const MAX_PLANETS_GPU: u32 = 32u;
-const MATERIALS_PER_BODY: u32 = 32u;
+const MATERIALS_PER_BODY: u32 = 64u;
 
 fn body_material_base(kind: u32, idx: u32) -> u32 {
     return select(MAX_PLANETS_GPU + idx, idx, kind == 1u) * MATERIALS_PER_BODY;
 }
 
 const CLIPMAP_LEVELS: u32 = 54u;
-const GRID_DIM: u32 = 32u;
-const GRID_SLOTS_PER_LEVEL: u32 = 32768u;
+const PAGE_GRID_DIM: u32 = 64u;
+const PAGE_SLOTS_PER_LEVEL: u32 = 262144u; // 64^3
+const PAGE_SUB_DIM: u32 = 8u;
+const SUB_PAGE_SLOTS: u32 = 512u; // 8^3 bricks per macro-page
+const MAX_SUB_PAGES: u32 = 16384u; // 32 MB sparse L2 sub-page pool
 const BRICK_RES: u32 = 8u;
 const ATLAS_BRICKS_PER_AXIS: u32 = 32u;
 const ATLAS_BRICKS_Z: u32 = 128u;
 const ATLAS_MAX_BRICKS: u32 = ATLAS_BRICKS_PER_AXIS * ATLAS_BRICKS_PER_AXIS * ATLAS_BRICKS_Z;
 const ATLAS_TEXEL_DIM: f32 = 256.0;
 const ATLAS_TEXEL_DIM_Z: f32 = 1024.0;
-const MAX_BRICKS_PER_FRAME: u32 = 4096u;
+const MAX_BRICKS_PER_FRAME: u32 = 8192u;
+const MAX_DEMAND_PAGES: u32 = 1024u;
+const MAX_DEMAND_BRICKS: u32 = 8192u;
 const BRICK_NORM_RANGE_FACTOR: f32 = 4.0;
 
+// L1 Macro-Page Table states (64^3 per level)
+const GPU_PAGE_UNINIT: u32 = 0u;
+const GPU_PAGE_EMPTY: u32 = 1u;
+const GPU_PAGE_SOLID: u32 = 2u;
+const GPU_PAGE_SURFACE_UNALLOC: u32 = 3u;
+const GPU_PAGE_SUB_OFFSET: u32 = 4u;
+
+// L2 Sub-Page Brick Pointer states (8^3 per sub-page)
 const GPU_CELL_UNINIT: u32 = 0u;
 const GPU_CELL_EMPTY: u32 = 1u;
 const GPU_CELL_SOLID: u32 = 2u;
 const GPU_CELL_BRICK_OFFSET: u32 = 3u;
+const GPU_CELL_UNBAKED_FLAG: u32 = 0x80000000u;
+
+// Lock-free ray-guided demand buffer layout (46,088 u32s = ~184 KB)
+const DEMAND_PAGE_COUNT_IDX: u32 = 0u;
+const DEMAND_BRICK_COUNT_IDX: u32 = 1u;
+const DEMAND_PAGE_DEDUP_OFF: u32 = 8u;       // 4096 slots (mask 4095u)
+const DEMAND_PAGE_DEDUP_MASK: u32 = 4095u;
+const DEMAND_PAGE_LIST_OFF: u32 = 4104u;     // 1024 entries
+const DEMAND_BRICK_DEDUP_OFF: u32 = 5128u;   // 32768 slots (mask 32767u)
+const DEMAND_BRICK_DEDUP_MASK: u32 = 32767u;
+const DEMAND_BRICK_LIST_OFF: u32 = 37896u;   // 8192 entries
 
 // Dynamic pixel-driven activation: begins BEFORE 1 px can see `max_span` (0.25..1.25 px).
 fn pixel_layer_weight(max_span: f32, pixel_size: f32) -> f32 {
     return smoothstep(0.25 * pixel_size, 1.25 * pixel_size, max_span);
+}
+
+// Strict Nyquist feature-width gate (ProcGen_spec §3): prevents thin 3D features
+// (branches, leaves, blades) from aliasing into disconnected voxel dust in coarse bricks.
+fn nyquist_weight(feature_w: f32, voxel_spacing: f32) -> f32 {
+    return smoothstep(1.35 * voxel_spacing, 2.40 * voxel_spacing, feature_w);
 }
 
 // --- Deterministic 32-bit Integer Hash (matches src/solar_system.rs) ---
@@ -290,7 +322,81 @@ fn eval_macro_layers_gpu(body: BodyGpu, p: vec3<f32>, voxel_spacing: f32) -> vec
     return vec2<f32>(total, cont_signed);
 }
 
-// --- Compact 12-Iteration Meso + Fine Loop (Layers 8..11 + Layer 21 Sand Grains) ---
+// --- Multi-Scale Deterministic Impact Crater Field (4096m, 512m, 64m cells; matches CPU solar_system.rs) ---
+fn eval_crater_field_gpu(body: BodyGpu, p: vec3<f32>, voxel_spacing: f32) -> f32 {
+    let crater_dens = body.ring_params.w;
+    if (crater_dens <= 0.02) {
+        return 0.0;
+    }
+    let max_h = body.cam_frac_1m.w;
+    let seed = body.meta_u32.x;
+    let use_split = body.ridge_dist.w < 1.5e9;
+    let cam_cell = body.cam_cell_1m.xyz;
+    let cam_frac_p = body.cam_frac_1m.xyz + p;
+    let local_macro = p - body.rel_pos_radius.xyz;
+
+    let c_spans = array<f32, 3>(10000.0, 1400.0, 180.0);
+    let c_shifts = array<u32, 3>(12u, 9u, 6u);
+    let c_inv = array<f32, 3>(1.0 / 4096.0, 1.0 / 512.0, 1.0 / 64.0);
+    let c_depths = array<f32, 3>(
+        min(max_h * 0.065, 380.0),
+        min(max_h * 0.012, 52.0),
+        6.5,
+    );
+    let thresh = 1.0 - min(0.52 * crater_dens, 0.68);
+    var total_c: f32 = 0.0;
+
+    for (var ci: u32 = 0u; ci < 3u; ci = ci + 1u) {
+        let wc = pixel_layer_weight(c_spans[ci], voxel_spacing);
+        if (wc <= 0.0001) {
+            continue;
+        }
+        var cid: vec3<i32>;
+        var frac_in_cell: vec3<f32>;
+        if (use_split) {
+            let sh = c_shifts[ci];
+            let mask = (1i << sh) - 1i;
+            let q = vec3<i32>(cam_cell.x >> sh, cam_cell.y >> sh, cam_cell.z >> sh);
+            let r = vec3<i32>(cam_cell.x & mask, cam_cell.y & mask, cam_cell.z & mask);
+            let sc = (vec3<f32>(r) + cam_frac_p) * c_inv[ci];
+            let fl = floor(sc);
+            cid = q + vec3<i32>(fl);
+            frac_in_cell = sc - fl;
+        } else {
+            let sc = local_macro * c_inv[ci];
+            let fl = floor(sc);
+            cid = vec3<i32>(fl);
+            frac_in_cell = sc - fl;
+        }
+
+        let cseed = seed + 3100u + ci * 211u;
+        let h = hash3(cid.x, cid.y, cid.z, cseed);
+        if (h > thresh) {
+            let jx = (hash3(cid.x, cid.y, cid.z, cseed + 13u) - 0.5) * 0.36;
+            let jy = (hash3(cid.x, cid.y, cid.z, cseed + 29u) - 0.5) * 0.36;
+            let jz = (hash3(cid.x, cid.y, cid.z, cseed + 47u) - 0.5) * 0.36;
+            let dvec = frac_in_cell - (vec3<f32>(0.5) + vec3<f32>(jx, jy, jz));
+            let dist = length(dvec);
+            let rad = 0.22 + 0.15 * ((h - thresh) / max(1.0 - thresh, 0.01));
+            let u = dist / rad;
+            if (u < 1.35) {
+                let bowl = select(0.0, (u * u - 1.0) * 0.92, u < 1.0);
+                let rim_t = (u - 1.0) * 4.8;
+                let rim = exp(-(rim_t * rim_t)) * 0.28;
+                var peak: f32 = 0.0;
+                if (ci < 2u && u < 0.35) {
+                    let pt = 1.0 - u / 0.35;
+                    peak = pt * pt * 0.30;
+                }
+                let fade_edge = smoothstep(1.35, 1.08, u);
+                total_c = total_c + (bowl + rim + peak) * fade_edge * c_depths[ci] * wc;
+            }
+        }
+    }
+    return total_c;
+}
+
+// --- Compact 12-Iteration Meso + Fine Loop (Layers 8..11 + Craters + Canyon Terraces + Sand Ripples/Grains) ---
 // Single `value_noise_split` call site keeps register usage tiny and matches CPU bit-for-bit!
 fn evaluate_body_fine_octaves(
     body: BodyGpu,
@@ -300,11 +406,14 @@ fn evaluate_body_fine_octaves(
     voxel_spacing: f32,
 ) -> f32 {
     let max_h = body.cam_frac_1m.w;
-    if (abs(d_after_macro) > max_h * 0.22 + 24.0) {
+    if (abs(d_after_macro) > max_h * 0.28 + 32.0) {
         return 0.0;
     }
 
     let seed = body.meta_u32.x;
+    let arch = body.meta_u32.w;
+    let is_arid = arch == 1u;
+    let is_glacial = arch == 3u;
     let rough_boost = 0.75 + body.basin_rough.w * 0.55;
     let dune_frac = body.biome_params.z;
     let local_macro = p - body.rel_pos_radius.xyz;
@@ -312,14 +421,18 @@ fn evaluate_body_fine_octaves(
     let cam_frac_p = body.cam_frac_1m.xyz + p;
     let use_split = body.ridge_dist.w < 1.5e9;
     let land_mask = smoothstep(-0.04, 0.12, cont_signed);
-    let grain_boost = 0.7 + 0.8 * dune_frac;
+    let grain_boost = 0.7 + 0.9 * dune_frac;
 
-    // 12 exact power-of-two octaves: 16384m (Lakes), 4096m (Glaciers/Valleys), 1024m & 256m (Mountains),
-    // 64m & 16m (Hills & Sand Dunes), 4m, 1m, 0.25m, 0.0625m, 0.015625m, 0.00390625m (Coarse Sand Grains)
+    // 12 exact power-of-two octaves: 16384m (Lakes), 4096m (Glaciers/Valleys), 1024m & 256m (Mountains/Mesas/Crevasses),
+    // 64m & 16m (Hills & Knife-Edge Sand Dunes), 4m, 1m, 0.25m (Sand Ripples), 0.0625m, 0.015625m, 0.00390625m (Sand Grains)
     let spans = array<f32, 12>(50000.0, 20000.0, 5000.0, 1200.0, 120.0, 35.0, 8.8, 2.2, 0.55, 0.14, 0.035, 0.0085);
     let fine_amps = array<f32, 6>(0.22, 0.065, 0.018, 0.0048, 0.0014, 0.00045);
 
     var fine: f32 = 0.0;
+    if (body.ring_params.w > 0.02) {
+        fine = eval_crater_field_gpu(body, p, voxel_spacing);
+    }
+
     var wl: f32 = 16384.0;
     var inv_wl: f32 = 1.0 / 16384.0;
 
@@ -332,7 +445,6 @@ fn evaluate_body_fine_octaves(
             break;
         }
 
-        // Compute amplitude for early distance culling (matches CPU solar_system.rs bit-for-bit!)
         var amp: f32;
         if (i == 0u) {
             amp = max_h * 0.075 * land_mask;
@@ -345,7 +457,7 @@ fn evaluate_body_fine_octaves(
         } else if (i == 4u) {
             amp = min(max_h * 0.00032, 5.5) * rough_boost;
         } else if (i == 5u) {
-            amp = clamp(max_h * 0.00012, 0.30, 1.35);
+            amp = clamp(max_h * 0.00014, 0.35, 1.85);
         } else {
             let fi = i - 6u;
             amp = fine_amps[fi] * select(rough_boost, grain_boost, fi >= 4u);
@@ -356,7 +468,7 @@ fn evaluate_body_fine_octaves(
             inv_wl = inv_wl * 4.0;
             continue;
         }
-        if (i > 0u && abs(d_after_macro - fine) > amp * 4.2 + 0.004) {
+        if (i > 0u && abs(d_after_macro - fine) > amp * 4.5 + 0.005) {
             break;
         }
 
@@ -383,15 +495,41 @@ fn evaluate_body_fine_octaves(
             delta = -smoothstep(-0.42, -0.78, n) * amp;
         } else if (i == 1u) {
             delta = (sqrt(n * n + 0.02) - 0.55) * amp;
-        } else if (i == 2u || i == 3u) {
-            delta = smooth_ridge(n) * amp;
+        } else if (i == 2u) {
+            var h1024 = smooth_ridge(n);
+            if (is_arid) {
+                // Stratified stepped canyon mesas & sedimentary benches
+                let s = h1024 * 4.0;
+                let terraced = (floor(s) + smoothstep(0.18, 0.82, s - floor(s))) * 0.25;
+                h1024 = h1024 * 0.35 + terraced * 0.65;
+            }
+            delta = h1024 * amp;
+        } else if (i == 3u) {
+            var h256 = smooth_ridge(n);
+            if (is_arid) {
+                let s = h256 * 3.0;
+                let terraced = (floor(s) + smoothstep(0.20, 0.80, s - floor(s))) * (1.0 / 3.0);
+                h256 = h256 * 0.40 + terraced * 0.60;
+            } else if (is_glacial) {
+                // Sharp glacial crevasse cracks
+                let crev = -smoothstep(0.08, 0.0, abs(n)) * 0.85;
+                h256 = h256 * 0.55 + crev;
+            }
+            delta = h256 * amp;
         } else if (i == 5u) {
-            // Exact integer-periodic 16m wind-dune phase (matches CPU `local_pos[0] + local_pos[2]` with 0 seam!)
+            // Exact integer-periodic 16m sharp knife-edge wind-sculpted barchan/star dunes (matches CPU!)
             let rx = f32(cam_cell.x & 15) + cam_frac_p.x;
             let rz = f32(cam_cell.z & 15) + cam_frac_p.z;
-            let phase = (rx + rz) * (6.2831853 / 16.0) + n * 2.2;
-            let dune_wave = sin(phase) + 0.32 * sin(2.0 * phase - 0.6);
-            delta = (n * 0.45 + dune_wave * 0.55 * clamp(dune_frac, 0.05, 1.0)) * amp;
+            let phase = (rx + rz) * (6.2831853 / 16.0) + n * 2.4;
+            let s_p = sin(phase + 0.38 * sin(phase));
+            let knife_dune = (1.0 - sqrt(s_p * s_p + 0.03)) * 1.65 - 0.65;
+            delta = (n * 0.38 + knife_dune * 0.62 * clamp(dune_frac, 0.05, 1.0)) * amp;
+        } else if (i == 8u && dune_frac > 0.25) {
+            // 25 cm wind-blown sand ripples
+            let rx = f32(cam_cell.x & 3) + cam_frac_p.x;
+            let rz = f32(cam_cell.z & 3) + cam_frac_p.z;
+            let r_phase = (rx * 0.8 + rz * 0.6) * (6.2831853 * 4.0) + n * 1.4;
+            delta = (n * 0.60 + sin(r_phase) * 0.40 * dune_frac) * amp;
         }
         fine = fine + delta * w;
 
@@ -508,10 +646,21 @@ fn sd_taper_capsule(p: vec3<f32>, a: vec3<f32>, b: vec3<f32>, ra: f32, rb: f32) 
     return length(pa - ba * h) - mix(ra, rb, h);
 }
 
-// Evaluates all 100% procedural SDF prop layers (Layers 12..20 + hierarchical tree branches):
-//   1.0 = Tree Trunk, 2.0 = Tree Branch, 3.0 = Tree Canopy, 4.0 = Boulder, 5.0 = Bush/Shrub,
-//   6.0 = Cobble/Large Rock, 7.0 = Pinecone/Fruit/Leaf, 8.0 = Pebble/Acorn/Nut,
-//   9.0 = Natural Pellet, 10.0 = Grass Blade, 11.0 = Gravel/Tiny Stone.
+/// 3D gyroid-like porous foliage leaf-cluster carving noise (breaks smooth spheres into airy, ragged leaves).
+fn leaf_cluster_carve(p: vec3<f32>, phase: f32) -> f32 {
+    let q = p * 3.4 + vec3<f32>(phase * 7.1, phase * 3.7, phase * 11.3);
+    let g1 = dot(sin(q), cos(q.yzx));
+    let q2 = p * 7.8 - vec3<f32>(phase * 5.3, phase * 9.1, phase * 2.9);
+    let g2 = dot(sin(q2), cos(q2.zxy));
+    return g1 * 0.22 + g2 * 0.09;
+}
+
+/// Evaluates all 100% procedural hierarchical SDF prop layers (Layers 12..20 + multi-species realistic trees):
+///   1.0 = Oak Trunk, 2.0 = Oak Branch, 3.0 = Oak Porous Canopy, 4.0 = Angular Boulder, 5.0 = Fern/Shrub,
+///   6.0 = Angular Cobble, 7.0 = Fallen Leaf/Pinecone, 8.0 = Pebble/Acorn, 9.0 = Forest Humus Pellet,
+///   10.0 = Grass Tussock, 11.0 = Gravel/Grit, 12.0 = Conifer Bark, 13.0 = Conifer Tiered Needles,
+///   14.0 = Acacia Bark, 15.0 = Acacia Umbrella Canopy, 16.0 = Desert Columnar Cactus,
+///   17.0 = Fallen Mossy Nurse Log, 18.0 = Wild Forest Mushroom.
 fn evaluate_body_props_ex(
     body: BodyGpu,
     p: vec3<f32>,
@@ -526,166 +675,416 @@ fn evaluate_body_props_ex(
     }
     let ocean_lvl = body.ocean_params.x;
     let wetness = body.ocean_params.z;
-    if (voxel_spacing > 6.5 || base_sdf > 10.5 || base_sdf < -0.6 || body.ridge_dist.w > 1.5e9) {
+    // Allow Tier 1 coarse canopy envelopes up to s(L) = 8.5 m (Nyquist-gated per feature width)
+    if (voxel_spacing > 8.5 || base_sdf > 11.5 || base_sdf < -0.6 || body.ridge_dist.w > 1.5e9) {
         return vec3<f32>(base_sdf, 0.0, 0.0);
     }
-    if (wetness > 0.5 && d_sphere < ocean_lvl + 2.0) {
+    if (wetness > 0.5 && d_sphere < ocean_lvl + 1.8) {
         return vec3<f32>(base_sdf, 0.0, 0.0);
     }
 
     let up_dir = body.radial_up_shell.xyz;
     let face = dominant_face_u32(up_dir);
     let cam_uv = tangent_axes_i32(body.cam_cell_1m.xyz, face);
-    // Project p straight down along radial_up onto the ground plane so ALL trees, grass blades, and boulders
-    // stand 100% vertically upright along radial_up at every latitude/longitude (zero sideways logs or 45-deg tilt!)
-    let p_proj = p - up_dir * clamp(base_sdf, -0.35, 9.0);
+    let p_proj = p - up_dir * clamp(base_sdf, -0.35, 10.0);
     let frac_uv = tangent_axes_f32(body.cam_frac_1m.xyz + p_proj, face);
     let seed = body.meta_u32.x;
+    let arch = body.meta_u32.w;
     let max_h = max(body.cam_frac_1m.w, 1.0);
     let alt_frac = clamp((d_sphere - ocean_lvl) / max_h, 0.0, 1.0);
     let lat = abs(up_dir.y);
 
-    // Nested Level 3 & Level 4 cluster fields drive organic grouping (tree groves, rock scree piles, grassy meadows)
+    // Nested Level 3 (64m grove/species cluster) & Level 4 (8m micro-cluster) fields
     let sub_n = value_noise_pow2_ge1(body.cam_cell_1m.xyz, body.cam_frac_1m.xyz + p_proj, 6u, 1.0 / 64.0, seed + 809u);
+    let species_n = value_noise_pow2_ge1(body.cam_cell_1m.xyz, body.cam_frac_1m.xyz + p_proj, 8u, 1.0 / 256.0, seed + 1237u);
     let micro_cl = value_noise_pow2_ge1(body.cam_cell_1m.xyz, body.cam_frac_1m.xyz + p_proj, 3u, 0.125, seed + 907u);
-    let grove_cluster = smoothstep(-0.10, 0.52, sub_n);
+    let grove_cluster = smoothstep(-0.14, 0.48, sub_n);
     let stone_cluster = smoothstep(-0.08, 0.56, micro_cl * 0.70 - sub_n * 0.30);
 
-    // Temperate latitudes stay lush & ice-free on Habitable worlds; polar/alpine caps suppress flora smoothly
+    // Parent climate inheritance: latitude + altitude + ice cap suppress flora smoothly
     let ice_line = 0.94 - body.ocean_params.w * 0.62;
     let ice_suppress = 1.0 - smoothstep(ice_line - 0.10, ice_line + 0.08, lat + alt_frac * 0.52);
-    let flora_local = body.biome_params.y * ice_suppress * (1.0 - smoothstep(0.42, 0.66, alt_frac)) * (0.30 + 0.88 * grove_cluster);
+    let flora_local = body.biome_params.y * ice_suppress * (1.0 - smoothstep(0.42, 0.66, alt_frac)) * (0.28 + 0.92 * grove_cluster);
     let meadow_local = body.biome_params.y * ice_suppress * (1.0 - smoothstep(0.44, 0.68, alt_frac)) * (0.55 + 0.45 * (1.0 - stone_cluster));
-    let rock_factor = clamp((1.0 - body.biome_params.x * 0.45 + alt_frac * 0.45) * (0.12 + 1.25 * stone_cluster), 0.05, 1.0);
+    let rock_factor = clamp((1.0 - body.biome_params.x * 0.42 + alt_frac * 0.48) * (0.14 + 1.25 * stone_cluster), 0.05, 1.0);
 
     var d = base_sdf;
     var prop_id: f32 = 0.0;
     var prop_var: f32 = 0.0;
 
-    // --- Layer 12 + 12b: Trees & Closer Hierarchical Branches (16m cell, visible woody limbs & leafy crowns) ---
-    let w_tree = smoothstep(6.0, 1.5, voxel_spacing);
-    if (w_tree > 0.005 && flora_local > 0.10 && base_sdf < 10.2 && base_sdf > -0.45) {
+    // --- Layer 12: Nyquist-Gated Multi-Species Hierarchical Trees ---
+    // Tier 1 Coarse (s >= 0.75 m): fast volume-preserving canopy envelope (no thin branches or porous carving).
+    // Tier 2 Meso (0.18 <= s < 0.75 m): trunk + primary limbs + multi-lobe silhouette emerge inside parent envelope.
+    // Tier 3 Fine (s < 0.18 m): secondary twigs, porous leaf-cluster carving, and bark furrows activate cleanly.
+    let w_tree_macro = nyquist_weight(7.2, voxel_spacing);
+    let cactus_world = (arch == 1u || body.biome_params.z > 0.52) && body.ocean_params.w < 0.35;
+    if (w_tree_macro > 0.005 && (flora_local > 0.10 || cactus_world) && base_sdf < 11.0 && base_sdf > -0.45) {
         let pc = prop_cell_2d_ge1(cam_uv, frac_uv, 4u, 16.0, 0.0625);
-        let edge_fade = smoothstep(7.9, 5.8, max(abs(pc.duv.x), abs(pc.duv.y)));
+        let edge_fade = smoothstep(7.9, 5.7, max(abs(pc.duv.x), abs(pc.duv.y)));
         if (edge_fade > 0.001) {
             let h = hash2(pc.id.x, pc.id.y, seed + 1777u);
-            let thresh = 1.0 - clamp(0.56 * flora_local, 0.0, 0.74);
+            let is_cactus_zone = cactus_world && flora_local < 0.18;
+            let eff_dens = select(clamp(0.58 * flora_local, 0.0, 0.76), 0.24, is_cactus_zone);
+            let thresh = 1.0 - eff_dens;
             if (h > thresh) {
-                // Keep jitter (<=1.8m) + branch/canopy reach (<=3.5m) = 5.3m < 5.8m inner edge_fade!
-                let jx = (hash2(pc.id.x, pc.id.y, seed + 1789u) - 0.5) * 3.6;
-                let jy = (hash2(pc.id.x, pc.id.y, seed + 1801u) - 0.5) * 3.6;
+                let jx = (hash2(pc.id.x, pc.id.y, seed + 1789u) - 0.5) * 3.8;
+                let jy = (hash2(pc.id.x, pc.id.y, seed + 1801u) - 0.5) * 3.8;
                 let off = pc.duv - vec2<f32>(jx, jy);
                 let size_v = clamp((h - thresh) / max(1.0 - thresh, 0.01), 0.0, 1.0);
-                let s_w = w_tree * edge_fade;
-
-                let trunk_h = (3.6 + size_v * 2.0) * w_tree;
-                let trunk_r = (0.28 + size_v * 0.16) * w_tree;
-                let lean_x = (hash2(pc.id.x, pc.id.y, seed + 1811u) - 0.5) * 0.42 * w_tree;
-                let lean_z = (hash2(pc.id.x, pc.id.y, seed + 1823u) - 0.5) * 0.42 * w_tree;
                 let tp = vec3<f32>(off.x, base_sdf, off.y);
-                let trunk_top = vec3<f32>(lean_x, trunk_h, lean_z);
 
-                // Gently flared root collar + tapering furrowed wooden trunk
-                let flare = (1.0 - smoothstep(0.0, 0.85, base_sdf)) * trunk_r * 0.48;
-                let bark_groove = 0.025 * trunk_r * sin(atan2(off.y, off.x) * 7.0 + base_sdf * 2.5);
-                let d_trunk = (sd_taper_capsule(tp, vec3<f32>(0.0, -0.15, 0.0), trunk_top, trunk_r + flare, trunk_r * 0.42) + bark_groove) * 0.78;
-
-                // Closer hierarchical child generation: 4 visible primary radiating limbs + secondary forks!
-                let w_branch = pixel_layer_weight(2.2, voxel_spacing) * w_tree;
-                var d_branch: f32 = 1e9;
-                // Upper central crown elevated cleanly above the branch forks
-                let crown_r = (1.10 + size_v * 0.65) * w_tree;
-                let crown_c = trunk_top + vec3<f32>(0.0, crown_r * 0.95, 0.0);
-                let c_rel = tp - crown_c;
-                let bump = 0.18 * crown_r * (sin(c_rel.x * 3.1 + h * 19.0) * cos(c_rel.z * 3.1 + c_rel.y * 2.6));
-                var d_canopy = (length(vec3<f32>(c_rel.x, c_rel.y * 1.22, c_rel.z)) - crown_r + bump) * 0.78;
-
-                if (w_branch > 0.01 || base_sdf > trunk_h * 0.36) {
-                    let base_ang = h * 6.2831853;
-                    for (var bi: u32 = 0u; bi < 4u; bi = bi + 1u) {
-                        let fb = f32(bi);
-                        let frac_h = 0.42 + 0.13 * fb;
-                        let ang = base_ang + fb * 1.62 + 0.22 * sin(fb * 3.1 + h * 7.0);
-                        let dir_xz = vec2<f32>(cos(ang), sin(ang));
-                        let b_len = (1.45 + 0.72 * size_v) * (1.0 - 0.10 * fb) * w_tree;
-                        let b_rise = b_len * (0.46 + 0.16 * (fb % 2.0));
-                        let a_pt = trunk_top * frac_h;
-                        let b_tip = a_pt + vec3<f32>(dir_xz.x * b_len, b_rise, dir_xz.y * b_len);
-
-                        if (w_branch > 0.01) {
-                            let b_tip_s = mix(a_pt, b_tip, w_branch);
-                            let d_b = sd_taper_capsule(
-                                tp,
-                                a_pt,
-                                b_tip_s,
-                                trunk_r * 0.40 * w_branch,
-                                trunk_r * 0.11 * w_branch,
-                            ) * 0.78;
-                            d_branch = min(d_branch, d_b);
-
-                            // Forked secondary twig shooting upward/sideways from mid-limb at close range
-                            let mid_pt = mix(a_pt, b_tip_s, 0.56);
-                            let fork_ang = ang + select(-0.68, 0.68, (bi & 1u) == 0u);
-                            let fork_tip = mid_pt + vec3<f32>(cos(fork_ang) * b_len * 0.46, b_rise * 0.58, sin(fork_ang) * b_len * 0.46) * w_branch;
-                            let d_fork = sd_taper_capsule(
-                                tp,
-                                mid_pt,
-                                fork_tip,
-                                trunk_r * 0.22 * w_branch,
-                                trunk_r * 0.07 * w_branch,
-                            ) * 0.78;
-                            d_branch = min(d_branch, d_fork);
+                if (is_cactus_zone) {
+                    // --- Species D: Ribbed Desert Columnar Saguaro Cactus ---
+                    let c_r_full = 0.20 + size_v * 0.08;
+                    let w_cac = nyquist_weight(c_r_full * 2.4, voxel_spacing);
+                    if (w_cac > 0.005) {
+                        let s_w = w_cac * edge_fade;
+                        let c_h = (2.8 + size_v * 2.4) * w_cac;
+                        let c_r = c_r_full * w_cac;
+                        let w_rib = nyquist_weight(0.10, voxel_spacing);
+                        let ang_c = atan2(off.y, off.x);
+                        let rib = 0.022 * c_r * cos(ang_c * 10.0 + h * 6.0) * w_rib;
+                        var d_cac = (sd_taper_capsule(tp, vec3<f32>(0.0, -0.15, 0.0), vec3<f32>(0.0, c_h, 0.0), c_r * 1.05, c_r * 0.88) + rib) * 0.85;
+                        let w_arm = nyquist_weight(c_r_full * 1.35, voxel_spacing);
+                        if (w_arm > 0.01) {
+                            let arm_ang = h * 6.2831853;
+                            for (var ai: u32 = 0u; ai < 2u; ai = ai + 1u) {
+                                let fa = f32(ai);
+                                if (ai == 1u && size_v < 0.40) { break; }
+                                let aa = arm_ang + fa * 2.75;
+                                let ad = vec2<f32>(cos(aa), sin(aa));
+                                let a_y = c_h * (0.42 + 0.16 * fa);
+                                let elbow = vec3<f32>(ad.x * 0.65 * w_arm, a_y + 0.15 * w_arm, ad.y * 0.65 * w_arm);
+                                let tip = elbow + vec3<f32>(0.0, (0.95 + 0.55 * size_v) * w_arm, 0.0);
+                                let da1 = sd_taper_capsule(tp, vec3<f32>(0.0, a_y, 0.0), elbow, c_r * 0.68 * w_arm, c_r * 0.64 * w_arm);
+                                let da2 = sd_taper_capsule(tp, elbow, tip, c_r * 0.64 * w_arm, c_r * 0.58 * w_arm);
+                                d_cac = smin_poly(d_cac, min(da1, da2) * 0.85, 0.09 * w_cac);
+                            }
                         }
-
-                        // Multi-lobe leafy canopy cloud resting ABOVE each branch tip so bare limbs show underneath!
-                        let sub_r = (0.72 + 0.36 * size_v) * (0.86 + 0.14 * (fb % 2.0)) * w_tree;
-                        let sub_c = b_tip + vec3<f32>(dir_xz.x * 0.20, sub_r * 0.62, dir_xz.y * 0.20);
-                        let sr = tp - sub_c;
-                        let sbump = 0.18 * sub_r * (sin(sr.x * 3.8 + fb * 4.1) * cos(sr.z * 3.8 + sr.y * 3.1));
-                        let d_sub = (length(vec3<f32>(sr.x, sr.y * 1.24, sr.z)) - sub_r + sbump) * 0.78;
-                        d_canopy = smin_poly(d_canopy, d_sub, 0.24 * w_tree);
+                        let dc_bl = mix(d, smin_poly(d, d_cac, 0.12 * w_cac), s_w);
+                        if (dc_bl < d) {
+                            d = dc_bl;
+                            if (d_cac <= base_sdf + 0.05) {
+                                prop_id = 16.0;
+                                prop_var = size_v;
+                            }
+                        }
                     }
-                }
-
-                let d_wood = smin_poly(d_trunk, d_branch, 0.09 * w_tree);
-                let dt_b = mix(d, smin_poly(d, d_wood, 0.18 * w_tree), s_w);
-                if (dt_b < d) {
-                    d = dt_b;
-                    if (d_wood <= base_sdf + 0.045 && d_wood <= d_canopy) {
-                        prop_id = select(1.0, 2.0, d_branch < d_trunk);
-                        prop_var = size_v;
+                } else {
+                    // Hierarchical species inheritance from climate + 256m grove cluster + per-tree stochastic roll:
+                    // Cool/high altitude -> Conifer spruce; Warm/dry -> Flat-Top Acacia; Temperate/moist -> Broadleaf Oak
+                    let tree_roll = hash2(pc.id.x, pc.id.y, seed + 1847u);
+                    let conifer_bias = smoothstep(0.18, 0.52, alt_frac + lat * 0.45) + 0.42 * species_n;
+                    let acacia_bias = smoothstep(0.32, 0.68, body.biome_params.z + (1.0 - grove_cluster) * 0.45) - 0.35 * species_n;
+                    var species_mode: u32 = 0u; // 0 = Broadleaf Oak, 1 = Boreal Conifer, 2 = Savanna Acacia
+                    if (conifer_bias + (tree_roll - 0.5) * 0.48 > 0.36) {
+                        species_mode = 1u;
+                    } else if (acacia_bias + (tree_roll - 0.5) * 0.45 > 0.42) {
+                        species_mode = 2u;
                     }
-                }
-                let dc_b = mix(d, smin_poly(d, d_canopy, 0.20 * w_tree), s_w);
-                if (dc_b < d) {
-                    d = dc_b;
-                    if (d_canopy <= base_sdf + 0.045 && d_canopy < d_wood) {
-                        prop_id = 3.0;
-                        prop_var = size_v;
+
+                    // Per-tree Nyquist scale weights (volume-preserving coarse -> meso -> fine)
+                    let crown_diam = 4.6 + size_v * 2.6;
+                    let w_tree = nyquist_weight(crown_diam, voxel_spacing);
+                    if (w_tree > 0.005) {
+                        let s_w = w_tree * edge_fade;
+                        let lean_x = (hash2(pc.id.x, pc.id.y, seed + 1811u) - 0.5) * 0.52 * w_tree;
+                        let lean_z = (hash2(pc.id.x, pc.id.y, seed + 1823u) - 0.5) * 0.52 * w_tree;
+                        let ang_xz = atan2(off.y, off.x);
+                        let w_carve = nyquist_weight(0.55, voxel_spacing);
+                        let w_bark = nyquist_weight(0.18, voxel_spacing);
+
+                        if (species_mode == 1u) {
+                            // --- Species B: Boreal Conifer / Blue Spruce ---
+                            let spire_h = (5.8 + size_v * 3.4) * w_tree;
+                            let r_base = (1.55 + size_v * 0.85) * w_tree;
+                            let trunk_r = (0.21 + size_v * 0.12) * w_tree;
+                            // Tier 1 Coarse Volume-Preserving Spire Envelope (fast single SDF, zero loops)
+                            let spire_mid = vec3<f32>(lean_x * 0.25, spire_h * 0.52, lean_z * 0.25);
+                            let eq = tp - spire_mid;
+                            let h_t = clamp((tp.y - spire_h * 0.16) / max(spire_h * 0.84, 0.25), 0.0, 1.0);
+                            let env_r = max(0.12, r_base * (1.0 - h_t * 0.88));
+                            let d_env = max(length(eq.xz) - env_r, abs(eq.y) - spire_h * 0.46) * 0.78;
+
+                            let w_meso = nyquist_weight(r_base * 0.85, voxel_spacing);
+                            if (w_meso <= 0.005) {
+                                // Pure Tier 1 Coarse Brick: fast solid conifer silhouette with needle material
+                                let dc_env = mix(d, smin_poly(d, d_env, 0.22 * w_tree), s_w);
+                                if (dc_env < d) {
+                                    d = dc_env;
+                                    if (d_env <= base_sdf + 0.08) {
+                                        prop_id = 13.0;
+                                        prop_var = size_v;
+                                    }
+                                }
+                            } else {
+                                let w_trunk = nyquist_weight(trunk_r * 2.2, voxel_spacing);
+                                let flare = (1.0 - smoothstep(0.0, 0.80, base_sdf)) * trunk_r * 0.55;
+                                let bark_f = 0.028 * trunk_r * sin(ang_xz * 8.0 + base_sdf * 2.2) * w_bark;
+                                let spire_top = vec3<f32>(lean_x * 0.35, spire_h, lean_z * 0.35);
+                                let d_trunk_raw = (sd_taper_capsule(tp, vec3<f32>(0.0, -0.18, 0.0), spire_top, trunk_r + flare, trunk_r * 0.14) + bark_f) * 0.80;
+                                let d_trunk = select(1e9, d_trunk_raw, w_trunk > 0.01);
+
+                                var d_boughs: f32 = 1e9;
+                                if (base_sdf > spire_h * 0.14) {
+                                    for (var tier: u32 = 0u; tier < 5u; tier = tier + 1u) {
+                                        let ft = f32(tier) * 0.25;
+                                        let ty = spire_h * (0.28 + ft * 0.66);
+                                        let tr = r_base * (1.0 - ft * 0.72);
+                                        let tc = vec3<f32>(lean_x * 0.35 * (0.28 + ft * 0.66), ty, lean_z * 0.35 * (0.28 + ft * 0.66));
+                                        let q = tp - tc;
+                                        let r_hz = length(q.xz);
+                                        let droop = -0.26 * (r_hz * r_hz) / max(tr, 0.25);
+                                        let bough_lobe = 0.20 * tr * cos(ang_xz * (7.0 + f32(tier & 1u)) + f32(tier) * 1.15 + h * 11.0);
+                                        let cone_r = clamp((1.0 - clamp((q.y - droop) / max(tr * 0.82, 0.2), -0.35, 1.0)) * tr, 0.06, tr * 1.15);
+                                        let needle_carve = select(0.0, leaf_cluster_carve(q * 1.25, h + ft * 3.1) * (0.28 * tr) * w_carve, w_carve > 0.01);
+                                        let dy_band = abs(q.y - droop - tr * 0.22) - tr * 0.44;
+                                        let d_tier = (max(r_hz - (cone_r + bough_lobe), dy_band) + needle_carve) * 0.62;
+                                        d_boughs = min(d_boughs, d_tier);
+                                    }
+                                }
+                                // Volume-preserving crossfade from coarse spire envelope to detailed tiered boughs
+                                d_boughs = mix(d_env, d_boughs, w_meso);
+
+                                let dt_b = mix(d, smin_poly(d, d_trunk, 0.16 * w_tree), s_w * w_trunk);
+                                if (dt_b < d) {
+                                    d = dt_b;
+                                    if (d_trunk <= base_sdf + 0.05 && d_trunk <= d_boughs) {
+                                        prop_id = 12.0;
+                                        prop_var = size_v;
+                                    }
+                                }
+                                let dc_b = mix(d, smin_poly(d, d_boughs, 0.14 * w_tree), s_w);
+                                if (dc_b < d) {
+                                    d = dc_b;
+                                    if (d_boughs <= base_sdf + 0.05 && d_boughs < d_trunk) {
+                                        prop_id = 13.0;
+                                        prop_var = size_v;
+                                    }
+                                }
+                            }
+                        } else if (species_mode == 2u) {
+                            // --- Species C: Savanna Flat-Top Acacia ---
+                            let trunk_h = (3.4 + size_v * 1.8) * w_tree;
+                            let trunk_r = (0.24 + size_v * 0.11) * w_tree;
+                            let u_rad = (2.15 + size_v * 1.15) * w_tree;
+                            let trunk_top = vec3<f32>(lean_x * 0.45, trunk_h, lean_z * 0.45);
+                            let u_center = trunk_top + vec3<f32>(0.0, 0.95 * w_tree, 0.0);
+                            let uq = tp - u_center;
+                            // Tier 1 Coarse Volume-Preserving Umbrella Envelope
+                            let d_env = (length(vec3<f32>(uq.x, uq.y * 2.45, uq.z)) - u_rad * 1.15) * 0.78;
+
+                            let w_meso = nyquist_weight(trunk_r * 2.8, voxel_spacing);
+                            if (w_meso <= 0.005) {
+                                let dc_env = mix(d, smin_poly(d, d_env, 0.22 * w_tree), s_w);
+                                if (dc_env < d) {
+                                    d = dc_env;
+                                    if (d_env <= base_sdf + 0.08) {
+                                        prop_id = 15.0;
+                                        prop_var = size_v;
+                                    }
+                                }
+                            } else {
+                                let mid_bend = vec3<f32>(lean_x * 0.75, trunk_h * 0.48, lean_z * 0.75);
+                                let flare = (1.0 - smoothstep(0.0, 0.75, base_sdf)) * trunk_r * 0.48;
+                                let d_tr1 = sd_taper_capsule(tp, vec3<f32>(0.0, -0.15, 0.0), mid_bend, trunk_r + flare, trunk_r * 0.74);
+                                let d_tr2 = sd_taper_capsule(tp, mid_bend, trunk_top, trunk_r * 0.74, trunk_r * 0.44);
+                                var d_wood = smin_poly(d_tr1, d_tr2, 0.12 * w_tree) * 0.80;
+
+                                let carve_u = select(0.0, leaf_cluster_carve(uq * 1.05, h * 3.7) * (0.34 * u_rad) * w_carve, w_carve > 0.01);
+                                var d_canopy = (length(vec3<f32>(uq.x, uq.y * 2.75, uq.z)) - u_rad + carve_u) * 0.62;
+
+                                let w_limb = nyquist_weight(trunk_r * 0.80, voxel_spacing);
+                                if (w_limb > 0.01 || base_sdf > trunk_h * 0.36) {
+                                    let base_ang = h * 6.2831853;
+                                    for (var bi: u32 = 0u; bi < 4u; bi = bi + 1u) {
+                                        let fb = f32(bi);
+                                        let ang = base_ang + fb * 1.58 + 0.25 * sin(fb * 2.9 + h * 6.0);
+                                        let d_xz = vec2<f32>(cos(ang), sin(ang));
+                                        let b_len = u_rad * (0.68 + 0.18 * (fb % 2.0));
+                                        let a_pt = mix(mid_bend, trunk_top, 0.35 + 0.15 * fb);
+                                        let b_tip = a_pt + vec3<f32>(d_xz.x * b_len, 1.05 * w_tree, d_xz.y * b_len);
+                                        if (w_limb > 0.01) {
+                                            let db = sd_taper_capsule(tp, a_pt, mix(a_pt, b_tip, w_limb), trunk_r * 0.36 * w_limb, trunk_r * 0.12 * w_limb) * 0.80;
+                                            d_wood = smin_poly(d_wood, db, 0.08 * w_tree);
+                                        }
+                                        let pq = tp - (b_tip + vec3<f32>(d_xz.x * 0.25, 0.28 * w_tree, d_xz.y * 0.25));
+                                        let pr_rad = u_rad * 0.52;
+                                        let pad_carve = select(0.0, leaf_cluster_carve(pq * 1.2, h + fb) * (0.30 * pr_rad) * w_carve, w_carve > 0.01);
+                                        let d_pad = (length(vec3<f32>(pq.x, pq.y * 2.9, pq.z)) - pr_rad + pad_carve) * 0.62;
+                                        d_canopy = smin_poly(d_canopy, d_pad, 0.18 * w_tree);
+                                    }
+                                }
+                                d_canopy = mix(d_env, d_canopy, w_meso);
+
+                                let dt_b = mix(d, smin_poly(d, d_wood, 0.16 * w_tree), s_w * w_meso);
+                                if (dt_b < d) {
+                                    d = dt_b;
+                                    if (d_wood <= base_sdf + 0.05 && d_wood <= d_canopy) {
+                                        prop_id = 14.0;
+                                        prop_var = size_v;
+                                    }
+                                }
+                                let dc_b = mix(d, smin_poly(d, d_canopy, 0.16 * w_tree), s_w);
+                                if (dc_b < d) {
+                                    d = dc_b;
+                                    if (d_canopy <= base_sdf + 0.05 && d_canopy < d_wood) {
+                                        prop_id = 15.0;
+                                        prop_var = size_v;
+                                    }
+                                }
+                            }
+                        } else {
+                            // --- Species A: Realistic Broadleaf Oak ---
+                            let trunk_h = (3.8 + size_v * 2.2) * w_tree;
+                            let trunk_r = (0.30 + size_v * 0.17) * w_tree;
+                            let crown_r = (1.28 + size_v * 0.72) * w_tree;
+                            let trunk_top = vec3<f32>(lean_x * 0.35, trunk_h, lean_z * 0.35);
+                            let env_c = trunk_top + vec3<f32>(lean_x * 0.18, crown_r * 0.65, lean_z * 0.18);
+                            let eq = tp - env_c;
+                            // Tier 1 Coarse Volume-Preserving Broadleaf Canopy Envelope
+                            let env_r = crown_r * 1.85;
+                            let d_env = (length(vec3<f32>(eq.x, eq.y * 1.28, eq.z)) - env_r) * 0.78;
+
+                            let w_meso = nyquist_weight(trunk_r * 2.4, voxel_spacing);
+                            if (w_meso <= 0.005) {
+                                // Pure Tier 1 Coarse Brick: single fast volume-preserving canopy dome (no thin branch aliasing!)
+                                let dc_env = mix(d, smin_poly(d, d_env, 0.24 * w_tree), s_w);
+                                if (dc_env < d) {
+                                    d = dc_env;
+                                    if (d_env <= base_sdf + 0.08) {
+                                        prop_id = 3.0;
+                                        prop_var = size_v;
+                                    }
+                                }
+                            } else {
+                                let mid_bend = vec3<f32>(lean_x * 0.65, trunk_h * 0.52, lean_z * 0.65);
+                                let root_ridge = 0.5 + 0.5 * cos(ang_xz * 4.0 + h * 9.0);
+                                let flare = (1.0 - smoothstep(0.0, 1.15, base_sdf)) * trunk_r * (0.38 + 0.42 * root_ridge);
+                                let bark_groove = 0.036 * trunk_r * (sin(ang_xz * 9.0 + base_sdf * 1.9) + 0.45 * sin(ang_xz * 17.0 - base_sdf * 3.1)) * w_bark;
+                                let d_tr1 = sd_taper_capsule(tp, vec3<f32>(0.0, -0.20, 0.0), mid_bend, trunk_r + flare, trunk_r * 0.72);
+                                let d_tr2 = sd_taper_capsule(tp, mid_bend, trunk_top, trunk_r * 0.72, trunk_r * 0.42);
+                                let d_trunk = (smin_poly(d_tr1, d_tr2, 0.14 * w_tree) + bark_groove) * 0.78;
+
+                                var d_branch: f32 = 1e9;
+                                let crown_c = trunk_top + vec3<f32>(lean_x * 0.25, crown_r * 0.92, lean_z * 0.25);
+                                let c_rel = tp - crown_c;
+                                let c_carve = select(0.0, leaf_cluster_carve(c_rel, h) * (0.36 * crown_r) * w_carve, w_carve > 0.01);
+                                var d_canopy = (length(vec3<f32>(c_rel.x, c_rel.y * 1.32, c_rel.z)) - crown_r + c_carve) * 0.62;
+
+                                // Strict Nyquist gates: primary limbs appear at Tier 2 Meso; secondary twigs at Tier 3 Fine
+                                let w_limb = nyquist_weight(trunk_r * 0.85, voxel_spacing);
+                                let w_fork = nyquist_weight(trunk_r * 0.42, voxel_spacing);
+                                if (w_limb > 0.01 || base_sdf > trunk_h * 0.34) {
+                                    let base_ang = h * 6.2831853;
+                                    for (var bi: u32 = 0u; bi < 5u; bi = bi + 1u) {
+                                        let fb = f32(bi);
+                                        let frac_h = 0.42 + 0.11 * fb;
+                                        let ang = base_ang + fb * 1.28 + 0.28 * sin(fb * 3.7 + h * 8.0);
+                                        let dir_xz = vec2<f32>(cos(ang), sin(ang));
+                                        let b_len = (1.55 + 0.85 * size_v) * (1.02 - 0.08 * fb) * w_tree;
+                                        let b_rise = b_len * (0.42 + 0.18 * (fb % 2.0));
+                                        let a_pt = mix(mid_bend, trunk_top, clamp((frac_h - 0.40) * 1.65, 0.0, 1.0));
+                                        let elbow = a_pt + vec3<f32>(dir_xz.x * b_len * 0.52, b_rise * 0.38, dir_xz.y * b_len * 0.52);
+                                        let b_tip = a_pt + vec3<f32>(dir_xz.x * b_len, b_rise, dir_xz.y * b_len);
+
+                                        if (w_limb > 0.01) {
+                                            let el_s = mix(a_pt, elbow, w_limb);
+                                            let tip_s = mix(a_pt, b_tip, w_limb);
+                                            let db1 = sd_taper_capsule(tp, a_pt, el_s, trunk_r * 0.42 * w_limb, trunk_r * 0.24 * w_limb);
+                                            let db2 = sd_taper_capsule(tp, el_s, tip_s, trunk_r * 0.24 * w_limb, trunk_r * 0.10 * w_limb);
+                                            d_branch = min(d_branch, min(db1, db2) * 0.78);
+
+                                            if (w_fork > 0.01) {
+                                                let fork_ang = ang + select(-0.72, 0.72, (bi & 1u) == 0u);
+                                                let fork_tip = el_s + vec3<f32>(cos(fork_ang) * b_len * 0.48, b_rise * 0.62, sin(fork_ang) * b_len * 0.48) * w_fork;
+                                                let d_fork = sd_taper_capsule(tp, el_s, fork_tip, trunk_r * 0.20 * w_fork, trunk_r * 0.06 * w_fork) * 0.78;
+                                                d_branch = min(d_branch, d_fork);
+                                            }
+                                        }
+
+                                        let sub_r = (0.88 + 0.46 * size_v) * (0.84 + 0.18 * (fb % 2.0)) * w_tree;
+                                        let sub_c = b_tip + vec3<f32>(dir_xz.x * 0.22, sub_r * 0.54, dir_xz.y * 0.22);
+                                        let sr = tp - sub_c;
+                                        let s_carve = select(0.0, leaf_cluster_carve(sr * 1.15, h + fb * 1.7) * (0.38 * sub_r) * w_carve, w_carve > 0.01);
+                                        let d_sub = (length(vec3<f32>(sr.x, sr.y * 1.38, sr.z)) - sub_r + s_carve) * 0.62;
+                                        d_canopy = smin_poly(d_canopy, d_sub, 0.22 * w_tree);
+                                    }
+                                }
+                                d_canopy = mix(d_env, d_canopy, w_meso);
+
+                                let d_wood = smin_poly(d_trunk, d_branch, 0.09 * w_tree);
+                                let dt_b = mix(d, smin_poly(d, d_wood, 0.18 * w_tree), s_w * w_meso);
+                                if (dt_b < d) {
+                                    d = dt_b;
+                                    if (d_wood <= base_sdf + 0.045 && d_wood <= d_canopy) {
+                                        prop_id = select(1.0, 2.0, d_branch < d_trunk);
+                                        prop_var = size_v;
+                                    }
+                                }
+                                let dc_b = mix(d, smin_poly(d, d_canopy, 0.18 * w_tree), s_w);
+                                if (dc_b < d) {
+                                    d = dc_b;
+                                    if (d_canopy <= base_sdf + 0.045 && d_canopy < d_wood) {
+                                        prop_id = 3.0;
+                                        prop_var = size_v;
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
     }
 
-    // --- Compact 7-Tier 3D Organic Clustered Rock & Shrub Loop (Layers 13, 14, 15, 16, 17, 18, 20) ---
-    // True 3D cells guarantee 100% round, rotated, irregular stones on EVERY slope (0 deg plains to 90 deg cliffs — ZERO smearing!)
-    // Smooth surface-band gating (`base_sdf < r * 1.15`) ensures stones sit embedded in the terrain and NEVER float in air.
+    // --- Layer 12c: Fallen Mossy Nurse Logs (Nyquist-gated at Tier 2 Meso) ---
+    let w_log = nyquist_weight(0.55, voxel_spacing);
+    if (w_log > 0.01 && flora_local > 0.34 && base_sdf < 0.95 && base_sdf > -0.35) {
+        let lpc = prop_cell_2d_ge1(cam_uv, frac_uv, 3u, 8.0, 0.125);
+        let l_edge = smoothstep(3.9, 2.7, max(abs(lpc.duv.x), abs(lpc.duv.y)));
+        if (l_edge > 0.001) {
+            let lh = hash2(lpc.id.x, lpc.id.y, seed + 2293u);
+            if (lh > 0.80) {
+                let l_ang = lh * 6.2831853;
+                let ld = vec2<f32>(cos(l_ang), sin(l_ang));
+                let l_len = (1.35 + (lh - 0.80) * 5.2) * w_log;
+                let l_rad = (0.16 + (lh - 0.80) * 0.45) * w_log;
+                let lp = vec3<f32>(lpc.duv.x, base_sdf - l_rad * 0.42, lpc.duv.y);
+                let la = vec3<f32>(-ld.x * l_len, 0.0, -ld.y * l_len);
+                let lb = vec3<f32>(ld.x * l_len, 0.04 * w_log, ld.y * l_len);
+                let w_log_bark = nyquist_weight(0.16, voxel_spacing);
+                let d_log = (sd_taper_capsule(lp, la, lb, l_rad, l_rad * 0.72)
+                    + 0.018 * sin(lp.x * 11.0 + lp.z * 9.0 + lh * 17.0) * w_log_bark) * 0.82;
+                let d_bl = mix(d, smin_poly(d, d_log, 0.08 * w_log), w_log * l_edge);
+                if (d_bl < d) {
+                    d = d_bl;
+                    if (d_log <= base_sdf + 0.04) {
+                        prop_id = 17.0;
+                        prop_var = (lh - 0.80) * 5.0;
+                    }
+                }
+            }
+        }
+    }
+
+    // --- Compact 7-Tier Nyquist-Gated 3D Angular Rock Talus, Porous Fern/Shrubs & Micro Forest Litter ---
     let cam_cell3 = body.cam_cell_1m.xyz;
     let frac_p3 = body.cam_frac_1m.xyz + p;
-    let max_vs_arr = array<f32, 7>(3.0, 2.0, 0.45, 0.25, 0.09, 0.035, 0.012);
-    let max_h_arr  = array<f32, 7>(1.4, 1.5, 0.16, 0.09, 0.035, 0.014, 0.008);
+    // Feature diameter per tier (nyquist_weight guarantees >= 1.35 voxels before materializing)
+    let feat_w_arr = array<f32, 7>(1.70, 1.65, 0.16, 0.09, 0.030, 0.011, 0.0052);
+    let max_h_arr  = array<f32, 7>(1.5, 1.5, 0.18, 0.10, 0.038, 0.016, 0.008);
     let cells      = array<f32, 7>(4.0, 4.0, 0.5, 0.25, 0.0625, 0.03125, 0.015625);
     let inv_cells  = array<f32, 7>(0.25, 0.25, 2.0, 4.0, 16.0, 32.0, 64.0);
     let inv_ints   = array<i32, 7>(0i, 0i, 2i, 4i, 16i, 32i, 64i);
     let seed_offs  = array<u32, 7>(2111u, 2477u, 2903u, 3319u, 3709u, 4127u, 4993u);
-    let r_mins     = array<f32, 7>(0.34, 0.44, 0.038, 0.022, 0.007, 0.0028, 0.0014);
-    let r_spans    = array<f32, 7>(0.64, 0.52, 0.056, 0.028, 0.011, 0.0034, 0.0018);
+    let r_mins     = array<f32, 7>(0.36, 0.42, 0.040, 0.022, 0.007, 0.0028, 0.0014);
+    let r_spans    = array<f32, 7>(0.68, 0.56, 0.058, 0.030, 0.011, 0.0036, 0.0018);
     let pid_arr    = array<f32, 7>(4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 11.0);
 
     for (var ti: u32 = 0u; ti < 7u; ti = ti + 1u) {
-        let mvs = max_vs_arr[ti];
-        if (voxel_spacing > mvs || base_sdf > max_h_arr[ti] || base_sdf < -max_h_arr[ti] * 0.5) {
+        let w_t = nyquist_weight(feat_w_arr[ti], voxel_spacing);
+        if (w_t <= 0.005 || base_sdf > max_h_arr[ti] || base_sdf < -max_h_arr[ti] * 0.5) {
             continue;
         }
         if ((ti == 1u || ti == 3u) && flora_local <= 0.05) {
@@ -695,7 +1094,6 @@ fn evaluate_body_props_ex(
             continue;
         }
 
-        let w_t = smoothstep(mvs, mvs * 0.25, voxel_spacing);
         let cell = cells[ti];
         var pc: PropCell3D;
         if (ti < 2u) {
@@ -711,12 +1109,12 @@ fn evaluate_body_props_ex(
         let s_off = seed + seed_offs[ti];
         let h = hash3(pc.id.x, pc.id.y, pc.id.z, s_off);
         var thresh: f32 = 0.72;
-        if (ti == 0u) { thresh = 0.91 - 0.46 * rock_factor; }
-        else if (ti == 1u) { thresh = 1.0 - clamp(0.45 * flora_local, 0.0, 0.68); }
-        else if (ti == 2u) { thresh = 0.88 - 0.52 * rock_factor; }
+        if (ti == 0u) { thresh = 0.90 - 0.48 * rock_factor; }
+        else if (ti == 1u) { thresh = 1.0 - clamp(0.46 * flora_local, 0.0, 0.70); }
+        else if (ti == 2u) { thresh = 0.87 - 0.54 * rock_factor; }
         else if (ti == 3u) { thresh = 1.0 - clamp(0.46 * flora_local, 0.0, 0.66); }
         else if (ti == 4u) { thresh = 0.85 - 0.48 * stone_cluster; }
-        else if (ti == 5u) { thresh = 0.87 - 0.24 * grove_cluster; }
+        else if (ti == 5u) { thresh = 0.87 - 0.26 * grove_cluster; }
         else if (ti == 6u) { thresh = 0.82 - 0.48 * stone_cluster; }
 
         if (h <= thresh) {
@@ -725,7 +1123,6 @@ fn evaluate_body_props_ex(
 
         let v = clamp((h - thresh) / max(1.0 - thresh, 0.01), 0.0, 1.0);
         let r = (r_mins[ti] + v * r_spans[ti]) * w_t;
-        // Ground-contact gate: stone only emerges from the terrain surface, NEVER floats in mid-air!
         let surf_gate = smoothstep(r * 1.15, r * 0.20, base_sdf) * edge_fade;
         if (surf_gate <= 0.001) {
             continue;
@@ -737,19 +1134,32 @@ fn evaluate_body_props_ex(
         let jz = (hash3(pc.id.x, pc.id.y, pc.id.z, s_off + 43u) - 0.5) * max_jit;
         let off = pc.dp - vec3<f32>(jx, jy, jz);
 
-        // Random 3D aspect ratio + chiseled angular rock displacement (zero smooth oval eggs!)
-        let ex = 1.0 + 0.42 * hash3(pc.id.x, pc.id.y, pc.id.z, s_off + 53u);
-        let ey = 1.0 + 0.42 * hash3(pc.id.x, pc.id.y, pc.id.z, s_off + 71u);
+        let ex = 0.85 + 0.55 * hash3(pc.id.x, pc.id.y, pc.id.z, s_off + 53u);
+        let ey = 0.90 + 0.55 * hash3(pc.id.x, pc.id.y, pc.id.z, s_off + 71u);
         let scaled = vec3<f32>(off.x * ex, off.y * ey, off.z);
-        var detail: f32 = 0.0;
-        if (ti <= 2u) {
-            let f_sc = 3.8 / max(r, 0.04);
-            let facet = sin(off.x * f_sc + h * 13.0) * cos(off.z * f_sc + off.y * f_sc * 0.85)
-                + 0.48 * sin((off.x + off.y) * f_sc * 1.9 + h * 29.0);
-            detail = 0.16 * r * facet;
+        var d_obj: f32;
+        if (ti == 1u) {
+            // Understory Fern Rosette / Porous Shrub (Nyquist-gated frond carving)
+            let w_fcarve = nyquist_weight(0.32, voxel_spacing);
+            let f_carve = select(0.0, leaf_cluster_carve(off * (1.8 / max(r, 0.15)), h * 4.3) * (0.36 * r) * w_fcarve, w_fcarve > 0.01);
+            d_obj = (length(vec3<f32>(scaled.x, scaled.y * 1.35, scaled.z)) - r + f_carve) * 0.65;
+        } else if (ti == 0u || ti == 2u) {
+            // Sharp cleaved angular rock faceting (Nyquist-gated fracture planes)
+            let w_facet = nyquist_weight(r * 0.95, voxel_spacing);
+            var angular: f32 = 0.0;
+            if (w_facet > 0.01) {
+                let f_sc = 2.6 / max(r, 0.04);
+                let p1 = abs(sin(off.x * f_sc + off.z * f_sc * 0.7 + h * 11.0));
+                let p2 = abs(cos(off.y * f_sc * 1.3 - off.x * f_sc * 0.8 + h * 23.0));
+                let p3 = abs(sin((off.z - off.y) * f_sc * 1.7 + h * 37.0));
+                angular = (p1 * 0.45 + p2 * 0.35 + p3 * 0.20 - 0.48) * (0.34 * r) * w_facet;
+            }
+            d_obj = (length(scaled) - r + angular) * 0.74;
+        } else {
+            d_obj = (length(scaled) - r) * 0.82;
         }
-        let d_obj = (length(scaled) - r + detail) * 0.78;
-        let d_bl = mix(d, smin_poly(d, d_obj, r * 0.20), surf_gate);
+
+        let d_bl = mix(d, smin_poly(d, d_obj, r * 0.18), surf_gate);
         if (d_bl < d) {
             d = d_bl;
             if (d_obj <= base_sdf + r * 0.05) {
@@ -759,8 +1169,39 @@ fn evaluate_body_props_ex(
         }
     }
 
-    // --- Layer 19: Brick-Baked Continuous Organic Meadow Turf Relief (grid-free, smooth, zero analytical fallback) ---
-    let w_grass = smoothstep(0.040, 0.008, voxel_spacing);
+    // --- Layer 18b: Wild Forest Mushrooms / Fungi (Nyquist-gated at Tier 4 Ant scale) ---
+    let w_mush = nyquist_weight(0.08, voxel_spacing);
+    if (w_mush > 0.01 && flora_local > 0.30 && base_sdf < 0.12 && base_sdf > -0.04) {
+        let mpc = prop_cell_2d_lt1(cam_uv, frac_uv, 2i, 0.5, 2.0);
+        let m_edge = smoothstep(0.24, 0.17, max(abs(mpc.duv.x), abs(mpc.duv.y)));
+        if (m_edge > 0.001) {
+            let mh = hash2(mpc.id.x, mpc.id.y, seed + 3917u);
+            if (mh > 0.74) {
+                let mjx = (hash2(mpc.id.x, mpc.id.y, seed + 3929u) - 0.5) * 0.20;
+                let mjy = (hash2(mpc.id.x, mpc.id.y, seed + 3943u) - 0.5) * 0.20;
+                let moff = mpc.duv - vec2<f32>(mjx, mjy);
+                let mv = (mh - 0.74) / 0.26;
+                let stem_h = (0.032 + mv * 0.036) * w_mush;
+                let cap_r = (0.022 + mv * 0.028) * w_mush;
+                let mp = vec3<f32>(moff.x, base_sdf, moff.y);
+                let d_stem = sd_taper_capsule(mp, vec3<f32>(0.0, -0.005, 0.0), vec3<f32>(0.0, stem_h, 0.0), cap_r * 0.26, cap_r * 0.20);
+                let cp = mp - vec3<f32>(0.0, stem_h, 0.0);
+                let d_cap = max(length(vec3<f32>(cp.x, cp.y * 1.9, cp.z)) - cap_r, -cp.y - cap_r * 0.12);
+                let d_mush = min(d_stem, d_cap) * 0.85;
+                let d_bl = mix(d, min(d, d_mush), w_mush * m_edge);
+                if (d_bl < d) {
+                    d = d_bl;
+                    if (d_mush <= base_sdf + 0.004) {
+                        prop_id = 18.0;
+                        prop_var = mv;
+                    }
+                }
+            }
+        }
+    }
+
+    // --- Layer 19: Brick-Baked Continuous Organic Meadow Turf Relief (Nyquist-gated) ---
+    let w_grass = nyquist_weight(0.045, voxel_spacing);
     if (include_grass && w_grass > 0.005 && meadow_local > 0.10 && base_sdf < 0.08 && base_sdf > -0.05) {
         let turf_band = smoothstep(0.08, 0.02, abs(base_sdf));
         let p_loc = body.cam_frac_1m.xyz + p;
@@ -892,7 +1333,7 @@ fn evaluate_single_body_sdf_brick(body: BodyGpu, p: vec3<f32>, voxel_spacing: f3
     return evaluate_single_body_sdf_at_sph_ex(body, p, d_sphere, sph_delta, voxel_spacing, true);
 }
 
-/// Fast semantic material ID classifier (0..29) evaluated on surface-adjacent brick texels during GPU baking.
+/// Rich hierarchical semantic material ID classifier (0..51) evaluated on surface-adjacent brick texels during GPU baking.
 /// Uses exact radial-invariant `terrain_elev` (NEVER raw `d_sphere`) so coarse orbital bricks have zero concentric voxel rings!
 fn classify_brick_material_id(
     body: BodyGpu,
@@ -909,14 +1350,26 @@ fn classify_brick_material_id(
     let ice_frac = body.ocean_params.w;
     let flora_density = body.biome_params.y;
     let dune_frac = body.biome_params.z;
+    let arch = body.meta_u32.w;
+    let volcanism = body.peak_pad.w;
+    let seed = body.meta_u32.x;
+    let use_split = body.ridge_dist.w < 1.5e9;
 
-    // 0. Gas Giant 4-Band Swirling Cloud Zones & Storm Belts (IDs 23, 28, 29, 24)
-    if (body.meta_u32.w == 5u) {
+    // 0. Gas Giant Swirling Cloud Zones, Storm Belts, Great Red Vortex & Polar Haze (IDs 23, 28, 29, 24, 49, 50)
+    if (arch == 5u) {
         let dir = normalize(p - body.rel_pos_radius.xyz);
-        let seed = body.meta_u32.x;
+        let lat_g = abs(dir.y);
         let n_warp1 = value_noise_split(vec3<i32>(0), dir * 4.2, seed + 17u);
         let n_warp2 = value_noise_split(vec3<i32>(0), dir * 11.5, seed + 73u);
-        let band_coord = dir.y * 13.0 + n_warp1 * 1.55 + n_warp2 * 0.35;
+        // Great Anticyclonic Storm Eye in tropical belt
+        if (lat_g > 0.14 && lat_g < 0.44 && (n_warp1 * 0.62 + n_warp2 * 0.38) > 0.60) {
+            return 49u;
+        }
+        // Deep polar slate/indigo haze cap
+        if (lat_g > 0.78 + n_warp1 * 0.06) {
+            return 50u;
+        }
+        let band_coord = dir.y * 13.5 + n_warp1 * 1.55 + n_warp2 * 0.38;
         let band_wave = 0.5 + 0.5 * sin(band_coord * 3.14159265);
         if (band_wave > 0.72) {
             return 23u;
@@ -931,51 +1384,115 @@ fn classify_brick_material_id(
     let radial_up = body_radial_up(body, p);
     let lat = abs(radial_up.y);
 
-    // 1. Ocean / Coastal Lagoon / Frozen Sea Ice (radial-invariant depth = ocean_lvl - terrain_elev)
+    // 1. Ocean / Breaking Surf Foam / Coral Reef / Coastal Lagoon / Frozen Pack Ice
     if (is_ocean) {
         let sea_ice_mask = smoothstep(1.0 - ice_frac * 0.85, 1.0 - ice_frac * 0.45, lat);
         if (wetness < 0.5 || sea_ice_mask > 0.52) {
             return 25u;
         }
         let depth = max(0.0, ocean_lvl - terrain_elev);
-        if (depth < max_h * 0.055) {
-            return 2u;
+        if (depth < max_h * 0.005) {
+            return 38u; // Shoreline surf foam
         }
-        return 1u;
+        if (depth < max_h * 0.024 && lat < 0.45) {
+            return 39u; // Warm shallow coral reef limestone shelf
+        }
+        if (depth < max_h * 0.065) {
+            return 2u;  // Turquoise coastal lagoon
+        }
+        return 1u;      // Deep ocean
     }
 
-    // 2. Surface Props (Layers 12..20): direct O(1) mapping from prop_id 1..11 -> IDs 12..22
+    // 2. Surface Props (Layers 12..20 + Multi-Species Trees, Cacti, Nurse Logs, Mushrooms)
     if (prop_id > 0.5) {
-        let pid_u = u32(clamp(floor(prop_id + 0.5), 1.0, 11.0));
-        if (pid_u == 11u && body.meta_u32.w == 4u) {
-            return 17u;
+        let pid_u = u32(clamp(floor(prop_id + 0.5), 1.0, 18.0));
+        if (pid_u <= 11u) {
+            if (pid_u == 11u && arch == 4u) {
+                return 17u;
+            }
+            return 11u + pid_u;
         }
-        return 11u + pid_u;
+        // Extended prop IDs 12..18 -> Material IDs 30..36
+        return 18u + pid_u;
     }
 
     let alt_rel = (terrain_elev - ocean_lvl) / max_h;
 
-    // 3. Dry Ocean Basin / Volcanic Magma Fissures
+    // 3. Dry Ocean Basin / Volcanic Calderas, Magma & Basalt / Lunar Dark Maria
     if (terrain_elev < ocean_lvl + max_h * 0.008) {
-        if (body.meta_u32.w == 4u && terrain_elev < ocean_lvl - max_h * 0.025 && body.ridge_dist.w < 1.5e9) {
-            let n_mag = value_noise_pow2_ge1(body.cam_cell_1m.xyz, body.cam_frac_1m.xyz + p, 7u, 1.0 / 128.0, body.meta_u32.x + 977u);
-            if (abs(n_mag) < 0.14) {
-                return 22u;
+        if (arch == 4u) {
+            if (volcanism > 0.45 && use_split) {
+                let n_mag = value_noise_pow2_ge1(body.cam_cell_1m.xyz, body.cam_frac_1m.xyz + p, 7u, 1.0 / 128.0, seed + 977u);
+                if (abs(n_mag) < 0.14 && terrain_elev < ocean_lvl - max_h * 0.012) {
+                    return 22u; // Active molten magma fissure
+                }
+                return 45u; // Cooled ropy pahoehoe basalt
             }
+            return 47u; // Authentic dark lunar mare basalt
         }
         return 4u;
     }
 
-    // 4. Inland Lake / Dry Salt Playa
-    if (voxel_spacing < 25000.0 && body.ridge_dist.w < 1.5e9) {
-        let n_lake = value_noise_pow2_ge1(body.cam_cell_1m.xyz, body.cam_frac_1m.xyz + p, 14u, 1.0 / 16384.0, body.meta_u32.x + 388u);
+    // 4. Wet Tidal Beach Sand (narrow band directly above liquid shoreline)
+    if (wetness > 0.5 && ocean_frac > 0.05 && alt_rel >= 0.0 && alt_rel < 0.0055) {
+        return 37u;
+    }
+
+    // 5. Glacial Deep Blue Crevasses on Glacial Worlds
+    if (arch == 3u && use_split && voxel_spacing < 200.0) {
+        let n_crev = value_noise_pow2_ge1(body.cam_cell_1m.xyz, body.cam_frac_1m.xyz + p, 8u, 1.0 / 256.0, seed + 679u);
+        if (abs(n_crev) < 0.055) {
+            return 43u; // Translucent deep-blue glacial crevasse ice
+        }
+    }
+
+    // 6. Inland Lake / Dry Salt Playa
+    if (voxel_spacing < 25000.0 && use_split) {
+        let n_lake = value_noise_pow2_ge1(body.cam_cell_1m.xyz, body.cam_frac_1m.xyz + p, 14u, 1.0 / 16384.0, seed + 388u);
         if (n_lake < -0.58 && alt_rel < 0.35) {
             return 11u;
         }
     }
 
-    // 5. Nested Climate Biome Selection (matches evaluate_body_material weights)
-    let beach_mask = (1.0 - smoothstep(0.0, 0.014, alt_rel)) * clamp(ocean_frac * 2.0 + dune_frac, 0.0, 1.0);
+    // 7. World-Specialized Geological Provinces (RockyVolcanic, Lunar, AridDesert)
+    var geol_n: f32 = 0.0;
+    if (use_split) {
+        geol_n = value_noise_pow2_ge1(body.cam_cell_1m.xyz, body.cam_frac_1m.xyz + p, 12u, 1.0 / 4096.0, seed + 1511u);
+    }
+
+    if (arch == 4u) {
+        if (volcanism > 0.45) {
+            // Active volcanic world: sulfur fumaroles, ropy basalt plains, red-brown ash ridges, magma rifts
+            if (use_split) {
+                let n_sulf = value_noise_pow2_ge1(body.cam_cell_1m.xyz, body.cam_frac_1m.xyz + p, 8u, 1.0 / 256.0, seed + 1609u);
+                if (n_sulf > 0.54 && alt_rel < 0.42) {
+                    return 46u; // Volcanic sulfur & silica crust
+                }
+                if (abs(n_sulf) < 0.05 && alt_rel < 0.14) {
+                    return 22u; // Glowing lava fissure
+                }
+            }
+            if (alt_rel < 0.16 && geol_n < 0.15) {
+                return 45u; // Cooled basalt lava field
+            }
+            if (alt_rel > 0.56) {
+                return 10u;
+            }
+            return select(0u, 9u, alt_rel > 0.28 || geol_n > 0.25);
+        } else {
+            // Airless cratered lunar world: dark maria basins, bright impact ejecta rims, gray highland regolith
+            if (alt_rel < 0.12 && geol_n < 0.08) {
+                return 47u; // Dark lunar mare basalt
+            }
+            if (alt_rel > 0.34 || geol_n > 0.40) {
+                return 48u; // Bright highland & impact ejecta regolith
+            }
+            return 0u;
+        }
+    }
+
+    // 8. Nested Climate Biome Selection
+    let beach_mask = (1.0 - smoothstep(0.0, 0.018, alt_rel)) * clamp(ocean_frac * 2.0 + dune_frac, 0.0, 1.0);
     let nb = eval_nested_biome(body, p, alt_rel, lat);
     let temp_l2 = nb.x;
     let moist_l2 = nb.y;
@@ -992,11 +1509,13 @@ fn classify_brick_material_id(
     let w_meadow = veg_avail * (0.45 + 0.55 * sub_veg_l3) * smoothstep(0.22, 0.58, temp_l2) * smoothstep(0.25, 0.62, moist_l2);
     let w_forest = veg_avail * smoothstep(0.32, 0.78, sub_veg_l3) * smoothstep(0.15, 0.45, temp_l2) * (1.0 - smoothstep(0.68, 0.92, temp_l2)) * smoothstep(0.42, 0.78, moist_l2);
     let w_savanna = veg_avail * smoothstep(0.48, 0.85, temp_l2) * (1.0 - smoothstep(0.35, 0.72, moist_l2));
+    let w_tundra = veg_avail * smoothstep(0.04, 0.28, 1.0 - temp_l2) * (1.0 - smoothstep(0.36, 0.62, temp_l2));
     let w_arid = clamp((1.0 - moist_l2) * (0.35 + 0.65 * temp_l2) * (0.25 + 0.90 * dune_frac) + beach_mask * 0.90, 0.0, 1.0) * (1.0 - w_glacier);
 
     let wm = w_meadow * w_meadow * 3.0;
     let wf = w_forest * w_forest * 3.4;
     let ws = w_savanna * w_savanna * 2.4;
+    let wt = w_tundra * w_tundra * 2.8;
     let wa = w_arid * w_arid * 2.0;
     let wr = w_alpine * w_alpine * 2.2;
     let wg = w_glacier * w_glacier * 3.6;
@@ -1006,23 +1525,45 @@ fn classify_brick_material_id(
     if (wg > best_w) { best_w = wg; best_id = 3u; }
     if (wr > best_w) {
         best_w = wr;
-        if (alt_rel > 0.68) {
+        if (arch == 1u) {
+            // Arid canyon mesas: stratified red sandstone & ochre badland shale
+            best_id = select(41u, 40u, geol_n > -0.15 || alt_rel > 0.38);
+        } else if (alt_rel > 0.68) {
             best_id = 10u;
         } else if (rock_cl_l4 > 0.91 && alt_rel > 0.25) {
             best_id = 27u;
+        } else if (moist_l2 > 0.56 && alt_rel < 0.48) {
+            best_id = 51u; // Damp mossy cliff slate
         } else {
             best_id = 9u;
         }
     }
-    if (wa > best_w) { best_w = wa; best_id = 5u; }
+    if (wa > best_w) {
+        best_w = wa;
+        if (arch == 1u) {
+            // Diverse desert geological provinces: red sandstone mesas, ochre badlands, dark desert reg, golden erg dunes
+            if (alt_rel > 0.24 && geol_n > 0.12) {
+                best_id = 40u; // Red canyon sandstone
+            } else if (geol_n < -0.34) {
+                best_id = 42u; // Sun-varnished desert pavement
+            } else if (geol_n < -0.05 && alt_rel > 0.14) {
+                best_id = 41u; // Badland ochre clay/shale
+            } else {
+                best_id = 5u;  // Golden erg sand dunes
+            }
+        } else {
+            best_id = 5u;
+        }
+    }
+    if (wt > best_w) { best_w = wt; best_id = 44u; }
     if (ws > best_w) { best_w = ws; best_id = 8u; }
     if (wm > best_w) { best_w = wm; best_id = 6u; }
     if (wf > best_w) { best_id = 7u; }
 
     // Fine meadow wildflower / clover flecks baked only into close ant-scale bricks where voxels are tiny
-    if (best_id == 6u && voxel_spacing < 0.025 && body.ridge_dist.w < 1.5e9) {
+    if (best_id == 6u && voxel_spacing < 0.025 && use_split) {
         let p_loc = body.cam_frac_1m.xyz + p;
-        let fl_n = value_noise_pow2_lt1(body.cam_cell_1m.xyz, p_loc, 32i, 32.0, body.meta_u32.x + 887u);
+        let fl_n = value_noise_pow2_lt1(body.cam_cell_1m.xyz, p_loc, 32i, 32.0, seed + 887u);
         if (fl_n > 0.84) {
             best_id = 26u;
         }
@@ -1108,7 +1649,7 @@ fn evaluate_single_body_sdf(body: BodyGpu, p: vec3<f32>, voxel_spacing: f32) -> 
 }
 
 fn evaluate_prop_class_at_hit(body: BodyGpu, p: vec3<f32>, d_sphere: f32, hit_voxel: f32) -> vec2<f32> {
-    if (hit_voxel >= 6.5 || body.ridge_dist.w >= 1.5e9) {
+    if (hit_voxel >= 8.5 || body.ridge_dist.w >= 1.5e9) {
         return vec2<f32>(0.0, 0.0);
     }
     let fast_close = body.radial_up_shell.w <= body.rel_pos_radius.w * 0.25 && dot(p, p) < 10000.0 && hit_voxel < 2.0;
@@ -1372,10 +1913,38 @@ fn evaluate_body_material(
                 let tip_col = body.flora_col_pad.rgb * vec3<f32>(1.15, 1.40, 0.46);
                 col = mix(root_col, tip_col, pow(clamp(pvar, 0.0, 1.0), 0.75));
                 rough = 0.76; spec_s = 0.15;
-            } else {
+            } else if (pid < 11.5) {
                 // 11: Gravel / Tiny Stone
                 col = mix(body.ridge_dist.rgb, body.dune_col_pad.rgb, 0.40) * (0.78 + 0.42 * pvar);
                 rough = 0.72; spec_s = 0.20;
+            } else if (pid < 12.5) {
+                // 12: Boreal Conifer Bark
+                col = mix(vec3<f32>(0.115, 0.056, 0.034), body.ridge_dist.rgb * 0.32, 0.22) * (0.85 + 0.28 * pvar);
+                rough = 0.91; spec_s = 0.07;
+            } else if (pid < 13.5) {
+                // 13: Boreal Conifer Blue-Spruce Needles
+                col = mix(body.flora_col_pad.rgb * vec3<f32>(0.46, 0.74, 0.68), vec3<f32>(0.018, 0.048, 0.036), 0.52) * (0.85 + 0.30 * pvar);
+                rough = 0.78; spec_s = 0.12;
+            } else if (pid < 14.5) {
+                // 14: Savanna Acacia Pale Bark
+                col = mix(vec3<f32>(0.22, 0.19, 0.145), body.dune_col_pad.rgb, 0.24) * (0.88 + 0.24 * pvar);
+                rough = 0.86; spec_s = 0.09;
+            } else if (pid < 15.5) {
+                // 15: Savanna Acacia Olive-Sage Canopy
+                col = mix(body.flora_col_pad.rgb * vec3<f32>(1.08, 0.96, 0.58), vec3<f32>(0.082, 0.094, 0.038), 0.45) * (0.86 + 0.28 * pvar);
+                rough = 0.84; spec_s = 0.08;
+            } else if (pid < 16.5) {
+                // 16: Desert Columnar Cactus
+                col = vec3<f32>(0.068, 0.118, 0.056) * (0.86 + 0.28 * pvar);
+                rough = 0.56; spec_s = 0.26;
+            } else if (pid < 17.5) {
+                // 17: Fallen Mossy Nurse Log
+                col = mix(vec3<f32>(0.072, 0.050, 0.032), body.flora_col_pad.rgb * vec3<f32>(0.55, 0.72, 0.42), 0.34) * (0.85 + 0.28 * pvar);
+                rough = 0.92; spec_s = 0.06;
+            } else {
+                // 18: Wild Forest Mushroom
+                col = vec3<f32>(0.36, 0.22, 0.12) * (0.82 + 0.34 * pvar);
+                rough = 0.54; spec_s = 0.24;
             }
         }
     }

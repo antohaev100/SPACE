@@ -2,7 +2,10 @@ use bytemuck::{Pod, Zeroable};
 
 use crate::clipmap::{CLIPMAP_LEVELS, ClipmapManager, toroidal_mod};
 #[cfg(any(target_arch = "wasm32", feature = "native_bench"))]
-use crate::clipmap::{ClipmapUpdateOutput, MAX_ACTIVE_LEVELS, MAX_BRICKS_PER_FRAME};
+use crate::clipmap::{
+    ClipmapUpdateOutput, DEMAND_BUF_U32S, MAX_ACTIVE_LEVELS, MAX_BRICKS_PER_FRAME,
+    MAX_DEMAND_PAGES, MAX_SUB_PAGES, PAGE_SLOTS_PER_LEVEL, SUB_PAGE_SLOTS,
+};
 use crate::solar_system::{
     SolarSystem, Vec3, evaluate_macro_terrain_and_grad, quat_basis, v3_len, v3_norm, v3_sub,
 };
@@ -22,7 +25,7 @@ use crate::profiler::{GpuPassTimings, now_ms};
 pub const MAX_STARS_GPU: usize = 32;
 pub const MAX_PLANETS_GPU: usize = 32;
 pub const MAX_MOONS_GPU: usize = 32;
-pub const MATERIALS_PER_BODY: usize = 32;
+pub const MATERIALS_PER_BODY: usize = 64;
 pub const TOTAL_MATERIALS_GPU: usize = (MAX_PLANETS_GPU + MAX_MOONS_GPU) * MATERIALS_PER_BODY;
 
 pub const SDF_WGSL: &str = include_str!("shaders/sdf.wgsl");
@@ -76,6 +79,8 @@ pub struct BodyGpu {
     pub ice_col_pad: [f32; 4],
     pub dune_col_pad: [f32; 4],
     pub atmo_col_dens: [f32; 4],
+    pub ring_params: [f32; 4],
+    pub ring_axis_pad: [f32; 4],
 }
 
 #[repr(C)]
@@ -94,15 +99,22 @@ pub struct BrickJobGpu {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct SubPageJobGpu {
+    pub page_local_sub: [u32; 4],
+    pub meta: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct ReclaimTaskGpu {
     pub level: u32,
     pub full_clear: u32,
-    pub x_mask: u32,
-    pub y_mask: u32,
-    pub z_mask: u32,
-    pub _pad0: u32,
-    pub _pad1: u32,
-    pub _pad2: u32,
+    pub x_mask_lo: u32,
+    pub x_mask_hi: u32,
+    pub y_mask_lo: u32,
+    pub y_mask_hi: u32,
+    pub z_mask_lo: u32,
+    pub z_mask_hi: u32,
 }
 
 #[repr(C)]
@@ -113,10 +125,10 @@ pub struct ClassifyParamsGpu {
     pub dirty_levels_lo: u32,
     pub dirty_levels_hi: u32,
     pub frame_index: u32,
-    pub _pad0: u32,
+    pub proactive_coarse_min_level: u32,
     pub _pad1: u32,
     pub _pad2: u32,
-    pub active_levels: [[u32; 4]; 4],
+    pub active_levels: [[u32; 4]; 6],
 }
 
 #[repr(C)]
@@ -196,15 +208,16 @@ fn populate_body_materials(
     terrain_roughness: f32,
 ) {
     let is_volcanic = clim.archetype == crate::solar_system::BodyArchetype::RockyVolcanic;
+    let active_volcanic = is_volcanic && clim.volcanism > 0.45;
     let is_wet = clim.wetness > 0.5;
-    let rock_metal = if is_volcanic { 0.16 } else { 0.06 };
+    let rock_metal = if is_volcanic { 0.14 } else { 0.05 };
     let z3 = [0.0; 3];
 
     let default_plain = make_pbr(
         pal.plain,
         0.0,
-        terrain_roughness.clamp(0.35, 0.94),
-        0.22,
+        terrain_roughness.clamp(0.45, 0.94),
+        0.18,
         1.0,
         0.0,
         z3,
@@ -214,84 +227,84 @@ fn populate_body_materials(
         0.0,
         0.0,
         0.0,
-        0.16,
+        0.18,
     );
     for slot in out.iter_mut() {
         *slot = default_plain;
     }
 
-    // 0: Continental Plain / Soil
+    // 0: Continental Plain / Natural Loam Soil
     out[0] = default_plain;
 
     // 1: Deep Ocean Water
     out[1] = make_pbr(
         pal.ocean,
         0.0,
-        0.07,
-        0.85,
-        0.86,
-        0.15,
+        0.06,
+        0.88,
+        0.88,
+        0.14,
         z3,
         0.0,
-        mul3(pal.ocean, [0.45, 1.35, 1.45]),
-        0.18,
+        mul3(pal.ocean, [0.42, 1.38, 1.50]),
+        0.16,
         2.0,
         1.0,
         0.0,
         0.06,
     );
 
-    // 2: Shallow Coastal Lagoon Water
+    // 2: Shallow Coastal Lagoon Water (realistic turquoise Beer-Lambert absorption)
     let shallow_col = mix3(
         [
-            pal.ocean[0] * 1.65 + 0.02,
-            pal.ocean[1] * 1.65 + 0.08,
-            pal.ocean[2] * 1.65 + 0.08,
+            pal.ocean[0] * 1.45 + 0.012,
+            pal.ocean[1] * 1.85 + 0.065,
+            pal.ocean[2] * 1.70 + 0.072,
         ],
         pal.basin,
-        0.30,
+        0.24,
     );
     out[2] = make_pbr(
         shallow_col,
         0.0,
-        0.09,
-        0.78,
+        0.08,
+        0.82,
         0.74,
-        0.12,
+        0.10,
         z3,
         0.0,
-        mul3(shallow_col, [0.55, 1.30, 1.25]),
-        0.30,
+        mul3(shallow_col, [0.50, 1.35, 1.28]),
+        0.32,
         2.0,
         1.0,
         0.0,
         0.08,
     );
 
-    // 3: Glacier / Polar Snow & Ice (strong cyan-white subsurface scattering)
+    // 3: Glacier / Polar Snow & Firn Ice (clean crisp snow with cyan-blue subsurface scattering)
     out[3] = make_pbr(
         pal.ice,
         0.0,
-        0.28,
-        0.52,
+        0.34,
+        0.48,
         0.92,
-        0.10,
+        0.08,
         z3,
         0.0,
-        [0.58, 0.84, 1.0],
-        0.44,
+        [0.44, 0.74, 0.96],
+        0.46,
         0.0,
         0.0,
         0.0,
-        0.10,
+        0.12,
     );
 
-    // 4: Dry Ocean Basin / Silt Bed
+    // 4: Dry Ocean Basin / Silt Bed / Dark Basalt Floor
     out[4] = make_pbr(
-        mix3(pal.ocean, pal.basin, 0.60),
-        if is_volcanic { 0.10 } else { 0.0 },
-        (terrain_roughness + 0.08).clamp(0.35, 0.94),
-        0.18,
+        mix3(pal.ocean, pal.basin, 0.58),
+        if is_volcanic { 0.08 } else { 0.0 },
+        (terrain_roughness + 0.10).clamp(0.45, 0.95),
+        0.16,
         1.0,
         0.0,
         z3,
@@ -299,31 +312,31 @@ fn populate_body_materials(
         z3,
         0.0,
         0.0,
+        0.0,
+        0.0,
+        0.18,
+    );
+
+    // 5: Beach & Wind-Sculpted Sand Dunes (quartz sand, anisotropic wind-ripple sheen)
+    out[5] = make_pbr(
+        pal.dune,
+        0.0,
+        0.74,
+        0.24,
+        1.0,
+        0.34,
+        z3,
+        0.0,
+        scale3(pal.dune, 0.80),
+        0.06,
+        3.0,
         0.0,
         0.0,
         0.16,
     );
 
-    // 5: Beach & Wind-Sculpted Sand Dunes (anisotropic wind-ripple glint)
-    out[5] = make_pbr(
-        pal.dune,
-        0.0,
-        0.70,
-        0.26,
-        1.0,
-        0.32,
-        z3,
-        0.0,
-        scale3(pal.dune, 0.85),
-        0.08,
-        3.0,
-        0.0,
-        0.0,
-        0.14,
-    );
-
-    // 6: Lush Meadow Turf (matte velvety grass + emerald-gold backlit SSS)
-    let meadow_col = mul3(pal.flora, [0.64, 0.90, 0.36]);
+    // 6: Lush Temperate Meadow Turf (authentic desaturated olive-emerald grass, never neon!)
+    let meadow_col = mul3(pal.flora, [0.86, 0.94, 0.62]);
     out[6] = make_pbr(
         meadow_col,
         0.0,
@@ -333,60 +346,60 @@ fn populate_body_materials(
         0.0,
         z3,
         0.0,
-        mul3(pal.flora, [1.10, 1.30, 0.35]),
-        0.36,
+        mul3(pal.flora, [1.22, 1.38, 0.48]),
+        0.34,
         0.0,
         0.0,
-        0.85,
-        0.20,
+        0.82,
+        0.22,
     );
 
-    // 7: Deep Forest Floor / Shaded Moss (harmonized with Meadow for organic voxel biome boundaries)
-    let forest_col = mul3(pal.flora, [0.44, 0.66, 0.34]);
+    // 7: Deep Forest Floor / Shaded Moss & Leaf-Humus Litter
+    let forest_col = mix3(mul3(pal.flora, [0.56, 0.68, 0.44]), [0.065, 0.048, 0.028], 0.34);
     out[7] = make_pbr(
         forest_col,
         0.0,
-        0.94,
+        0.95,
         0.04,
         1.0,
         0.0,
         z3,
         0.0,
-        mul3(pal.flora, [0.82, 1.12, 0.34]),
-        0.26,
+        mul3(pal.flora, [0.86, 1.08, 0.42]),
+        0.22,
         0.0,
         0.0,
-        0.72,
-        0.20,
+        0.62,
+        0.24,
     );
 
-    // 8: Savanna / Dry Steppe
-    let savanna_col = mul3(mix3(pal.flora, pal.dune, 0.58), [0.96, 0.88, 0.56]);
+    // 8: Warm Savanna / Dry Golden-Olive Steppe
+    let savanna_col = mul3(mix3(pal.flora, pal.dune, 0.62), [0.92, 0.84, 0.56]);
     out[8] = make_pbr(
         savanna_col,
         0.0,
-        0.88,
-        0.08,
+        0.89,
+        0.07,
         1.0,
         0.08,
         z3,
         0.0,
-        mul3(savanna_col, [1.15, 1.0, 0.55]),
+        mul3(savanna_col, [1.12, 0.96, 0.52]),
         0.16,
         0.0,
         0.0,
-        0.45,
-        0.18,
+        0.42,
+        0.20,
     );
 
-    // 9: Alpine Rock / Exposed Cliff
+    // 9: Alpine Granite / Exposed Cliff Bedrock
     out[9] = make_pbr(
         pal.ridge,
         rock_metal,
-        0.68,
-        0.32,
+        0.74,
+        0.28,
         1.0,
-        0.15,
+        0.16,
         z3,
         0.0,
         z3,
@@ -394,40 +407,40 @@ fn populate_body_materials(
         3.0,
         0.0,
         0.0,
-        0.18,
+        0.22,
     );
 
-    // 10: High Mountain Peak / Frost Scree
+    // 10: High Mountain Peak / Frost-Shattered Scree
     out[10] = make_pbr(
         pal.peak,
-        rock_metal * 0.5,
-        0.58,
-        0.38,
+        rock_metal * 0.4,
+        0.64,
+        0.34,
         1.0,
         0.10,
         z3,
         0.0,
-        [0.75, 0.88, 0.98],
-        0.10,
+        [0.68, 0.82, 0.95],
+        0.12,
         0.0,
         0.0,
         0.0,
-        0.14,
+        0.18,
     );
 
-    // 11: Inland Lake Water / Dry Salt Playa
+    // 11: Inland Lake Water OR Dry Polygonal Salt Playa
     if is_wet {
-        let lake_col = mul3(pal.ocean, [0.95, 1.25, 1.05]);
+        let lake_col = mul3(pal.ocean, [0.92, 1.32, 1.12]);
         out[11] = make_pbr(
             lake_col,
             0.0,
-            0.08,
-            0.80,
+            0.07,
+            0.84,
             0.78,
-            0.12,
+            0.10,
             z3,
             0.0,
-            mul3(lake_col, [0.55, 1.28, 1.15]),
+            mul3(lake_col, [0.52, 1.28, 1.18]),
             0.26,
             2.0,
             1.0,
@@ -436,233 +449,12 @@ fn populate_body_materials(
         );
     } else {
         out[11] = make_pbr(
-            mix3(pal.dune, [0.68, 0.64, 0.58], 0.50),
-            0.05,
-            0.44,
+            mix3(pal.dune, [0.56, 0.52, 0.46], 0.58),
+            0.04,
             0.48,
+            0.44,
             1.0,
-            0.10,
-            z3,
-            0.0,
-            z3,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.14,
-        );
-    }
-
-    // 12: Tree Trunk (furrowed vertical bark with vertical anisotropy)
-    out[12] = make_pbr(
-        mix3([0.18, 0.11, 0.06], scale3(pal.ridge, 0.38), 0.32),
-        0.0,
-        0.88,
-        0.10,
-        1.0,
-        0.55,
-        z3,
-        0.0,
-        z3,
-        0.0,
-        1.0,
-        0.0,
-        0.0,
-        0.18,
-    );
-
-    // 13: Tree Branches (harmonized bark limbs for seamless trunk-branch junctions)
-    out[13] = make_pbr(
-        mix3([0.20, 0.125, 0.068], scale3(pal.ridge, 0.40), 0.30),
-        0.0,
-        0.87,
-        0.11,
-        1.0,
-        0.52,
-        z3,
-        0.0,
-        z3,
-        0.0,
-        1.0,
-        0.0,
-        0.0,
-        0.18,
-    );
-
-    // 14: Tree Canopy Foliage (translucent shadows + lush sunlit SSS)
-    out[14] = make_pbr(
-        mul3(pal.flora, [0.88, 0.96, 0.78]),
-        0.0,
-        0.82,
-        0.10,
-        0.74,
-        0.0,
-        z3,
-        0.0,
-        mul3(pal.flora, [1.25, 1.45, 0.40]),
-        0.56,
-        0.0,
-        0.0,
-        0.65,
-        0.18,
-    );
-
-    // 15: Boulder (weathered mineral stone)
-    out[15] = make_pbr(
-        mix3(pal.ridge, pal.plain, 0.30),
-        if is_volcanic { 0.22 } else { 0.10 },
-        0.72,
-        0.26,
-        1.0,
-        0.12,
-        z3,
-        0.0,
-        z3,
-        0.0,
-        0.0,
-        0.0,
-        0.0,
-        0.20,
-    );
-
-    // 16: Bush / Tall Shrub (translucent leaves + warm SSS)
-    out[16] = make_pbr(
-        scale3(pal.flora, 0.94),
-        0.0,
-        0.84,
-        0.09,
-        0.80,
-        0.0,
-        z3,
-        0.0,
-        mul3(pal.flora, [1.18, 1.35, 0.38]),
-        0.46,
-        0.0,
-        0.0,
-        0.60,
-        0.18,
-    );
-
-    // 17: Cobble / Large Rock
-    out[17] = make_pbr(
-        mix3(pal.ridge, pal.basin, 0.35),
-        0.08,
-        0.70,
-        0.24,
-        1.0,
-        0.0,
-        z3,
-        0.0,
-        z3,
-        0.0,
-        0.0,
-        0.0,
-        0.0,
-        0.18,
-    );
-
-    // 18: Pinecone / Fruit / Fallen Leaf
-    out[18] = make_pbr(
-        mix3(mul3(pal.flora, [1.35, 0.92, 0.50]), [0.38, 0.20, 0.09], 0.45),
-        0.0,
-        0.72,
-        0.16,
-        1.0,
-        0.0,
-        z3,
-        0.0,
-        [0.85, 0.52, 0.18],
-        0.20,
-        0.0,
-        0.0,
-        0.0,
-        0.14,
-    );
-
-    // 19: Pebble / Acorn / Nut
-    out[19] = make_pbr(
-        mix3(
-            mix3(pal.ridge, pal.dune, 0.45),
-            [0.32, 0.19, 0.10],
-            clim.flora_density * 0.65,
-        ),
-        0.06,
-        0.58,
-        0.28,
-        1.0,
-        0.0,
-        z3,
-        0.0,
-        z3,
-        0.0,
-        0.0,
-        0.0,
-        0.0,
-        0.16,
-    );
-
-    // 20: Natural Pellet / Humus
-    out[20] = make_pbr(
-        mix3([0.22, 0.16, 0.10], scale3(pal.plain, 0.60), 0.40),
-        0.0,
-        0.84,
-        0.10,
-        1.0,
-        0.0,
-        z3,
-        0.0,
-        z3,
-        0.0,
-        0.0,
-        0.0,
-        0.0,
-        0.16,
-    );
-
-    // 21: Sunlit Grass Tuft Crown
-    out[21] = make_pbr(
-        mul3(pal.flora, [0.85, 1.12, 0.38]),
-        0.0,
-        0.88,
-        0.05,
-        0.78,
-        0.0,
-        z3,
-        0.0,
-        mul3(pal.flora, [1.25, 1.48, 0.42]),
-        0.52,
-        0.0,
-        0.0,
-        0.90,
-        0.16,
-    );
-
-    // 22: Gravel / Volcanic Magma Fissure (emissive glow + GI source on volcanic worlds!)
-    if is_volcanic {
-        out[22] = make_pbr(
-            [0.24, 0.04, 0.01],
-            0.0,
-            0.35,
-            0.30,
-            1.0,
-            0.0,
-            [1.0, 0.30, 0.04],
-            3.2,
-            [1.0, 0.45, 0.10],
-            0.25,
-            0.0,
-            0.0,
-            0.0,
-            0.12,
-        );
-    } else {
-        out[22] = make_pbr(
-            mix3(pal.ridge, pal.dune, 0.40),
-            0.10,
-            0.68,
-            0.26,
-            1.0,
-            0.0,
+            0.08,
             z3,
             0.0,
             z3,
@@ -674,32 +466,253 @@ fn populate_body_materials(
         );
     }
 
-    // 23: Gas Giant Cloud Zone (bright swirling cloud deck)
-    out[23] = make_pbr(
-        mix3(pal.plain, pal.peak, 0.35),
+    // 12: Broadleaf Oak Trunk Bark (weathered dark gray-brown furrowed bark)
+    out[12] = make_pbr(
+        mix3([0.088, 0.062, 0.042], scale3(pal.ridge, 0.34), 0.30),
+        0.0,
+        0.92,
+        0.06,
+        1.0,
+        0.58,
+        z3,
+        0.0,
+        z3,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.24,
+    );
+
+    // 13: Broadleaf Oak Branches & Boughs
+    out[13] = make_pbr(
+        mix3([0.105, 0.074, 0.050], scale3(pal.ridge, 0.36), 0.28),
+        0.0,
+        0.90,
+        0.07,
+        1.0,
+        0.52,
+        z3,
+        0.0,
+        z3,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.22,
+    );
+
+    // 14: Broadleaf Oak Canopy Foliage (natural mottled olive-emerald leaves with translucent sunlight SSS)
+    out[14] = make_pbr(
+        mul3(pal.flora, [0.92, 1.02, 0.72]),
+        0.0,
+        0.84,
+        0.08,
+        0.66,
+        0.0,
+        z3,
+        0.0,
+        mul3(pal.flora, [1.45, 1.65, 0.42]),
+        0.64,
+        0.0,
+        0.0,
+        0.62,
+        0.28,
+    );
+
+    // 15: Angular Weathered Boulder
+    out[15] = make_pbr(
+        mix3(pal.ridge, pal.plain, 0.28),
+        if is_volcanic { 0.16 } else { 0.06 },
+        0.78,
+        0.22,
+        1.0,
+        0.12,
+        z3,
+        0.0,
+        z3,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.24,
+    );
+
+    // 16: Understory Fern / Shrub / Thicket
+    out[16] = make_pbr(
+        mul3(pal.flora, [0.80, 0.96, 0.66]),
+        0.0,
+        0.86,
+        0.07,
+        0.72,
+        0.0,
+        z3,
+        0.0,
+        mul3(pal.flora, [1.32, 1.50, 0.42]),
+        0.52,
+        0.0,
+        0.0,
+        0.58,
+        0.24,
+    );
+
+    // 17: Angular Cobble / Talus Stone
+    out[17] = make_pbr(
+        mix3(pal.ridge, pal.basin, 0.36),
+        0.06,
+        0.74,
+        0.22,
+        1.0,
+        0.0,
+        z3,
+        0.0,
+        z3,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.22,
+    );
+
+    // 18: Fallen Leaf / Pinecone / Twigs Litter
+    out[18] = make_pbr(
+        mix3(mul3(pal.flora, [1.45, 0.90, 0.44]), [0.19, 0.10, 0.042], 0.55),
         0.0,
         0.78,
         0.12,
         1.0,
-        0.40,
+        0.0,
         z3,
         0.0,
-        mix3(pal.peak, pal.dune, 0.40),
-        0.35,
+        [0.65, 0.36, 0.12],
+        0.20,
+        0.0,
+        0.0,
+        0.0,
+        0.18,
+    );
+
+    // 19: River Pebble / Acorn / Nut
+    out[19] = make_pbr(
+        mix3(
+            mix3(pal.ridge, pal.dune, 0.42),
+            [0.18, 0.11, 0.055],
+            clim.flora_density * 0.58,
+        ),
+        0.05,
+        0.62,
+        0.26,
+        1.0,
+        0.0,
+        z3,
+        0.0,
+        z3,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.18,
+    );
+
+    // 20: Forest Humus / Organic Loam Clod
+    out[20] = make_pbr(
+        mix3([0.095, 0.068, 0.042], scale3(pal.plain, 0.55), 0.38),
+        0.0,
+        0.88,
+        0.08,
+        1.0,
+        0.0,
+        z3,
+        0.0,
+        z3,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.20,
+    );
+
+    // 21: Sunlit Grass Tussock Crown
+    out[21] = make_pbr(
+        mul3(pal.flora, [1.05, 1.18, 0.54]),
+        0.0,
+        0.88,
+        0.05,
+        0.76,
+        0.0,
+        z3,
+        0.0,
+        mul3(pal.flora, [1.40, 1.56, 0.46]),
+        0.54,
+        0.0,
+        0.0,
+        0.88,
+        0.20,
+    );
+
+    // 22: Fine Gravel / Grit OR Active Glowing Magma Fissure (only on active volcanic worlds!)
+    if active_volcanic {
+        out[22] = make_pbr(
+            [0.16, 0.025, 0.008],
+            0.0,
+            0.38,
+            0.26,
+            1.0,
+            0.0,
+            [1.0, 0.28, 0.03],
+            3.8,
+            [1.0, 0.42, 0.08],
+            0.30,
+            0.0,
+            0.0,
+            0.0,
+            0.16,
+        );
+    } else {
+        out[22] = make_pbr(
+            mix3(pal.ridge, pal.dune, 0.38),
+            0.08,
+            0.72,
+            0.24,
+            1.0,
+            0.0,
+            z3,
+            0.0,
+            z3,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.20,
+        );
+    }
+
+    // 23: Gas Giant Bright Ammonia Cloud Zone
+    out[23] = make_pbr(
+        mix3(pal.plain, pal.peak, 0.40),
+        0.0,
+        0.80,
+        0.10,
+        1.0,
+        0.42,
+        z3,
+        0.0,
+        mix3(pal.peak, pal.dune, 0.38),
+        0.38,
         3.0,
         0.0,
         0.0,
-        0.10,
+        0.14,
     );
 
-    // 24: Gas Giant Storm Belt (deep atmospheric eddy band)
+    // 24: Gas Giant Deep Equatorial Storm Belt
     out[24] = make_pbr(
-        mix3(pal.ridge, pal.basin, 0.35),
+        mix3(pal.ridge, pal.basin, 0.36),
         0.0,
-        0.74,
-        0.14,
+        0.76,
+        0.12,
         1.0,
-        0.45,
+        0.46,
         z3,
         0.0,
         pal.dune,
@@ -707,30 +720,30 @@ fn populate_body_materials(
         3.0,
         0.0,
         0.0,
-        0.10,
+        0.14,
     );
 
-    // 25: Frozen Sea Ice / Slush Pack
+    // 25: Frozen Sea Ice / Cracked Pack Ice
     out[25] = make_pbr(
-        mix3(pal.ocean, pal.ice, 0.78),
+        mix3(pal.ocean, pal.ice, 0.80),
         0.0,
-        0.24,
-        0.58,
+        0.22,
+        0.62,
         0.90,
         0.12,
         z3,
         0.0,
-        [0.52, 0.80, 0.96],
-        0.38,
+        [0.46, 0.78, 0.96],
+        0.42,
         0.0,
         0.35,
         0.0,
-        0.10,
+        0.14,
     );
 
-    // 26: Meadow Wildflower / Clover Accent (softened so ant-scale meadows stay lush & natural)
+    // 26: Meadow Wildflower / Clover Accent (natural muted cream-gold)
     out[26] = make_pbr(
-        mix3(meadow_col, [0.80, 0.80, 0.44], 0.52),
+        mix3(meadow_col, [0.68, 0.64, 0.32], 0.50),
         0.0,
         0.86,
         0.05,
@@ -738,20 +751,20 @@ fn populate_body_materials(
         0.0,
         z3,
         0.0,
-        [0.90, 0.88, 0.48],
+        [0.82, 0.78, 0.42],
         0.38,
         0.0,
         0.0,
-        0.65,
-        0.10,
+        0.62,
+        0.12,
     );
 
-    // 27: Exposed Metallic Mineral Vein (anisotropic brushed metallic rock)
+    // 27: Exposed Metallic Mineral Vein (weathered pyritic/iron ore)
     out[27] = make_pbr(
-        mix3(pal.ridge, [0.76, 0.72, 0.64], 0.55),
-        0.72,
-        0.26,
-        0.82,
+        mix3(pal.ridge, [0.58, 0.54, 0.46], 0.52),
+        0.68,
+        0.30,
+        0.78,
         1.0,
         0.38,
         z3,
@@ -761,33 +774,33 @@ fn populate_body_materials(
         3.0,
         0.0,
         0.0,
-        0.12,
+        0.16,
     );
 
-    // 28: Gas Giant Warm Mid-Tone Cloud Deck (smooth transition between bright zone 23 & storm belt 24)
+    // 28: Gas Giant Warm Mid-Tone Cloud Deck
     out[28] = make_pbr(
-        mix3(pal.plain, pal.dune, 0.46),
+        mix3(pal.plain, pal.dune, 0.48),
         0.0,
-        0.76,
-        0.13,
+        0.78,
+        0.11,
         1.0,
         0.42,
         z3,
         0.0,
         mix3(pal.dune, pal.peak, 0.35),
-        0.30,
+        0.32,
         3.0,
         0.0,
         0.0,
-        0.10,
+        0.14,
     );
 
-    // 29: Gas Giant Cool Shear Band (deep transition between mid-tone deck 28 & storm belt 24)
+    // 29: Gas Giant Cool Shear Band
     out[29] = make_pbr(
-        mix3(pal.plain, pal.ridge, 0.52),
+        mix3(pal.plain, pal.ridge, 0.54),
         0.0,
-        0.75,
-        0.13,
+        0.76,
+        0.12,
         1.0,
         0.44,
         z3,
@@ -797,7 +810,405 @@ fn populate_body_materials(
         3.0,
         0.0,
         0.0,
+        0.14,
+    );
+
+    // --- Extended Realistic Natural Material Library (IDs 30..51) ---
+
+    // 30: Boreal Conifer / Redwood-Pine Bark (warm russet-brown scaly furrowed bark)
+    out[30] = make_pbr(
+        mix3([0.115, 0.056, 0.034], scale3(pal.ridge, 0.32), 0.22),
+        0.0,
+        0.91,
+        0.07,
+        1.0,
+        0.62,
+        z3,
+        0.0,
+        z3,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.24,
+    );
+
+    // 31: Boreal Conifer Dark Blue-Spruce Needles (deep evergreen pine-spruce, waxy needle sheen)
+    out[31] = make_pbr(
+        mix3(mul3(pal.flora, [0.46, 0.74, 0.68]), [0.018, 0.048, 0.036], 0.52),
+        0.0,
+        0.78,
+        0.12,
+        0.74,
+        0.0,
+        z3,
+        0.0,
+        [0.08, 0.22, 0.10],
+        0.40,
+        0.0,
+        0.0,
+        0.48,
+        0.26,
+    );
+
+    // 32: Pale Savanna Acacia / Birch Bark (sun-bleached silvery-tan bark)
+    out[32] = make_pbr(
+        mix3([0.22, 0.19, 0.145], pal.dune, 0.24),
+        0.0,
+        0.86,
+        0.09,
+        1.0,
+        0.48,
+        z3,
+        0.0,
+        z3,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.22,
+    );
+
+    // 33: Savanna Acacia Olive-Sage Umbrella Canopy
+    out[33] = make_pbr(
+        mix3(mul3(pal.flora, [1.08, 0.96, 0.58]), [0.082, 0.094, 0.038], 0.45),
+        0.0,
+        0.84,
+        0.08,
+        0.64,
+        0.0,
+        z3,
+        0.0,
+        [0.24, 0.28, 0.08],
+        0.58,
+        0.0,
+        0.0,
+        0.58,
+        0.26,
+    );
+
+    // 34: Waxy Desert Columnar Cactus (ribbed muted sage-green succulent)
+    out[34] = make_pbr(
+        [0.068, 0.118, 0.056],
+        0.0,
+        0.56,
+        0.26,
+        1.0,
+        0.40,
+        z3,
+        0.0,
+        [0.14, 0.26, 0.10],
+        0.24,
+        1.0,
+        0.0,
+        0.18,
+        0.18,
+    );
+
+    // 35: Fallen Mossy Nurse Log (damp dark cedar heartwood with moss patina)
+    out[35] = make_pbr(
+        mix3([0.072, 0.050, 0.032], mul3(pal.flora, [0.55, 0.72, 0.42]), 0.34),
+        0.0,
+        0.92,
+        0.06,
+        1.0,
+        0.44,
+        z3,
+        0.0,
+        mul3(pal.flora, [0.65, 0.88, 0.35]),
+        0.16,
+        1.0,
+        0.0,
+        0.40,
+        0.26,
+    );
+
+    // 36: Forest Wild Mushroom / Shelf Fungus (creamy-russet fungal cap with warm waxy SSS)
+    out[36] = make_pbr(
+        [0.36, 0.22, 0.12],
+        0.0,
+        0.54,
+        0.24,
+        0.94,
+        0.0,
+        z3,
+        0.0,
+        [0.58, 0.36, 0.18],
+        0.48,
+        0.0,
+        0.0,
+        0.15,
+        0.14,
+    );
+
+    // 37: Wet Dark Tidal Beach Sand (low roughness, mirror sheen from ocean surf)
+    out[37] = make_pbr(
+        scale3(pal.dune, 0.46),
+        0.0,
+        0.16,
+        0.68,
+        1.0,
+        0.14,
+        z3,
+        0.0,
+        z3,
+        0.0,
+        3.0,
+        0.30,
+        0.0,
+        0.14,
+    );
+
+    // 38: Shoreline Breaking Surf Foam
+    out[38] = make_pbr(
+        [0.64, 0.68, 0.70],
+        0.0,
+        0.58,
+        0.34,
+        0.92,
+        0.0,
+        z3,
+        0.0,
+        [0.72, 0.84, 0.90],
+        0.36,
+        0.0,
+        0.40,
+        0.0,
+        0.12,
+    );
+
+    // 39: Shallow Coral Reef Limestone / Atoll Shelf
+    out[39] = make_pbr(
+        mix3(pal.dune, [0.06, 0.24, 0.22], 0.42),
+        0.0,
+        0.22,
+        0.64,
+        0.78,
         0.10,
+        z3,
+        0.0,
+        [0.10, 0.42, 0.40],
+        0.34,
+        2.0,
+        1.0,
+        0.0,
+        0.16,
+    );
+
+    // 40: Stratified Red Canyon Sandstone (Navajo iron-oxide terracotta strata)
+    out[40] = make_pbr(
+        mix3(pal.ridge, [0.30, 0.115, 0.056], 0.62),
+        0.02,
+        0.82,
+        0.18,
+        1.0,
+        0.24,
+        z3,
+        0.0,
+        z3,
+        0.0,
+        3.0,
+        0.0,
+        0.0,
+        0.28,
+    );
+
+    // 41: Badland Ochre Shale & Bentonite Clay
+    out[41] = make_pbr(
+        mix3(pal.plain, [0.34, 0.24, 0.14], 0.56),
+        0.0,
+        0.84,
+        0.16,
+        1.0,
+        0.20,
+        z3,
+        0.0,
+        z3,
+        0.0,
+        3.0,
+        0.0,
+        0.0,
+        0.26,
+    );
+
+    // 42: Sun-Varnished Desert Pavement / Reg (dark manganese-varnished desert cobble flat)
+    out[42] = make_pbr(
+        mix3(scale3(pal.ridge, 0.65), [0.16, 0.11, 0.075], 0.50),
+        0.08,
+        0.58,
+        0.32,
+        1.0,
+        0.12,
+        z3,
+        0.0,
+        z3,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.22,
+    );
+
+    // 43: Deep Blue Glacial Crevasse Ice (dense translucent sapphire-cyan glacier wall)
+    out[43] = make_pbr(
+        [0.14, 0.36, 0.56],
+        0.0,
+        0.14,
+        0.74,
+        0.84,
+        0.16,
+        z3,
+        0.0,
+        [0.16, 0.62, 0.94],
+        0.68,
+        0.0,
+        0.0,
+        0.0,
+        0.16,
+    );
+
+    // 44: Sub-Arctic Tundra Lichen & Cushion Moss
+    out[44] = make_pbr(
+        mix3(mul3(pal.flora, [0.90, 0.86, 0.62]), [0.18, 0.17, 0.11], 0.52),
+        0.0,
+        0.92,
+        0.06,
+        1.0,
+        0.0,
+        z3,
+        0.0,
+        [0.24, 0.24, 0.14],
+        0.18,
+        0.0,
+        0.0,
+        0.52,
+        0.24,
+    );
+
+    // 45: Cooled Ropy Pahoehoe Basalt Lava (dark glassy obsidian-tinted basalt)
+    out[45] = make_pbr(
+        [0.048, 0.046, 0.050],
+        0.14,
+        0.44,
+        0.48,
+        1.0,
+        0.32,
+        z3,
+        0.0,
+        z3,
+        0.0,
+        3.0,
+        0.0,
+        0.0,
+        0.24,
+    );
+
+    // 46: Volcanic Sulfur & Hydrothermal Silica Crust (mineral ochre-yellow deposits)
+    out[46] = make_pbr(
+        [0.36, 0.30, 0.085],
+        0.02,
+        0.80,
+        0.18,
+        1.0,
+        0.0,
+        z3,
+        0.0,
+        [0.44, 0.36, 0.10],
+        0.12,
+        0.0,
+        0.0,
+        0.0,
+        0.22,
+    );
+
+    // 47: Lunar Dark Mare Basalt (authentic low-albedo charcoal-gray lunar maria)
+    out[47] = make_pbr(
+        mix3(pal.ocean, [0.068, 0.070, 0.074], 0.55),
+        0.06,
+        0.88,
+        0.14,
+        1.0,
+        0.0,
+        z3,
+        0.0,
+        z3,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.22,
+    );
+
+    // 48: Lunar Bright Impact Ejecta & Highland Regolith (dusty pale gray anorthosite)
+    out[48] = make_pbr(
+        mix3(pal.ridge, [0.28, 0.28, 0.29], 0.52),
+        0.04,
+        0.90,
+        0.12,
+        1.0,
+        0.0,
+        z3,
+        0.0,
+        z3,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.24,
+    );
+
+    // 49: Gas Giant Great Anticyclonic Storm Eye (deep brick-rust/ochre vortex)
+    out[49] = make_pbr(
+        mix3(pal.basin, [0.42, 0.16, 0.07], 0.55),
+        0.0,
+        0.74,
+        0.14,
+        1.0,
+        0.48,
+        z3,
+        0.0,
+        [0.48, 0.22, 0.10],
+        0.30,
+        3.0,
+        0.0,
+        0.0,
+        0.16,
+    );
+
+    // 50: Gas Giant Polar Slate/Indigo Haze
+    out[50] = make_pbr(
+        mix3(pal.ocean, pal.atmo_color, 0.38),
+        0.0,
+        0.80,
+        0.10,
+        1.0,
+        0.35,
+        z3,
+        0.0,
+        pal.atmo_color,
+        0.22,
+        3.0,
+        0.0,
+        0.0,
+        0.14,
+    );
+
+    // 51: Damp Mossy Cliff / Riverbed Slate
+    out[51] = make_pbr(
+        mix3(scale3(pal.ridge, 0.58), mul3(pal.flora, [0.52, 0.70, 0.42]), 0.36),
+        0.05,
+        0.46,
+        0.42,
+        1.0,
+        0.14,
+        z3,
+        0.0,
+        z3,
+        0.0,
+        3.0,
+        0.0,
+        0.28,
+        0.24,
     );
 }
 
@@ -969,7 +1380,12 @@ pub fn pack_scene(
                 p.palette.ridge[2],
                 cam_dist as f32,
             ],
-            peak_pad: [p.palette.peak[0], p.palette.peak[1], p.palette.peak[2], 0.0],
+            peak_pad: [
+                p.palette.peak[0],
+                p.palette.peak[1],
+                p.palette.peak[2],
+                p.climate.volcanism,
+            ],
             far_tint: [
                 p.palette.far_tint[0],
                 p.palette.far_tint[1],
@@ -1000,19 +1416,41 @@ pub fn pack_scene(
                 p.palette.ocean[2],
                 p.climate.archetype.as_u32() as f32,
             ],
-            flora_col_pad: [p.palette.flora[0], p.palette.flora[1], p.palette.flora[2], 0.0],
+            flora_col_pad: [
+                p.palette.flora[0],
+                p.palette.flora[1],
+                p.palette.flora[2],
+                p.climate.cloud_cover,
+            ],
             ice_col_pad: [
                 p.palette.ice[0],
                 p.palette.ice[1],
                 p.palette.ice[2],
                 p.climate.atmo_height_m as f32,
             ],
-            dune_col_pad: [p.palette.dune[0], p.palette.dune[1], p.palette.dune[2], 0.0],
+            dune_col_pad: [
+                p.palette.dune[0],
+                p.palette.dune[1],
+                p.palette.dune[2],
+                p.climate.ring_tint_warmth,
+            ],
             atmo_col_dens: [
                 p.palette.atmo_color[0],
                 p.palette.atmo_color[1],
                 p.palette.atmo_color[2],
                 p.climate.atmo_density,
+            ],
+            ring_params: [
+                p.climate.ring_inner_r,
+                p.climate.ring_outer_r,
+                p.climate.ring_density,
+                p.climate.crater_density,
+            ],
+            ring_axis_pad: [
+                p.climate.ring_axis[0],
+                p.climate.ring_axis[1],
+                p.climate.ring_axis[2],
+                0.0,
             ],
         };
     }
@@ -1072,7 +1510,12 @@ pub fn pack_scene(
                 m.palette.ridge[2],
                 cam_dist as f32,
             ],
-            peak_pad: [m.palette.peak[0], m.palette.peak[1], m.palette.peak[2], 0.0],
+            peak_pad: [
+                m.palette.peak[0],
+                m.palette.peak[1],
+                m.palette.peak[2],
+                m.climate.volcanism,
+            ],
             far_tint: [
                 m.palette.far_tint[0],
                 m.palette.far_tint[1],
@@ -1103,35 +1546,57 @@ pub fn pack_scene(
                 m.palette.ocean[2],
                 m.climate.archetype.as_u32() as f32,
             ],
-            flora_col_pad: [m.palette.flora[0], m.palette.flora[1], m.palette.flora[2], 0.0],
+            flora_col_pad: [
+                m.palette.flora[0],
+                m.palette.flora[1],
+                m.palette.flora[2],
+                m.climate.cloud_cover,
+            ],
             ice_col_pad: [
                 m.palette.ice[0],
                 m.palette.ice[1],
                 m.palette.ice[2],
                 m.climate.atmo_height_m as f32,
             ],
-            dune_col_pad: [m.palette.dune[0], m.palette.dune[1], m.palette.dune[2], 0.0],
+            dune_col_pad: [
+                m.palette.dune[0],
+                m.palette.dune[1],
+                m.palette.dune[2],
+                m.climate.ring_tint_warmth,
+            ],
             atmo_col_dens: [
                 m.palette.atmo_color[0],
                 m.palette.atmo_color[1],
                 m.palette.atmo_color[2],
                 m.climate.atmo_density,
             ],
+            ring_params: [
+                m.climate.ring_inner_r,
+                m.climate.ring_outer_r,
+                m.climate.ring_density,
+                m.climate.crater_density,
+            ],
+            ring_axis_pad: [
+                m.climate.ring_axis[0],
+                m.climate.ring_axis[1],
+                m.climate.ring_axis[2],
+                0.0,
+            ],
         };
     }
 
     let mut level_metas = [LevelMetaGpu::zeroed(); CLIPMAP_LEVELS];
     for (l, lvl) in clipmap.levels.iter().enumerate() {
-        let b_l = lvl.brick_size;
-        let rx = (lvl.origin_brick[0] as f64) * b_l - state.position[0];
-        let ry = (lvl.origin_brick[1] as f64) * b_l - state.position[1];
-        let rz = (lvl.origin_brick[2] as f64) * b_l - state.position[2];
+        let p_l = lvl.page_size;
+        let rx = (lvl.origin_page[0] as f64) * p_l - state.position[0];
+        let ry = (lvl.origin_page[1] as f64) * p_l - state.position[1];
+        let rz = (lvl.origin_page[2] as f64) * p_l - state.position[2];
         level_metas[l] = LevelMetaGpu {
             rel_origin_voxel: [rx as f32, ry as f32, rz as f32, lvl.voxel_spacing as f32],
             origin_mod: [
-                toroidal_mod(lvl.origin_brick[0]) as u32,
-                toroidal_mod(lvl.origin_brick[1]) as u32,
-                toroidal_mod(lvl.origin_brick[2]) as u32,
+                toroidal_mod(lvl.origin_page[0]) as u32,
+                toroidal_mod(lvl.origin_page[1]) as u32,
+                toroidal_mod(lvl.origin_page[2]) as u32,
                 u32::from(lvl.active_this_frame),
             ],
         };
@@ -1152,9 +1617,7 @@ mod gpu {
     use std::sync::{Arc, Mutex};
 
     use super::*;
-    use crate::clipmap::{
-        ATLAS_MAX_BRICKS, ATLAS_TEXEL_DIM, ATLAS_TEXEL_DIM_Z, GRID_SLOTS_PER_LEVEL,
-    };
+    use crate::clipmap::{ATLAS_MAX_BRICKS, ATLAS_TEXEL_DIM, ATLAS_TEXEL_DIM_Z};
 
     const ALLOC_STATE_U32S: usize = 128;
     const STATS_READBACK_BYTES: u64 = 16; // [free_top, job_count, total_baked, total_freed]
@@ -1268,7 +1731,17 @@ mod gpu {
         material_buf: wgpu::Buffer,
         uploaded_material_seed: Option<u64>,
         level_meta_buf: wgpu::Buffer,
-        pointer_grid_buf: wgpu::Buffer,
+        page_grid_buf: wgpu::Buffer,
+        sub_page_buf: wgpu::Buffer,
+        #[allow(dead_code)]
+        sub_page_free_stack_buf: wgpu::Buffer,
+        #[allow(dead_code)]
+        sub_page_meta_buf: wgpu::Buffer,
+        #[allow(dead_code)]
+        reclaim_sub_queue_buf: wgpu::Buffer,
+        #[allow(dead_code)]
+        sub_page_job_buf: wgpu::Buffer,
+        demand_buf: wgpu::Buffer,
         #[allow(dead_code)]
         free_stack_buf: wgpu::Buffer,
         alloc_state_buf: wgpu::Buffer,
@@ -1276,6 +1749,8 @@ mod gpu {
         brick_job_buf: wgpu::Buffer,
         classify_params_buf: wgpu::Buffer,
         reclaim_task_buf: wgpu::Buffer,
+        reclaim_sub_indirect_buf: wgpu::Buffer,
+        classify_sub_indirect_buf: wgpu::Buffer,
         bake_indirect_buf: wgpu::Buffer,
         #[allow(dead_code)]
         brick_bake_frame_buf: wgpu::Buffer,
@@ -1307,10 +1782,16 @@ mod gpu {
 
         // Pipelines
         reset_alloc_pipeline: wgpu::ComputePipeline,
-        reclaim_cells_pipeline: wgpu::ComputePipeline,
-        prepare_classify_pipeline: wgpu::ComputePipeline,
-        classify_frustum_pipeline: wgpu::ComputePipeline,
-        classify_sphere_pipeline: wgpu::ComputePipeline,
+        prepare_frame_pipeline: wgpu::ComputePipeline,
+        reclaim_pages_pipeline: wgpu::ComputePipeline,
+        prepare_reclaim_sub_indirect_pipeline: wgpu::ComputePipeline,
+        reclaim_sub_pages_pipeline: wgpu::ComputePipeline,
+        prepare_caps_pipeline: wgpu::ComputePipeline,
+        classify_pages_pipeline: wgpu::ComputePipeline,
+        alloc_demand_pages_pipeline: wgpu::ComputePipeline,
+        alloc_demand_bricks_pipeline: wgpu::ComputePipeline,
+        prepare_sub_classify_indirect_pipeline: wgpu::ComputePipeline,
+        classify_sub_pages_pipeline: wgpu::ComputePipeline,
         prepare_bake_indirect_pipeline: wgpu::ComputePipeline,
         bake_brick_pipeline: wgpu::ComputePipeline,
         prepass_pipeline: wgpu::RenderPipeline,
@@ -1322,10 +1803,16 @@ mod gpu {
 
         // Bind Groups
         reset_alloc_bg: wgpu::BindGroup,
-        reclaim_cells_bg: wgpu::BindGroup,
-        prepare_classify_bg: wgpu::BindGroup,
-        classify_frustum_bg: wgpu::BindGroup,
-        classify_sphere_bg: wgpu::BindGroup,
+        prepare_frame_bg: wgpu::BindGroup,
+        reclaim_pages_bg: wgpu::BindGroup,
+        prepare_reclaim_sub_indirect_bg: wgpu::BindGroup,
+        reclaim_sub_pages_bg: wgpu::BindGroup,
+        prepare_caps_bg: wgpu::BindGroup,
+        classify_pages_bg: wgpu::BindGroup,
+        alloc_demand_pages_bg: wgpu::BindGroup,
+        alloc_demand_bricks_bg: wgpu::BindGroup,
+        prepare_sub_classify_indirect_bg: wgpu::BindGroup,
+        classify_sub_pages_bg: wgpu::BindGroup,
         prepare_bake_indirect_bg: wgpu::BindGroup,
         bake_brick_bg: wgpu::BindGroup,
         prepass_bg: wgpu::BindGroup,
@@ -1563,10 +2050,47 @@ mod gpu {
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            // All 54 toroidal 32^3 pointer grids (~6.75 MB, zeroed = GPU_CELL_UNINIT)
-            let pointer_grid_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("ClipmapPointerGrids54"),
-                size: (CLIPMAP_LEVELS * GRID_SLOTS_PER_LEVEL * std::mem::size_of::<u32>()) as u64,
+            // L1 Macro-Page Tables: 54 levels x 64^3 u32 = 54.0 MB VRAM (zeroed = GPU_PAGE_UNINIT)
+            let page_grid_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ClipmapPageGrids54x64"),
+                size: (CLIPMAP_LEVELS * PAGE_SLOTS_PER_LEVEL * std::mem::size_of::<u32>()) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            // L2 Sparse Sub-Page Pool: 16,384 x 8^3 u32 = 32.0 MB VRAM (zeroed = GPU_CELL_UNINIT)
+            let sub_page_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ClipmapSubPagesPool"),
+                size: (MAX_SUB_PAGES as usize * SUB_PAGE_SLOTS * std::mem::size_of::<u32>()) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let sub_page_free_stack_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("SubPageFreeStack"),
+                size: (MAX_SUB_PAGES as usize * std::mem::size_of::<u32>()) as u64,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            });
+            let sub_page_meta_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("SubPageMetaBuf"),
+                size: (MAX_SUB_PAGES as usize * std::mem::size_of::<u32>()) as u64,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            });
+            let reclaim_sub_queue_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ReclaimSubQueueBuf"),
+                size: (MAX_SUB_PAGES as usize * std::mem::size_of::<u32>()) as u64,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            });
+            let sub_page_job_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("SubPageClassifyJobs"),
+                size: (MAX_DEMAND_PAGES * std::mem::size_of::<SubPageJobGpu>()) as u64,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            });
+            let demand_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("RayGuidedDemandBuf"),
+                size: (DEMAND_BUF_U32S * std::mem::size_of::<u32>()) as u64,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
@@ -1598,6 +2122,18 @@ mod gpu {
                 label: Some("ReclaimTasksBuffer"),
                 size: (CLIPMAP_LEVELS * std::mem::size_of::<ReclaimTaskGpu>()) as u64,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let reclaim_sub_indirect_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ReclaimSubIndirectDispatchBuf"),
+                size: 16,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT,
+                mapped_at_creation: false,
+            });
+            let classify_sub_indirect_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ClassifySubIndirectDispatchBuf"),
+                size: 16,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT,
                 mapped_at_creation: false,
             });
             let bake_indirect_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -1699,13 +2235,26 @@ mod gpu {
                 })
             };
             let reset_alloc_pipeline = make_compute("ResetAllocatorPipeline", "reset_allocator");
-            let reclaim_cells_pipeline = make_compute("ReclaimCellsPipeline", "reclaim_cells");
-            let prepare_classify_pipeline =
-                make_compute("PrepareClassifyPipeline", "prepare_classify");
-            let classify_frustum_pipeline =
-                make_compute("ClassifyFrustumPipeline", "classify_cells_frustum");
-            let classify_sphere_pipeline =
-                make_compute("ClassifySpherePipeline", "classify_cells_sphere");
+            let prepare_frame_pipeline = make_compute("PrepareFramePipeline", "prepare_frame");
+            let reclaim_pages_pipeline = make_compute("ReclaimPagesPipeline", "reclaim_pages");
+            let prepare_reclaim_sub_indirect_pipeline = make_compute(
+                "PrepareReclaimSubIndirectPipeline",
+                "prepare_reclaim_sub_indirect",
+            );
+            let reclaim_sub_pages_pipeline =
+                make_compute("ReclaimSubPagesPipeline", "reclaim_sub_pages");
+            let prepare_caps_pipeline = make_compute("PrepareCapsPipeline", "prepare_caps");
+            let classify_pages_pipeline = make_compute("ClassifyPagesPipeline", "classify_pages");
+            let alloc_demand_pages_pipeline =
+                make_compute("AllocDemandPagesPipeline", "alloc_demand_pages");
+            let alloc_demand_bricks_pipeline =
+                make_compute("AllocDemandBricksPipeline", "alloc_demand_bricks");
+            let prepare_sub_classify_indirect_pipeline = make_compute(
+                "PrepareSubClassifyIndirectPipeline",
+                "prepare_sub_classify_indirect",
+            );
+            let classify_sub_pages_pipeline =
+                make_compute("ClassifySubPagesPipeline", "classify_sub_pages");
             let prepare_bake_indirect_pipeline =
                 make_compute("PrepareBakeIndirectPipeline", "prepare_bake_indirect");
             let bake_brick_pipeline = make_compute("BakeBricksPipeline", "bake_bricks");
@@ -1892,20 +2441,39 @@ mod gpu {
                         binding: 6,
                         resource: alloc_state_buf.as_entire_binding(),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 14,
+                        resource: sub_page_free_stack_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 15,
+                        resource: sub_page_meta_buf.as_entire_binding(),
+                    },
                 ],
             });
 
-            let reclaim_cells_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("ReclaimCellsBG"),
-                layout: &reclaim_cells_pipeline.get_bind_group_layout(0),
+            let prepare_frame_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("PrepareFrameBG"),
+                layout: &prepare_frame_pipeline.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: alloc_state_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 8,
+                        resource: classify_params_buf.as_entire_binding(),
+                    },
+                ],
+            });
+
+            let reclaim_pages_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ReclaimPagesBG"),
+                layout: &reclaim_pages_pipeline.get_bind_group_layout(0),
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 4,
-                        resource: pointer_grid_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: free_stack_buf.as_entire_binding(),
+                        resource: page_grid_buf.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 6,
@@ -1919,13 +2487,93 @@ mod gpu {
                         binding: 9,
                         resource: reclaim_task_buf.as_entire_binding(),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 14,
+                        resource: sub_page_free_stack_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 15,
+                        resource: sub_page_meta_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 16,
+                        resource: reclaim_sub_queue_buf.as_entire_binding(),
+                    },
                 ],
             });
 
-            let prepare_classify_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("PrepareClassifyBG"),
-                layout: &prepare_classify_pipeline.get_bind_group_layout(0),
+            let prepare_reclaim_sub_indirect_bg =
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("PrepareReclaimSubIndirectBG"),
+                    layout: &prepare_reclaim_sub_indirect_pipeline.get_bind_group_layout(0),
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 6,
+                            resource: alloc_state_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 19,
+                            resource: reclaim_sub_indirect_buf.as_entire_binding(),
+                        },
+                    ],
+                });
+
+            let reclaim_sub_pages_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ReclaimSubPagesBG"),
+                layout: &reclaim_sub_pages_pipeline.get_bind_group_layout(0),
                 entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: free_stack_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: alloc_state_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 13,
+                        resource: sub_page_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 16,
+                        resource: reclaim_sub_queue_buf.as_entire_binding(),
+                    },
+                ],
+            });
+
+            let prepare_caps_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("PrepareCapsBG"),
+                layout: &prepare_caps_pipeline.get_bind_group_layout(0),
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: alloc_state_buf.as_entire_binding(),
+                }],
+            });
+
+            let classify_pages_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ClassifyPagesBG"),
+                layout: &classify_pages_pipeline.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: frame_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: planet_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: moon_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: level_meta_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: page_grid_buf.as_entire_binding(),
+                    },
                     wgpu::BindGroupEntry {
                         binding: 6,
                         resource: alloc_state_buf.as_entire_binding(),
@@ -1934,57 +2582,145 @@ mod gpu {
                         binding: 8,
                         resource: classify_params_buf.as_entire_binding(),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 18,
+                        resource: demand_buf.as_entire_binding(),
+                    },
                 ],
             });
 
-            let make_classify_bg = |label: &str, pipeline: &wgpu::ComputePipeline| {
+            let alloc_demand_pages_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("AllocDemandPagesBG"),
+                layout: &alloc_demand_pages_pipeline.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: level_meta_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: page_grid_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: alloc_state_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 14,
+                        resource: sub_page_free_stack_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 15,
+                        resource: sub_page_meta_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 17,
+                        resource: sub_page_job_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 18,
+                        resource: demand_buf.as_entire_binding(),
+                    },
+                ],
+            });
+
+            let alloc_demand_bricks_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("AllocDemandBricksBG"),
+                layout: &alloc_demand_bricks_pipeline.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: level_meta_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: page_grid_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: free_stack_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: alloc_state_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: brick_job_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 13,
+                        resource: sub_page_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 15,
+                        resource: sub_page_meta_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 18,
+                        resource: demand_buf.as_entire_binding(),
+                    },
+                ],
+            });
+
+            let prepare_sub_classify_indirect_bg =
                 device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some(label),
-                    layout: &pipeline.get_bind_group_layout(0),
+                    label: Some("PrepareSubClassifyIndirectBG"),
+                    layout: &prepare_sub_classify_indirect_pipeline.get_bind_group_layout(0),
                     entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: frame_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: planet_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: moon_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: level_meta_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 4,
-                            resource: pointer_grid_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 5,
-                            resource: free_stack_buf.as_entire_binding(),
-                        },
                         wgpu::BindGroupEntry {
                             binding: 6,
                             resource: alloc_state_buf.as_entire_binding(),
                         },
                         wgpu::BindGroupEntry {
-                            binding: 7,
-                            resource: brick_job_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 8,
-                            resource: classify_params_buf.as_entire_binding(),
+                            binding: 20,
+                            resource: classify_sub_indirect_buf.as_entire_binding(),
                         },
                     ],
-                })
-            };
-            let classify_frustum_bg =
-                make_classify_bg("ClassifyFrustumBG", &classify_frustum_pipeline);
-            let classify_sphere_bg =
-                make_classify_bg("ClassifySphereBG", &classify_sphere_pipeline);
+                });
+
+            let classify_sub_pages_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ClassifySubPagesBG"),
+                layout: &classify_sub_pages_pipeline.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: frame_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: planet_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: moon_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: level_meta_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: free_stack_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: alloc_state_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: brick_job_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 13,
+                        resource: sub_page_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 17,
+                        resource: sub_page_job_buf.as_entire_binding(),
+                    },
+                ],
+            });
 
             let prepare_bake_indirect_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("PrepareBakeIndirectBG"),
@@ -2058,7 +2794,7 @@ mod gpu {
                     },
                     wgpu::BindGroupEntry {
                         binding: 5,
-                        resource: pointer_grid_buf.as_entire_binding(),
+                        resource: page_grid_buf.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 6,
@@ -2067,6 +2803,10 @@ mod gpu {
                     wgpu::BindGroupEntry {
                         binding: 7,
                         resource: wgpu::BindingResource::Sampler(&brick_sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 10,
+                        resource: sub_page_buf.as_entire_binding(),
                     },
                 ],
             });
@@ -2078,7 +2818,9 @@ mod gpu {
                 &planet_buf,
                 &moon_buf,
                 &level_meta_buf,
-                &pointer_grid_buf,
+                &page_grid_buf,
+                &sub_page_buf,
+                &demand_buf,
                 &brick_atlas_view,
                 &brick_sampler,
                 &prepass_view,
@@ -2274,7 +3016,7 @@ mod gpu {
                         },
                         wgpu::BindGroupEntry {
                             binding: 5,
-                            resource: pointer_grid_buf.as_entire_binding(),
+                            resource: page_grid_buf.as_entire_binding(),
                         },
                         wgpu::BindGroupEntry {
                             binding: 6,
@@ -2295,6 +3037,10 @@ mod gpu {
                         wgpu::BindGroupEntry {
                             binding: 10,
                             resource: brick_bake_frame_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 11,
+                            resource: sub_page_buf.as_entire_binding(),
                         },
                     ],
                 });
@@ -2545,12 +3291,20 @@ mod gpu {
                 material_buf,
                 uploaded_material_seed: None,
                 level_meta_buf,
-                pointer_grid_buf,
+                page_grid_buf,
+                sub_page_buf,
+                sub_page_free_stack_buf,
+                sub_page_meta_buf,
+                reclaim_sub_queue_buf,
+                sub_page_job_buf,
+                demand_buf,
                 free_stack_buf,
                 alloc_state_buf,
                 brick_job_buf,
                 classify_params_buf,
                 reclaim_task_buf,
+                reclaim_sub_indirect_buf,
+                classify_sub_indirect_buf,
                 bake_indirect_buf,
                 brick_bake_frame_buf,
                 stats_readback_buf,
@@ -2569,10 +3323,16 @@ mod gpu {
                 bloom_b_view,
                 linear_sampler,
                 reset_alloc_pipeline,
-                reclaim_cells_pipeline,
-                prepare_classify_pipeline,
-                classify_frustum_pipeline,
-                classify_sphere_pipeline,
+                prepare_frame_pipeline,
+                reclaim_pages_pipeline,
+                prepare_reclaim_sub_indirect_pipeline,
+                reclaim_sub_pages_pipeline,
+                prepare_caps_pipeline,
+                classify_pages_pipeline,
+                alloc_demand_pages_pipeline,
+                alloc_demand_bricks_pipeline,
+                prepare_sub_classify_indirect_pipeline,
+                classify_sub_pages_pipeline,
                 prepare_bake_indirect_pipeline,
                 bake_brick_pipeline,
                 prepass_pipeline,
@@ -2582,10 +3342,16 @@ mod gpu {
                 bloom_v_pipeline,
                 composite_pipeline,
                 reset_alloc_bg,
-                reclaim_cells_bg,
-                prepare_classify_bg,
-                classify_frustum_bg,
-                classify_sphere_bg,
+                prepare_frame_bg,
+                reclaim_pages_bg,
+                prepare_reclaim_sub_indirect_bg,
+                reclaim_sub_pages_bg,
+                prepare_caps_bg,
+                classify_pages_bg,
+                alloc_demand_pages_bg,
+                alloc_demand_bricks_bg,
+                prepare_sub_classify_indirect_bg,
+                classify_sub_pages_bg,
                 prepare_bake_indirect_bg,
                 bake_brick_bg,
                 prepass_bg,
@@ -2632,7 +3398,9 @@ mod gpu {
             planet_buf: &wgpu::Buffer,
             moon_buf: &wgpu::Buffer,
             level_meta_buf: &wgpu::Buffer,
-            pointer_grid_buf: &wgpu::Buffer,
+            page_grid_buf: &wgpu::Buffer,
+            sub_page_buf: &wgpu::Buffer,
+            demand_buf: &wgpu::Buffer,
             brick_atlas_view: &wgpu::TextureView,
             brick_sampler: &wgpu::Sampler,
             prepass_view: &wgpu::TextureView,
@@ -2665,7 +3433,7 @@ mod gpu {
                     },
                     wgpu::BindGroupEntry {
                         binding: 5,
-                        resource: pointer_grid_buf.as_entire_binding(),
+                        resource: page_grid_buf.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 6,
@@ -2682,6 +3450,14 @@ mod gpu {
                     wgpu::BindGroupEntry {
                         binding: 9,
                         resource: material_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 10,
+                        resource: sub_page_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 11,
+                        resource: demand_buf.as_entire_binding(),
                     },
                 ],
             })
@@ -3215,7 +3991,9 @@ mod gpu {
                 &self.planet_buf,
                 &self.moon_buf,
                 &self.level_meta_buf,
-                &self.pointer_grid_buf,
+                &self.page_grid_buf,
+                &self.sub_page_buf,
+                &self.demand_buf,
                 &self.brick_atlas_view,
                 &self.brick_sampler,
                 &self.prepass_view,
@@ -3406,17 +4184,23 @@ mod gpu {
             let did_classify = !update.freeze_gpu && active_count > 0;
 
             if !update.freeze_gpu {
-                let mut active_packed = [[0u32; 4]; 4];
+                let mut active_packed = [[0u32; 4]; 6];
                 for (i, &lvl) in update.active_levels.iter().take(active_count).enumerate() {
                     active_packed[i >> 2][i & 3] = lvl;
                 }
+                // Coarsest 3 active levels act as proactive coarse anchor (always seeded so Frame 0 has zero holes)
+                let proactive_coarse_min_level = if active_count == 0 {
+                    CLIPMAP_LEVELS as u32
+                } else {
+                    update.active_levels[active_count.saturating_sub(3)]
+                };
                 let classify_params = ClassifyParamsGpu {
                     active_count: active_count as u32,
                     reclaim_count: reclaim_count as u32,
                     dirty_levels_lo: (update.dirty_levels_mask & 0xffff_ffff) as u32,
                     dirty_levels_hi: ((update.dirty_levels_mask >> 32) & 0xffff_ffff) as u32,
                     frame_index: frame_idx,
-                    _pad0: 0,
+                    proactive_coarse_min_level,
                     _pad1: 0,
                     _pad2: 0,
                     active_levels: active_packed,
@@ -3435,12 +4219,12 @@ mod gpu {
                         .map(|t| ReclaimTaskGpu {
                             level: t.level,
                             full_clear: u32::from(t.full_clear),
-                            x_mask: t.x_mask,
-                            y_mask: t.y_mask,
-                            z_mask: t.z_mask,
-                            _pad0: 0,
-                            _pad1: 0,
-                            _pad2: 0,
+                            x_mask_lo: (t.x_mask & 0xffff_ffff) as u32,
+                            x_mask_hi: (t.x_mask >> 32) as u32,
+                            y_mask_lo: (t.y_mask & 0xffff_ffff) as u32,
+                            y_mask_hi: (t.y_mask >> 32) as u32,
+                            z_mask_lo: (t.z_mask & 0xffff_ffff) as u32,
+                            z_mask_hi: (t.z_mask >> 32) as u32,
                         })
                         .collect();
                     self.queue.write_buffer(
@@ -3467,10 +4251,12 @@ mod gpu {
                     label: Some("SolarSDFFrameEncoder"),
                 });
 
-            // 1. Optional full clear + GPU free-stack reset, OR incremental toroidal slice reclamation
+            // 1. Optional full clear + GPU free-stack reset, OR 2-stage toroidal macro-page & sub-page reclamation
             if !update.freeze_gpu {
                 if update.clear_all_pointers {
-                    encoder.clear_buffer(&self.pointer_grid_buf, 0, None);
+                    encoder.clear_buffer(&self.page_grid_buf, 0, None);
+                    encoder.clear_buffer(&self.sub_page_buf, 0, None);
+                    encoder.clear_buffer(&self.demand_buf, 0, None);
                     let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                         label: Some("ResetAllocatorPass"),
                         timestamp_writes: None,
@@ -3478,7 +4264,20 @@ mod gpu {
                     cpass.set_pipeline(&self.reset_alloc_pipeline);
                     cpass.set_bind_group(0, &self.reset_alloc_bg, &[]);
                     cpass.dispatch_workgroups(ATLAS_MAX_BRICKS.div_ceil(64), 1, 1);
-                } else if did_reclaim {
+                }
+
+                // Reset per-frame counters & snapshot dirty level bits before reclamation/classify
+                if did_reclaim || did_classify {
+                    let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("PrepareFramePass"),
+                        timestamp_writes: None,
+                    });
+                    cpass.set_pipeline(&self.prepare_frame_pipeline);
+                    cpass.set_bind_group(0, &self.prepare_frame_bg, &[]);
+                    cpass.dispatch_workgroups(1, 1, 1);
+                }
+
+                if did_reclaim {
                     #[cfg(feature = "debug_vis")]
                     let rec_ts = if record_ts {
                         self.debug.timestamps.as_ref().map(|ts| {
@@ -3494,33 +4293,51 @@ mod gpu {
                     #[cfg(not(feature = "debug_vis"))]
                     let rec_ts = None;
 
-                    let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("ReclaimCellsPass"),
-                        timestamp_writes: rec_ts,
-                    });
-                    cpass.set_pipeline(&self.reclaim_cells_pipeline);
-                    cpass.set_bind_group(0, &self.reclaim_cells_bg, &[]);
-                    cpass.dispatch_workgroups(8, 8, 8 * (reclaim_count as u32));
-                }
-
-                // 2. GPU-driven frustum-prioritized + full 360° sphere cell classification & indirect brick baking
-                if did_classify {
-                    let wg_z = 8 * (active_count as u32);
-
                     {
                         let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                            label: Some("PrepareClassifyPass"),
+                            label: Some("ReclaimPagesPass"),
+                            timestamp_writes: rec_ts,
+                        });
+                        cpass.set_pipeline(&self.reclaim_pages_pipeline);
+                        cpass.set_bind_group(0, &self.reclaim_pages_bg, &[]);
+                        cpass.dispatch_workgroups(16, 16, 16 * (reclaim_count as u32));
+                    }
+                    {
+                        let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("PrepareReclaimSubIndirectPass"),
                             timestamp_writes: None,
                         });
-                        cpass.set_pipeline(&self.prepare_classify_pipeline);
-                        cpass.set_bind_group(0, &self.prepare_classify_bg, &[]);
+                        cpass.set_pipeline(&self.prepare_reclaim_sub_indirect_pipeline);
+                        cpass.set_bind_group(0, &self.prepare_reclaim_sub_indirect_bg, &[]);
+                        cpass.dispatch_workgroups(1, 1, 1);
+                    }
+                    {
+                        let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("ReclaimSubPagesPass"),
+                            timestamp_writes: None,
+                        });
+                        cpass.set_pipeline(&self.reclaim_sub_pages_pipeline);
+                        cpass.set_bind_group(0, &self.reclaim_sub_pages_bg, &[]);
+                        cpass.dispatch_workgroups_indirect(&self.reclaim_sub_indirect_buf, 0);
+                    }
+                }
+
+                // 2. Hybrid proactive-coarse + ray-guided 2-level sparse classification & brick baking
+                if did_classify {
+                    {
+                        let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("PrepareCapsPass"),
+                            timestamp_writes: None,
+                        });
+                        cpass.set_pipeline(&self.prepare_caps_pipeline);
+                        cpass.set_bind_group(0, &self.prepare_caps_bg, &[]);
                         cpass.dispatch_workgroups(1, 1, 1);
                     }
 
-                    // Sub-pass A: Frustum-visible terrain first
+                    // 2a. Classify dirty 64^3 macro-pages & proactively queue coarse anchor / core bubble
                     {
                         #[cfg(feature = "debug_vis")]
-                        let cf_ts = if record_ts {
+                        let cp_ts = if record_ts {
                             self.debug.timestamps.as_ref().map(|ts| {
                                 wgpu::ComputePassTimestampWrites {
                                     query_set: &ts.query_set,
@@ -3532,18 +4349,49 @@ mod gpu {
                             None
                         };
                         #[cfg(not(feature = "debug_vis"))]
-                        let cf_ts = None;
+                        let cp_ts = None;
 
                         let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                            label: Some("ClassifyFrustumPass"),
-                            timestamp_writes: cf_ts,
+                            label: Some("ClassifyPagesPass"),
+                            timestamp_writes: cp_ts,
                         });
-                        cpass.set_pipeline(&self.classify_frustum_pipeline);
-                        cpass.set_bind_group(0, &self.classify_frustum_bg, &[]);
-                        cpass.dispatch_workgroups(8, 8, wg_z);
+                        cpass.set_pipeline(&self.classify_pages_pipeline);
+                        cpass.set_bind_group(0, &self.classify_pages_bg, &[]);
+                        cpass.dispatch_workgroups(16, 16, 16 * (active_count as u32));
                     }
 
-                    // Sub-pass B: Remaining 360° sphere cells for instant stutter-free spin
+                    // 2b. Allocate L2 sub-pages for ray-demanded & proactive surface macro-pages
+                    {
+                        let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("AllocDemandPagesPass"),
+                            timestamp_writes: None,
+                        });
+                        cpass.set_pipeline(&self.alloc_demand_pages_pipeline);
+                        cpass.set_bind_group(0, &self.alloc_demand_pages_bg, &[]);
+                        cpass.dispatch_workgroups((MAX_DEMAND_PAGES as u32).div_ceil(64), 1, 1);
+                    }
+
+                    // 2c. Allocate bricks for exact visible L2 cells demanded by previous frame's fs_main
+                    {
+                        let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("AllocDemandBricksPass"),
+                            timestamp_writes: None,
+                        });
+                        cpass.set_pipeline(&self.alloc_demand_bricks_pipeline);
+                        cpass.set_bind_group(0, &self.alloc_demand_bricks_bg, &[]);
+                        cpass.dispatch_workgroups((MAX_BRICKS_PER_FRAME as u32).div_ceil(64), 1, 1);
+                    }
+
+                    // 2d. Classify all 8^3 brick cells inside newly allocated L2 sub-pages (indirect)
+                    {
+                        let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("PrepareSubClassifyIndirectPass"),
+                            timestamp_writes: None,
+                        });
+                        cpass.set_pipeline(&self.prepare_sub_classify_indirect_pipeline);
+                        cpass.set_bind_group(0, &self.prepare_sub_classify_indirect_bg, &[]);
+                        cpass.dispatch_workgroups(1, 1, 1);
+                    }
                     {
                         #[cfg(feature = "debug_vis")]
                         let cs_ts = if record_ts {
@@ -3561,12 +4409,12 @@ mod gpu {
                         let cs_ts = None;
 
                         let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                            label: Some("ClassifySpherePass"),
+                            label: Some("ClassifySubPagesPass"),
                             timestamp_writes: cs_ts,
                         });
-                        cpass.set_pipeline(&self.classify_sphere_pipeline);
-                        cpass.set_bind_group(0, &self.classify_sphere_bg, &[]);
-                        cpass.dispatch_workgroups(8, 8, wg_z);
+                        cpass.set_pipeline(&self.classify_sub_pages_pipeline);
+                        cpass.set_bind_group(0, &self.classify_sub_pages_bg, &[]);
+                        cpass.dispatch_workgroups_indirect(&self.classify_sub_indirect_buf, 0);
                     }
 
                     {
@@ -3605,6 +4453,10 @@ mod gpu {
                         cpass.dispatch_workgroups_indirect(&self.bake_indirect_buf, 0);
                     }
                 }
+
+                // Clear lock-free demand buffer AFTER compute consumes previous frame's requests
+                // and BEFORE fs_main populates fresh visible page & brick demands for next frame!
+                encoder.clear_buffer(&self.demand_buf, 0, None);
             }
 
             // 3b. Quarter-Res Conservative Cone-Marching Depth Pre-Pass (width/4 x height/4 R32Float)
@@ -4138,11 +4990,12 @@ mod tests {
     fn gpu_struct_sizes_are_16_byte_aligned() {
         assert_eq!(std::mem::size_of::<FrameUniformsGpu>(), 96);
         assert_eq!(std::mem::size_of::<StarGpu>(), 32);
-        assert_eq!(std::mem::size_of::<BodyGpu>(), 288);
+        assert_eq!(std::mem::size_of::<BodyGpu>(), 320);
         assert_eq!(std::mem::size_of::<LevelMetaGpu>(), 32);
         assert_eq!(std::mem::size_of::<BrickJobGpu>(), 32);
+        assert_eq!(std::mem::size_of::<SubPageJobGpu>(), 32);
         assert_eq!(std::mem::size_of::<ReclaimTaskGpu>(), 32);
-        assert_eq!(std::mem::size_of::<ClassifyParamsGpu>(), 96);
+        assert_eq!(std::mem::size_of::<ClassifyParamsGpu>(), 128);
         assert_eq!(std::mem::size_of::<MaterialPbrGpu>(), 80);
     }
 

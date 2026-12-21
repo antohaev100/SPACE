@@ -1,4 +1,4 @@
-# Technical Specification: Debug Visualization System (v0.1 Addendum)
+# Technical Specification: Debug Visualization System (v0.2 Addendum)
 
 ## 1. Architecture & Zero-Overhead Integration
 
@@ -17,7 +17,7 @@ All debug visualizations are driven by a single uniform buffer (`DebugConfig`) a
 | --- | --- | --- | --- |
 | `0` | Default | **Final Lit** | Standard production output (lighting, shadows, HDR bloom). |
 | `1` | LOD | **LOD Level Map** | Distinct color per active level `L` (`0..53`), plus fixed colors for Tier 2 analytical hits and Tier 3 sub-pixel dots. Verifies level nesting and transitions. |
-| `2` | LOD | **Pixel-to-Voxel Ratio** | Diverging heatmap of `s(L) / (hit_dist * pixel_angle)`. Green = ideal (~1 voxel/px), blue = under-sampled (blurry), red = over-sampled (wasted detail). |
+| `2` | LOD | **Pixel-to-Voxel Ratio** | Diverging heatmap of `step_7(L) / (hit_dist * pixel_angle)` where `step_7(L) = (8/7) * s(L)`. Green = ideal (`0.50–1.00 px/sample`), blue = under-sampled (`> 1 px/sample`), red = over-sampled (`< 0.5 px/sample`). |
 | `3` | LOD | **Render Tier Split** | Flat colors separating Tier 1 (Bricks), Tier 2 (Analytical Spheres), Tier 3 (Sub-Pixel Dots), and Miss/Vacuum. |
 | `4` | Perf | **Primary Step Count** | Heatmap of ray-march iterations (`0` to `heatmap_max`). Spots grazing-angle stalls and poorly scaled step epsilons. |
 | `5` | Perf | **Shadow Step Count** | Heatmap of secondary shadow-ray iterations toward the dominant star. |
@@ -25,7 +25,7 @@ All debug visualizations are driven by a single uniform buffer (`DebugConfig`) a
 | `7` | Perf | **Bitmask Level Jumps** | Number of `u64` occupancy bitmask levels entered per ray. Verifies that empty levels are skipped in one jump. |
 | `8` | Geometry | **Surface Normals** | World- or planet-local normals mapped `[-1, 1] -> [0, 1]`. Spots tetrahedron finite-difference artifacts or inverted gradients. |
 | `9` | Geometry | **Brick-Local UVW** | Local `[0, 1]` sampling coordinates inside the hit `8×8×8` brick. Exposes trilinear border seams, atlas packing bugs, or toroidal wrap errors. |
-| `10` | Geometry | **Brick vs. Exact SDF Error** | Re-evaluates the exact procedural SDF at the brick hit point and plots `abs(d_exact - d_brick)`. Catches `r8snorm` quantization limits, octave-clamping pops, and `f32` precision drift. |
+| `10` | Geometry | **Brick vs. Exact SDF Error** | Re-evaluates the exact procedural SDF at the brick hit point and plots `abs(d_exact - d_brick)`. Catches `rgba8snorm` `.r` quantization limits, octave-clamping pops, and `f32` precision drift. |
 | `11` | Geometry | **SDF Iso-Surface Slice** | Intersects rays with a movable 2D plane (aligned to camera or planet tangent) showing signed distance bands (`+` blue, `-` red, zero-crossing white contour) to inspect field linearity and interior `SOLID` culling. |
 | `12` | Geometry | **Slope & Altitude Inputs** | Red = normalized altitude (`d_sphere / max_terrain_height`), Green = radial slope (`dot(N, up)`). Verifies procedural biome/color inputs. |
 | `13` | Shading | **Albedo Only** | Unlit procedural surface color (verifies color continuity between Tier 1 bricks and Tier 2 analytical planets). |
@@ -33,8 +33,14 @@ All debug visualizations are driven by a single uniform buffer (`DebugConfig`) a
 | `15` | Shading | **Shadows Only** | Isolated soft-shadow visibility factor (`0.0` occluded to `1.0` lit). |
 | `16` | Shading | **Ambient Occlusion Only** | Isolated short-range normal-tap SDF occlusion factor. |
 | `17` | Shading | **HDR Luminance (False Color)** | Logarithmic false-color map of pre-tonemap linear radiance to tune star/planet sub-pixel brightness and bloom thresholds. |
+| `18` | ProcGen | **ProcGen Macro Layers** | Visualizes continental shelves, mountain ridges, crater basins, and ocean depth bands from macro planetary generation. |
+| `19` | ProcGen | **ProcGen Nested Biomes** | Distinct color per resolved nested biome (forest, boreal, savanna, desert dune, red canyon, tundra, glacial, volcanic, lunar, reef). |
+| `20` | ProcGen | **ProcGen Climate & Clusters (RGB)** | Encodes local climate/moisture/grove-cluster fields in RGB to verify nested grouped randomness and habitat boundaries. |
+| `21` | ProcGen | **ProcGen Prop Class IDs** | Distinct color per spawned prop/species class (broadleaf oak, conifer, acacia, cactus, nurse log, boulder, fern, mushroom, micro pebble). |
+| `22` | ProcGen | **ProcGen Slope & Relief** | Highlights surface slope, stratification bands, and local micro-relief for geological realism tuning. |
+| `23` | ProcGen | **ProcGen Active Layer LOD** | Shows which scale-gated procedural tier (`s(L)` band) is active per pixel to verify Nyquist cutoff and coarse→fine transitions. |
 | `24` | Perf | **Primary Brick Samples** | Heatmap of primary-ray brick SDF lookups per pixel. |
-| `25` | Perf | **Primary Full SDF Evaluations** | Heatmap of full procedural body-SDF calls made during primary traversal, including analytic hit refinement. |
+| `25` | Perf | **Primary Full SDF Evaluations** | Heatmap of full procedural body-SDF calls made during primary traversal, including analytic hit refinement (expected to drop to zero inside clipmaps under the Brick-Only policy). |
 | `26` | Perf | **Primary Terrain-Only SDF Evaluations** | Heatmap of cheaper terrain-only analytic calls during primary traversal. |
 
 ---
@@ -45,7 +51,7 @@ Multiple overlays can be enabled simultaneously on top of any view mode via `ove
 
 * **`BIT 0` — Brick Grid Wireframe:** Highlights `8×8×8` brick boundaries on hit surfaces using thin screen-space-width lines derived from brick-local UVW edges.
 * **`BIT 1` — Clipmap Level Boundaries:** Draws colored borders where rays cross from level `L` to `L+1`, making transition seams and `pixel_angle` coupling immediately visible.
-* **`BIT 2` — Toroidal Wrap Seams:** Highlights the modulo wrap planes of active `32×32×32` pointer grids to catch stale-cell bugs during fast flight.
+* **`BIT 2` — Toroidal Wrap Seams:** Highlights the modulo wrap planes of active `64×64×64` macro-page pointer grids to catch stale-page bugs during fast flight.
 * **`BIT 3` — Dirty / Recently Baked Bricks:** Tints bricks baked within the last `N` frames (e.g., bright cyan fading over 30 frames). Instantly exposes streaming thrashing or budget bottlenecks.
 * **`BIT 4` — Precision Split Cell Grid:** Draws the CPU `f64` integer-cell boundaries used for planet-local noise coordinates to verify there are no discontinuities at cell borders.
 * **`BIT 5` — Sub-Pixel Body Reticles:** 2D screen-space overlay drawing markers around Tier 3 stars, planets, and moons with their buffer ID, angular diameter (in arcsec / px), and computed apparent brightness.
@@ -86,7 +92,7 @@ Collapsible overlay panels rendered in lightweight HTML/Canvas2D:
 
 * **54-Bit Occupancy Bitmask Strip:** A horizontal 54-cell bar (`L = 0` to `53`) color-coding each level as: *Empty (unset)*, *Populated (bit set)*, *Camera Inside*, or *Forced*. Clicking any cell toggles `forced_level`.
 * **Brick Atlas & Streaming Monitor:**
-* Live bar for allocated bricks / total pool capacity (e.g., `14,210 / 32,768`).
+* Live bar for allocated bricks / total pool capacity (e.g., `18,420 / 131,072`) and active L2 sub-pages (`sub_pages / 16,384`).
 * Rolling sparkline of bricks baked per frame vs. frame cap, freed bricks per frame, and staging-buffer MB/s uploaded.
 
 
@@ -95,7 +101,8 @@ Collapsible overlay panels rendered in lightweight HTML/Canvas2D:
 * `f64` camera coordinates, nearest body ID & surface altitude, and current noise split-cell integer index.
 
 
-* **3D Brick Atlas Slice Inspector (PiP):** Small 2D canvas scrubbing through Z-slices of the raw `r8snorm` 3D brick atlas (or inspecting one specific brick ID from the Click-to-Probe tool) to visually verify baked distance fields.
+* **3D Brick Atlas Slice Inspector (PiP):** Small 2D canvas scrubbing through Z-slices of the raw `rgba8snorm` 3D brick atlas (inspecting `.r` baked distance fields and `.g` baked hard `material_id`s, or one specific brick ID from the Click-to-Probe tool) to visually verify baked SDF & material classifications.
+* **Planned Brick-Only & Material-ID Diagnostic Additions:** Future debug views aligned with [Specification.md](Specification.md) v0.2 and [ProcGen_spec.md](ProcGen_spec.md) include a **Baked Material ID** false-color mode (inspecting `.g` `material_id` directly), **Coarser-Brick Fallback** highlights (flagging `UNINIT` promotions to `L+1`), and isolated **Reflections / 1-Bounce GI** shading views.
 
 ---
 

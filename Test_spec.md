@@ -1,6 +1,6 @@
 # Headless Automated Performance, Visual & Debug Test Specification
 
-This specification defines the deterministic headless test harness for the **Multi-Scale SDF Solar System Engine** (`wgpu` + WGSL + 54-level toroidal clipmap), aligned with [Specification.md](Specification.md) and [debug_spec.md](debug_spec.md).
+This specification defines the deterministic headless test harness for the **Multi-Scale SDF Solar System Engine** (`wgpu` + WGSL + 54-level toroidal clipmap + `rgba8snorm` baked SDF/material bricks), aligned with [Specification.md](Specification.md), [ProcGen_spec.md](ProcGen_spec.md), and [debug_spec.md](debug_spec.md).
 
 ---
 
@@ -9,9 +9,9 @@ This specification defines the deterministic headless test harness for the **Mul
 Run the engine as a headless native Rust binary (`perf_bench`, compiled with `--features native_bench`) targeting Vulkan on Colab Linux GPUs (T4, L4, or A100) or DX12/Vulkan locally, alongside browser WebGPU `?bench=1` checks.
 
 * **Runtime dependencies (Colab Linux):** `vulkan-tools`, `libvulkan1`, `mesa-vulkan-drivers` (Lavapipe fallback/reference), and NVIDIA Vulkan ICD.
-* **Rendering backend:** `wgpu` initialized with `Backends::VULKAN` (or native high-performance adapter), offscreen `TextureFormat::Bgra8Unorm` / `Rgba8Unorm` post-tonemap target (`RENDER_ATTACHMENT | COPY_SRC`), and `Rgba16Float` HDR intermediate (`raymarch.wgsl` → `subpixel.wgsl`).
-* **Resolution:** `1280x720` default for Colab visual/perf gates (or `960x427` @ `0.50×` scale for fast inner-loop checks; downscale contact-sheet tiles to `480x270` before export).
-* **Hardware fingerprint:** Every run logs GPU adapter name, backend/driver, `resolution_scale`, `fov_deg`, `gpu_timestamps_supported`, and git commit SHA so cross-machine/Colab GPU swaps do not pollute trend comparisons.
+* **Rendering backend:** `wgpu` initialized with `Backends::VULKAN` (or native high-performance adapter), offscreen `TextureFormat::Bgra8Unorm` / `Rgba8Unorm` post-tonemap target (`RENDER_ATTACHMENT | COPY_SRC`), quarter-res `R32Float` depth pre-pass, and `Rgba16Float` HDR intermediate (`raymarch.wgsl` → `subpixel.wgsl`).
+* **Resolution:** `1280x720` (`0.50×`–`1.0×` scale) for fast regression sweeps and `1920x1080` at `1.00×` scale for full-resolution performance & visual realism verification (downscale contact-sheet tiles to `480x270` before export).
+* **Hardware & Resource Fingerprint:** Every run logs GPU adapter name, backend/driver, `resolution_scale`, `fov_deg`, `gpu_timestamps_supported`, git commit SHA, and per-scenario **VRAM, host RAM, CPU utilization %, and GPU utilization %** (`nvidia-smi` / `/proc` telemetry).
 
 **CLI Contract:**
 
@@ -55,8 +55,18 @@ Organized into three axes covering `16+` orders of magnitude: **looking around i
 | `05_planet_look_orbit` | **Planet Look:** Low orbit (`0.35 R`) | `0.35 * R`, `100 km` scale, `0 m/s` | Sweep across planet center, grazing limb, and deep space backdrop. | `Space`↔`Planet` transition (`22%/28% R`), analytical SDF limb, multi-body broadphase. | Planet center, grazing limb, dark side / terminator. |
 | `06_planet_fly_low_slow` | **Planet Flight:** Low & slow | `+20 m` above surface, `1 m` scale, `4×` speed | Straight constant-altitude great-circle flight (`NavFrame::Planet` forward). | Fine `L08–L10` brick streaming, smooth toroidal scrolling, zero shading/LOD pops. | Start, mid-flight ridge crossing, end. |
 | `07_planet_fly_low_fast` | **Planet Flight:** Low & fast | `+80 m` above surface, `2 m` scale, `32×` speed | High-speed great-circle skim across terrain toward horizon. | Aggressive `clipmap_scroll`, LRU eviction (`bricks_freed`), `p99` frame-time spikes. | Pre-wrap, toroidal wrap tick, post-wrap. |
-| `08_planet_fly_high_fast` | **Planet Flight:** High & fast | `0.02 * R`, `200 m` scale, `256×` speed | Fast high-altitude great-circle cruise over continents and canyons. | Coarse-level (`L13–L16`) streaming throughput, horizon LOD transitions, analytical fallback. | `0.02 R` canyon cruise, horizon sweep, wrap tick. |
+| `08_planet_fly_high_fast` | **Planet Flight:** High & fast | `0.02 * R`, `200 m` scale, `256×` speed | Fast high-altitude great-circle cruise over continents and canyons. | Coarse-level (`L13–L16`) streaming throughput, horizon LOD transitions, coarser-brick fallback. | `0.02 R` canyon cruise, horizon sweep, wrap tick. |
 | `09_space_to_ant_descent` | **Descent:** Space to Ant | `2.8 * R` → `+5 cm` (`4 mm` scale) | Exponential descent from deep space looking at planet down to `4 mm` ant-scale ground. | Full 54-level cascade (`L24` → `L00`), `Space`→`Planet` frame switch, scale & LOD streaming. | 12 frames (`4×3` grid) across space, orbit, ridges, ground, `4 mm` grit. |
+| `10_interstellar_cruise` | **Interstellar:** Multi-Star Stream | Deep space sector cruise | Flies from home system into a neighboring streamed star sector. | Dynamic star/planet/moon streaming, sub-pixel handoff, Milky Way backdrop. | Departure, mid-cruise, arrival in neighbor system. |
+| `11_planet_archetypes_swoop` | **Planets Swoop:** Multi-Archetype | Orbit → ant / cloud top | 4-segment swoop across AridDesert, Oceanic, Glacial, and GasGiant planets. | Archetype diversity, rings, clouds, atmospheric limb, biome transitions. | 12 frames (3 per archetype). |
+| `12_moon_archetypes_swoop` | **Moons Swoop:** Rocky & Habitable | Orbit → ant | 2-segment swoop across cratered Rocky/Volcanic moon and Habitable moon. | Impact craters, maria, ejecta, moon lighting & eclipse shadows. | 12 frames (6 per moon). |
+| `13_procgen_macro_orbital` | **ProcGen:** Macro & Worlds | `1.65 R` → `0.30 R` | Sunlit orbital inspection across Habitable, AridDesert, Oceanic, and GasGiant. | Continents, oceans, swirling clouds, planetary rings, gas giant belts. | 12 frames across 4 worlds. |
+| `14_procgen_meso_biomes` | **ProcGen:** Meso & Biomes | `2.6 km` → `220 m` | Cross-biome cruise over Habitable and AridDesert landscapes. | Nested biome transitions, canyon stratification, lakes, valleys, dunes. | 8 frames across transitions. |
+| `15_procgen_trees_rocks` | **ProcGen:** Trees, Branches & Rocks | `15.5 m` → `7.2 m` | Approaches & orbits a guaranteed spawned tree grove and rock scatter. | Hierarchical tree LOD refinement (blob → trunk/limbs → porous crown), bark, boulders, dappled shadows. | 8 frames around grove. |
+| `16_procgen_micro_ground` | **ProcGen:** Micro Ground & Grit | `1.8 m` → `16 cm` | Macro descent onto surface moss, cobbles, pebbles, and sand/humus grit. | `L00–L04` ant-scale detail, micro-normals, AO grounding. | 8 frames during macro descent. |
+
+**Planned Visual Realism Showcase Scenarios (ProcGen Iteration Suite):**
+Additional targeted visual benchmarks (e.g., `17+`) may be added freely during realism development to isolate and visually inspect individual ecosystems: ringed gas giants & solar granulation, multi-species forest groves (oak/conifer/acacia/nurse logs), stratified desert canyons & dunes, turquoise coral coastlines & glacial crevasses, active volcanic magma/sulfur & cratered lunar plains, and ant-scale forest/desert macro surfaces.
 
 ---
 
@@ -99,7 +109,8 @@ run_artifacts/
         "gpu_passes_avg_ms": {
           "update_pointers": 0.005,
           "bake_bricks": 0.080,
-          "raymarch": 111.191,
+          "prepass": 0.650,
+          "raymarch": 18.420,
           "subpixel": 0.501,
           "bloom_h": 0.151,
           "bloom_v": 0.036,
@@ -114,6 +125,12 @@ run_artifacts/
           "clipmap_bitmask": 0.000,
           "pack_upload": 0.117,
           "encode_submit": 0.798
+        },
+        "resources": {
+          "vram_used_mb": 265.0,
+          "ram_rss_mb": 148.0,
+          "cpu_util_pct": 14.2,
+          "gpu_util_pct": 97.5
         },
         "bricks_baked_total": 1200,
         "bricks_freed_total": 0,
@@ -186,10 +203,10 @@ Instead of mesh/rasterizer diagnostics (`wireframe`, `depth_linear`, `shadow_cas
 | `mode_4_primary_steps` | Mode `4`: Primary Step Count | Raymarch cost / DDA + analytical step budget (`cost < 560`) | Fail if `primary_steps_p99` exceeds scenario budget cap |
 | `mode_6_dda_skips` | Mode `6`: Empty Cell DDA Skips | Inner `GPU_CELL_EMPTY` DDA traversal efficiency | Flag anomalous skip spikes in steady-state views |
 | `mode_8_normals` | Mode `8`: Surface Normals | Cross-brick 4-tap normal continuity, brick-edge seams | Flag `NaN`, zero-length, or pure-black surface normals (`invalid_normal_ratio > 0.005`) |
-| `mode_10_brick_error` | Mode `10`: Brick vs. Exact SDF Error | `r8snorm` quantization error & `i/7.0` texel alignment | Flag `brick_sdf_error_p95` exceeding `0.15 * s(L)` |
-| `mode_13_albedo` | Mode `13`: Albedo Only | Procedural palette, slope/altitude coloring, prop blending | Detect `NaN` or uninitialized black regions |
-| `mode_15_shadows` | Mode `15`: Shadows Only | Clipmap + analytical shadow ray & `smoothstep` altitude fade | Verify no hard shadow pop or moon-shell cutout |
-| `ovl_clipmap_grid` | Mode `0` + `OVL_BRICK_WIREFRAME \| OVL_LEVEL_BOUNDS \| OVL_TOROIDAL_SEAMS` | `32³` toroidal grid wraps, brick cell boundaries, level bounds | Verify grid continuity across toroidal scroll ticks |
+| `mode_10_brick_error` | Mode `10`: Brick vs. Exact SDF Error | `rgba8snorm` `.r` quantization error & `i/7.0` texel alignment | Flag `brick_sdf_error_p95` exceeding `0.15 * s(L)` |
+| `mode_13_albedo` | Mode `13`: Albedo Only | Baked `material_id` PBR albedo & palette continuity | Detect `NaN` or uninitialized black regions |
+| `mode_15_shadows` | Mode `15`: Shadows Only | Unified clipmap shadow ray, baked opacity & ring/eclipse shadows | Verify no hard shadow pop or moon-shell cutout |
+| `ovl_clipmap_grid` | Mode `0` + `OVL_BRICK_WIREFRAME \| OVL_LEVEL_BOUNDS \| OVL_TOROIDAL_SEAMS` | `64³ × 8³` 2-level sparse toroidal grid wraps, brick cell boundaries, level bounds | Verify grid continuity across frustum-shifted toroidal scroll ticks |
 | `ovl_precision_split` | Mode `0` + `OVL_PRECISION_GRID` | `1 m` CPU/GPU integer cell split (`cam_cell_1m`) at ant-scale | Verify zero jitter/discontinuity at `L00–L01` (`4 mm`) |
 
 ---
@@ -202,7 +219,7 @@ Each scenario captures `2–3` frozen moments across its priority views into `de
 | --- | --- | --- | --- |
 | `01_space_look` | Star centered; moon grazing planet | `mode_3_tier_split`, `mode_15_shadows`, `mode_13_albedo` | Foreground moon shell cutout, sub-pixel handoff pops, bloom |
 | `02_planet_look_ant` | Pebble cluster; micro-ridge | `ovl_precision_split`, `mode_8_normals`, `mode_10_brick_error`, `mode_13_albedo` | `f32` precision jitter, `evaluate_body_props` seams |
-| `03_planet_look_surface` | Horizon ridge; shadow edge; nadir | `mode_8_normals`, `mode_10_brick_error`, `mode_15_shadows`, `mode_4_primary_steps` | Brick-edge normal seams, `r8snorm` quantization, grazing valley darkness |
+| `03_planet_look_surface` | Horizon ridge; shadow edge; nadir | `mode_8_normals`, `mode_10_brick_error`, `mode_15_shadows`, `mode_4_primary_steps` | Brick-edge normal seams, `rgba8snorm` `.r` quantization, grazing valley darkness |
 | `04_planet_look_high` | Day-side ridges; distant horizon | `mode_1_lod_level`, `mode_4_primary_steps`, `mode_15_shadows` | Coarse LOD transitions, `smoothstep` shadow/AO fade |
 | `05_planet_look_orbit` | Planet center; grazing limb; dark side | `mode_3_tier_split`, `mode_4_primary_steps`, `mode_8_normals` | Limb raymarch step exhaustion, analytical-to-clipmap handoff |
 | `06_planet_fly_low_slow` | Start; ridge crossing; settled | `mode_1_lod_level`, `mode_8_normals`, `mode_10_brick_error` | Fine brick streaming stalls, normal/shading pops |

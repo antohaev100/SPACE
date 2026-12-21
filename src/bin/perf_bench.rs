@@ -1394,6 +1394,7 @@ fn run_visual_pass(
         debug_state.frame_index = debug_state.frame_index.wrapping_add(1);
         let update = clipmap.update_with_forced_level(
             state.position,
+            space::solar_system::quat_basis(state.orientation).forward,
             state.horizontal_fov,
             viewport_width,
             state.resolution_scale,
@@ -1593,6 +1594,7 @@ fn run_debug_pass(
         sim_dbg.frame_index = sim_dbg.frame_index.wrapping_add(1);
         let update = clipmap.update_with_forced_level(
             state.position,
+            space::solar_system::quat_basis(state.orientation).forward,
             state.horizontal_fov,
             viewport_width,
             state.resolution_scale,
@@ -1802,6 +1804,7 @@ fn main() {
                     debug_state.frame_index = debug_state.frame_index.wrapping_add(1);
                     let update = clipmap.update_with_forced_level(
                         state.position,
+                        space::solar_system::quat_basis(state.orientation).forward,
                         state.horizontal_fov,
                         viewport_width,
                         state.resolution_scale,
@@ -1989,6 +1992,7 @@ fn main() {
             debug_state.frame_index = debug_state.frame_index.wrapping_add(1);
             let update = clipmap.update_with_forced_level(
                 state.position,
+                space::solar_system::quat_basis(state.orientation).forward,
                 state.horizontal_fov,
                 viewport_width,
                 state.resolution_scale,

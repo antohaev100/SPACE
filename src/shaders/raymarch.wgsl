@@ -6,11 +6,13 @@
 @group(0) @binding(2) var<storage, read> planets: array<BodyGpu>;
 @group(0) @binding(3) var<storage, read> moons: array<BodyGpu>;
 @group(0) @binding(4) var<storage, read> level_metas: array<LevelMeta>;
-@group(0) @binding(5) var<storage, read> pointer_grids: array<u32>;
+@group(0) @binding(5) var<storage, read> page_grids: array<u32>;
 @group(0) @binding(6) var brick_atlas: texture_3d<f32>;
 @group(0) @binding(7) var brick_sampler: sampler;
 @group(0) @binding(8) var prepass_tex: texture_2d<f32>;
 @group(0) @binding(9) var<storage, read> materials: array<MaterialPbr>;
+@group(0) @binding(10) var<storage, read> sub_pages: array<u32>;
+@group(0) @binding(11) var<storage, read_write> demand_buf: array<atomic<u32>>;
 
 struct VsOut {
     @builtin(position) clip_pos: vec4<f32>,
@@ -95,7 +97,140 @@ fn sample_brick_mat_id(brick_idx: u32, local_frac: vec3<f32>) -> u32 {
     return min(u32(floor(max(g, 0.0) * 127.0 + 0.5)), MATERIALS_PER_BODY - 1u);
 }
 
-/// Looks up the baked MaterialPbr for a clipmap brick hit (zero wrong-cell wrapping on boundary hits).
+struct BrickSampleHit {
+    found: bool,
+    is_solid: bool,
+    brick_idx: u32,
+    local_frac: vec3<f32>,
+};
+
+/// 2-level sparse toroidal lookup: L1 page_grids (64^3) -> L2 sub_pages (8^3) -> brick_idx.
+fn lookup_sparse_brick(level: u32, p: vec3<f32>) -> BrickSampleHit {
+    let lmeta = level_metas[level];
+    let s_l = lmeta.rel_origin_voxel.w;
+    let b_l = s_l * 8.0;
+    let p_l = s_l * 64.0;
+    let grid_span = p_l * 64.0;
+    let rel = p - lmeta.rel_origin_voxel.xyz;
+    if (any(rel < vec3<f32>(0.0)) || any(rel >= vec3<f32>(grid_span))) {
+        return BrickSampleHit(false, false, 0u, vec3<f32>(0.5));
+    }
+    let page_c = vec3<u32>(floor(rel / p_l));
+    let tp = (page_c + lmeta.origin_mod.xyz) & vec3<u32>(63u);
+    let page_val = page_grids[level * PAGE_SLOTS_PER_LEVEL + tp.z * 4096u + tp.y * 64u + tp.x];
+    if (page_val == GPU_PAGE_SOLID) {
+        return BrickSampleHit(false, true, 0u, vec3<f32>(0.5));
+    }
+    if (page_val < GPU_PAGE_SUB_OFFSET) {
+        return BrickSampleHit(false, false, 0u, vec3<f32>(0.5));
+    }
+    let sub_idx = page_val - GPU_PAGE_SUB_OFFSET;
+    let in_page = rel - vec3<f32>(page_c) * p_l;
+    let cell_c = min(vec3<u32>(floor(in_page / b_l)), vec3<u32>(7u));
+    let cell_idx = cell_c.z * 64u + cell_c.y * 8u + cell_c.x;
+    let cell_val = sub_pages[sub_idx * SUB_PAGE_SLOTS + cell_idx];
+    if (cell_val == GPU_CELL_SOLID) {
+        return BrickSampleHit(false, true, 0u, vec3<f32>(0.5));
+    }
+    if (cell_val >= GPU_CELL_BRICK_OFFSET && cell_val < GPU_CELL_UNBAKED_FLAG) {
+        let local_frac = clamp((in_page - vec3<f32>(cell_c) * b_l) / b_l, vec3<f32>(0.0), vec3<f32>(1.0));
+        return BrickSampleHit(true, false, cell_val - GPU_CELL_BRICK_OFFSET, local_frac);
+    }
+    return BrickSampleHit(false, false, 0u, vec3<f32>(0.5));
+}
+
+/// Lock-free ray-guided L1 macro-page demand emitter with read-first 4-probe atomic deduplication.
+fn emit_page_demand(level: u32, tp: vec3<u32>) {
+    if (atomicLoad(&demand_buf[DEMAND_PAGE_COUNT_IDX]) >= MAX_DEMAND_PAGES) {
+        return;
+    }
+    let packed = (level << 18u) | (tp.x << 12u) | (tp.y << 6u) | tp.z;
+    let key = packed + 1u;
+    let h0 = hash_mix(key) & DEMAND_PAGE_DEDUP_MASK;
+    var claimed = false;
+    for (var probe: u32 = 0u; probe < 4u; probe = probe + 1u) {
+        let slot = (h0 + probe) & DEMAND_PAGE_DEDUP_MASK;
+        let existing = atomicLoad(&demand_buf[DEMAND_PAGE_DEDUP_OFF + slot]);
+        if (existing == key) {
+            return;
+        }
+        if (existing != 0u) {
+            continue;
+        }
+        let res = atomicCompareExchangeWeak(&demand_buf[DEMAND_PAGE_DEDUP_OFF + slot], 0u, key);
+        if (res.exchanged) {
+            claimed = true;
+            break;
+        }
+        if (res.old_value == key) {
+            return;
+        }
+    }
+    if (!claimed) {
+        return;
+    }
+    let pos = atomicAdd(&demand_buf[DEMAND_PAGE_COUNT_IDX], 1u);
+    if (pos < MAX_DEMAND_PAGES) {
+        atomicStore(&demand_buf[DEMAND_PAGE_LIST_OFF + pos], packed);
+    }
+}
+
+/// Lock-free ray-guided L2 brick demand emitter with read-first 4-probe atomic deduplication.
+fn emit_brick_demand(sub_idx: u32, cell_idx: u32) {
+    if (atomicLoad(&demand_buf[DEMAND_BRICK_COUNT_IDX]) >= MAX_DEMAND_BRICKS) {
+        return;
+    }
+    let packed = (sub_idx << 9u) | (cell_idx & 511u);
+    let key = packed + 1u;
+    let h0 = hash_mix(key) & DEMAND_BRICK_DEDUP_MASK;
+    var claimed = false;
+    for (var probe: u32 = 0u; probe < 4u; probe = probe + 1u) {
+        let slot = (h0 + probe) & DEMAND_BRICK_DEDUP_MASK;
+        let existing = atomicLoad(&demand_buf[DEMAND_BRICK_DEDUP_OFF + slot]);
+        if (existing == key) {
+            return;
+        }
+        if (existing != 0u) {
+            continue;
+        }
+        let res = atomicCompareExchangeWeak(&demand_buf[DEMAND_BRICK_DEDUP_OFF + slot], 0u, key);
+        if (res.exchanged) {
+            claimed = true;
+            break;
+        }
+        if (res.old_value == key) {
+            return;
+        }
+    }
+    if (!claimed) {
+        return;
+    }
+    let pos = atomicAdd(&demand_buf[DEMAND_BRICK_COUNT_IDX], 1u);
+    if (pos < MAX_DEMAND_BRICKS) {
+        atomicStore(&demand_buf[DEMAND_BRICK_LIST_OFF + pos], packed);
+    }
+}
+
+/// Looks up the baked material ID (0..63) for a clipmap brick hit (zero wrong-cell wrapping on boundary hits).
+fn fetch_baked_mat_id(
+    p: vec3<f32>,
+    brick_idx: u32,
+    level: u32,
+    hit_local_frac: vec3<f32>,
+) -> u32 {
+    var use_brick = brick_idx;
+    var local_frac = clamp(hit_local_frac, vec3<f32>(0.0), vec3<f32>(1.0));
+    if (level < CLIPMAP_LEVELS) {
+        let lu = lookup_sparse_brick(level, p);
+        if (lu.found) {
+            use_brick = lu.brick_idx;
+            local_frac = lu.local_frac;
+        }
+    }
+    return sample_brick_mat_id(use_brick, local_frac);
+}
+
+/// Looks up the baked MaterialPbr for a clipmap brick hit.
 fn fetch_baked_material(
     kind: u32,
     idx: u32,
@@ -105,24 +240,7 @@ fn fetch_baked_material(
     hit_local_frac: vec3<f32>,
 ) -> MaterialPbr {
     let base = body_material_base(kind, idx);
-    var use_brick = brick_idx;
-    var local_frac = clamp(hit_local_frac, vec3<f32>(0.0), vec3<f32>(1.0));
-    if (level < CLIPMAP_LEVELS) {
-        let lmeta = level_metas[level];
-        let s_l = lmeta.rel_origin_voxel.w;
-        let b_l = s_l * 8.0;
-        let rel = p - lmeta.rel_origin_voxel.xyz;
-        if (all(rel >= vec3<f32>(0.0)) && all(rel < vec3<f32>(b_l * 32.0))) {
-            let cell = vec3<u32>(floor(rel / b_l));
-            let t_xyz = (cell + lmeta.origin_mod.xyz) & vec3<u32>(31u);
-            let ptr = pointer_grids[level * GRID_SLOTS_PER_LEVEL + t_xyz.z * 1024u + t_xyz.y * 32u + t_xyz.x];
-            if (ptr >= GPU_CELL_BRICK_OFFSET) {
-                use_brick = ptr - GPU_CELL_BRICK_OFFSET;
-                local_frac = clamp((rel - vec3<f32>(cell) * b_l) / b_l, vec3<f32>(0.0), vec3<f32>(1.0));
-            }
-        }
-    }
-    let mat_id = sample_brick_mat_id(use_brick, local_frac);
+    let mat_id = fetch_baked_mat_id(p, brick_idx, level, hit_local_frac);
     return materials[base + mat_id];
 }
 
@@ -137,24 +255,32 @@ fn material_from_surface_mat(sm: SurfaceMat) -> MaterialPbr {
     );
 }
 
-/// Samples level k seamlessly across brick boundaries; falls back to exact SDF if neighbor cell isn't a brick.
-fn sample_level_or_exact(kind: u32, idx: u32, level: u32, p: vec3<f32>, voxel_spacing: f32) -> f32 {
+/// Brick-only cross-boundary SDF sample: checks target level, then 1 coarser baked level,
+/// then falls back to clamped hit brick edge (ZERO analytical SDF calls inside clipmaps!).
+fn sample_level_brick_only(
+    level: u32,
+    p: vec3<f32>,
+    fallback_brick: u32,
+    fallback_local_frac: vec3<f32>,
+    fallback_s: f32,
+) -> f32 {
     if (level < CLIPMAP_LEVELS) {
-        let lmeta = level_metas[level];
-        let s_l = lmeta.rel_origin_voxel.w;
-        let b_l = s_l * 8.0;
-        let rel = p - lmeta.rel_origin_voxel.xyz;
-        if (all(rel >= vec3<f32>(0.0)) && all(rel < vec3<f32>(b_l * 32.0))) {
-            let cell = vec3<u32>(floor(rel / b_l));
-            let t_xyz = (cell + lmeta.origin_mod.xyz) & vec3<u32>(31u);
-            let ptr = pointer_grids[level * GRID_SLOTS_PER_LEVEL + t_xyz.z * 1024u + t_xyz.y * 32u + t_xyz.x];
-            if (ptr >= GPU_CELL_BRICK_OFFSET) {
-                let local_frac = (rel - vec3<f32>(cell) * b_l) / b_l;
-                return sample_brick_sdf(ptr - GPU_CELL_BRICK_OFFSET, local_frac, s_l);
+        let lu = lookup_sparse_brick(level, p);
+        if (lu.found) {
+            return sample_brick_sdf(lu.brick_idx, lu.local_frac, level_metas[level].rel_origin_voxel.w);
+        }
+        if (lu.is_solid) {
+            return -fallback_s * 2.0;
+        }
+        let next_l = next_populated_level(frame.occupancy.x, frame.occupancy.y, level + 1u);
+        if (next_l < CLIPMAP_LEVELS) {
+            let lu2 = lookup_sparse_brick(next_l, p);
+            if (lu2.found) {
+                return sample_brick_sdf(lu2.brick_idx, lu2.local_frac, level_metas[next_l].rel_origin_voxel.w);
             }
         }
     }
-    return eval_target_body(kind, idx, p, voxel_spacing);
+    return sample_brick_sdf(fallback_brick, clamp(fallback_local_frac, vec3<f32>(0.0), vec3<f32>(1.0)), fallback_s);
 }
 
 /// Exact ray distance to exit a brick cell [0, brick_size]^3 from local_in_cell along rd.
@@ -263,14 +389,15 @@ fn estimate_normal(
             let dirs = array<vec3<f32>, 4>(k1, k2, k3, k4);
             var g = vec3<f32>(0.0);
             for (var ti: u32 = 0u; ti < 4u; ti = ti + 1u) {
-                g = g + dirs[ti] * sample_level_or_exact(kind, idx, hit_level, p + dirs[ti] * h, s_l);
+                let tap_frac = local_frac + dirs[ti] * h_frac;
+                g = g + dirs[ti] * sample_level_brick_only(hit_level, p + dirs[ti] * h, hit_brick_idx, tap_frac, s_l);
             }
-            if (dot(g, g) > 1e-12) {
-                return normalize(g);
-            }
+            return safe_normalize_or(g, radial_fb);
         }
+        return safe_normalize_or(radial_fb, vec3<f32>(0.0, 1.0, 0.0));
     }
 
+    // Far-orbit analytical hits outside active clipmaps only
     let eps = max(0.0005, voxel_spacing * 0.45);
     let dirs = array<vec3<f32>, 4>(k1, k2, k3, k4);
     var grad = vec3<f32>(0.0);
@@ -301,7 +428,7 @@ fn estimate_brick_normal_fast(brick_idx: u32, local_frac: vec3<f32>, s_l: f32, f
     return safe_normalize_or(k1 * d1 + k2 * d2 + k3 * d3 + k4 * d4, fallback);
 }
 
-/// Unified clipmap secondary ray tracer (empty-cell DDA + inner-brick mini-march + baked mat_id).
+/// Unified clipmap secondary ray tracer (2-level sparse dual-level DDA + inner-brick mini-march + baked mat_id).
 /// Powers both specular reflections (`fast_gi = false`) and ultra-fast 1-bounce GI (`fast_gi = true`).
 fn trace_clipmap_secondary(
     origin: vec3<f32>,
@@ -329,7 +456,7 @@ fn trace_clipmap_secondary(
         let p = origin + dir * t;
         let sample_s = max(start_voxel, t * cone_slope);
         let cheb = max(abs(p.x), max(abs(p.y), abs(p.z)));
-        let min_s = max(sample_s, cheb * (1.0 / 136.0));
+        let min_s = max(sample_s, cheb * (1.0 / 3200.0));
         let desired_l = u32(clamp(floor(log2(max(min_s, 0.001) * 1000.0)), 0.0, 53.0));
 
         var k = next_populated_level(occ_lo, occ_hi, desired_l);
@@ -338,28 +465,28 @@ fn trace_clipmap_secondary(
             let lmeta = level_metas[k];
             let s_l = lmeta.rel_origin_voxel.w;
             let b_l = s_l * 8.0;
-            let grid_span = b_l * 32.0;
+            let p_l = s_l * 64.0;
+            let grid_span = p_l * 64.0;
             let rel = p - lmeta.rel_origin_voxel.xyz;
             if (all(rel >= vec3<f32>(0.0)) && all(rel < vec3<f32>(grid_span))) {
-                let cell = vec3<u32>(floor(rel / b_l));
-                let t_xyz = (cell + lmeta.origin_mod.xyz) & vec3<u32>(31u);
-                let slot = k * GRID_SLOTS_PER_LEVEL + t_xyz.z * 1024u + t_xyz.y * 32u + t_xyz.x;
-                let ptr = pointer_grids[slot];
-                if (ptr == GPU_CELL_EMPTY) {
+                let page_c = vec3<u32>(floor(rel / p_l));
+                let tp = (page_c + lmeta.origin_mod.xyz) & vec3<u32>(63u);
+                let page_val = page_grids[k * PAGE_SLOTS_PER_LEVEL + tp.z * 4096u + tp.y * 64u + tp.x];
+
+                if (page_val == GPU_PAGE_EMPTY) {
                     var t_cur = t;
                     for (var dda: u32 = 0u; dda < dda_cap; dda = dda + 1u) {
                         let rel_c = (origin + dir * t_cur) - lmeta.rel_origin_voxel.xyz;
                         if (any(rel_c < vec3<f32>(0.0)) || any(rel_c >= vec3<f32>(grid_span))) {
                             break;
                         }
-                        let cell_c = vec3<u32>(floor(rel_c / b_l));
-                        let tc = (cell_c + lmeta.origin_mod.xyz) & vec3<u32>(31u);
-                        let sc = k * GRID_SLOTS_PER_LEVEL + tc.z * 1024u + tc.y * 32u + tc.x;
-                        if (pointer_grids[sc] != GPU_CELL_EMPTY) {
+                        let pc = vec3<u32>(floor(rel_c / p_l));
+                        let tpc = (pc + lmeta.origin_mod.xyz) & vec3<u32>(63u);
+                        if (page_grids[k * PAGE_SLOTS_PER_LEVEL + tpc.z * 4096u + tpc.y * 64u + tpc.x] != GPU_PAGE_EMPTY) {
                             break;
                         }
-                        let local_in_cell = rel_c - vec3<f32>(cell_c) * b_l;
-                        t_cur = t_cur + cell_exit_distance(local_in_cell, dir, b_l) + max(s_l * 0.08, 1e-4);
+                        let local_in_page = rel_c - vec3<f32>(pc) * p_l;
+                        t_cur = t_cur + cell_exit_distance(local_in_page, dir, p_l) + max(s_l * 0.20, 1e-4);
                         if (t_cur > max_t) {
                             break;
                         }
@@ -367,10 +494,38 @@ fn trace_clipmap_secondary(
                     t = t_cur;
                     handled = true;
                     break;
-                } else if (s_l <= sample_s * 12.0) {
-                    if (ptr >= GPU_CELL_BRICK_OFFSET) {
-                        let brick_idx = ptr - GPU_CELL_BRICK_OFFSET;
-                        let cell_min = lmeta.rel_origin_voxel.xyz + vec3<f32>(cell) * b_l;
+                } else if (page_val >= GPU_PAGE_SUB_OFFSET) {
+                    let sub_idx = page_val - GPU_PAGE_SUB_OFFSET;
+                    let page_min = lmeta.rel_origin_voxel.xyz + vec3<f32>(page_c) * p_l;
+                    let in_page = p - page_min;
+                    let cell_c = min(vec3<u32>(floor(in_page / b_l)), vec3<u32>(7u));
+                    let cell_idx = cell_c.z * 64u + cell_c.y * 8u + cell_c.x;
+                    let cell_val = sub_pages[sub_idx * SUB_PAGE_SLOTS + cell_idx];
+
+                    if (cell_val == GPU_CELL_EMPTY) {
+                        var t_cur = t;
+                        for (var dda: u32 = 0u; dda < dda_cap; dda = dda + 1u) {
+                            let ip = (origin + dir * t_cur) - page_min;
+                            if (any(ip < vec3<f32>(0.0)) || any(ip >= vec3<f32>(p_l))) {
+                                break;
+                            }
+                            let cc = min(vec3<u32>(floor(ip / b_l)), vec3<u32>(7u));
+                            let cidx = cc.z * 64u + cc.y * 8u + cc.x;
+                            if (sub_pages[sub_idx * SUB_PAGE_SLOTS + cidx] != GPU_CELL_EMPTY) {
+                                break;
+                            }
+                            let local_in_cell = ip - vec3<f32>(cc) * b_l;
+                            t_cur = t_cur + cell_exit_distance(local_in_cell, dir, b_l) + max(s_l * 0.08, 1e-4);
+                            if (t_cur > max_t) {
+                                break;
+                            }
+                        }
+                        t = t_cur;
+                        handled = true;
+                        break;
+                    } else if (cell_val >= GPU_CELL_BRICK_OFFSET && cell_val < GPU_CELL_UNBAKED_FLAG) {
+                        let brick_idx = cell_val - GPU_CELL_BRICK_OFFSET;
+                        let cell_min = page_min + vec3<f32>(cell_c) * b_l;
                         let inv_bl = 1.0 / b_l;
                         var t_b = t;
                         for (var bs: u32 = 0u; bs < brick_cap; bs = bs + 1u) {
@@ -403,10 +558,13 @@ fn trace_clipmap_secondary(
                         t = t_b;
                         handled = true;
                         break;
-                    } else if (ptr == GPU_CELL_SOLID && !fast_gi) {
+                    } else if (cell_val == GPU_CELL_SOLID && !fast_gi) {
                         let hit_n = safe_normalize_or(p - body_center, -dir);
                         return SecondaryHit(true, t, 0u, hit_n);
                     }
+                } else if (page_val == GPU_PAGE_SOLID && !fast_gi) {
+                    let hit_n = safe_normalize_or(p - body_center, -dir);
+                    return SecondaryHit(true, t, 0u, hit_n);
                 }
             }
             k = next_populated_level(occ_lo, occ_hi, k + 1u);
@@ -420,7 +578,7 @@ fn trace_clipmap_secondary(
     return SecondaryHit(false, max_t, 0u, vec3<f32>(0.0, 1.0, 0.0));
 }
 
-/// Secondary shadow ray toward dominant star through clipmap hierarchy (12-step empty DDA + 4-step inner-brick + baked opacity).
+/// Pure-clipmap shadow ray toward dominant star (dual-level sparse DDA + inner-brick + baked opacity).
 fn trace_shadow(
     origin: vec3<f32>,
     light_dir: vec3<f32>,
@@ -451,10 +609,28 @@ fn trace_shadow(
         }
     }
 
+    // 1b. Analytical planetary ring shadow cast onto a ringed planet (works at ALL altitudes including orbit!)
+    var ring_trans: f32 = 1.0;
+    if (self_kind == 1u) {
+        let self_b = planets[self_idx];
+        if (self_b.ring_params.z > 0.01) {
+            let r_axis = self_b.ring_axis_pad.xyz;
+            let denom = dot(light_dir, r_axis);
+            if (abs(denom) > 1e-4) {
+                let t_ring = dot(self_b.rel_pos_radius.xyz - origin, r_axis) / denom;
+                if (t_ring > 0.0 && t_ring < star_dist) {
+                    let rp = origin + light_dir * t_ring;
+                    let r_opac = eval_ring_opacity_only(self_b, rp);
+                    ring_trans = 1.0 - r_opac * 0.84;
+                }
+            }
+        }
+    }
+
     // 2. Smooth fade-out of terrain self-shadows at orbital altitudes (no hard pop)
     let shadow_fade = 1.0 - smoothstep(140.0, 260.0, base_eps);
     if (shadow_fade <= 0.001) {
-        return 1.0;
+        return ring_trans;
     }
 
     var shade: f32 = 1.0;
@@ -463,17 +639,16 @@ fn trace_shadow(
     let occ_lo = frame.occupancy.x;
     let occ_hi = frame.occupancy.y;
     let palette_base = body_material_base(self_kind, self_idx);
-    var analytic_steps: u32 = 0u;
     var translucent_hits: u32 = 0u;
 
-    for (var step: u32 = 0u; step < 10u; step = step + 1u) {
+    for (var step: u32 = 0u; step < 12u; step = step + 1u) {
         if (t > max_t || shade <= 0.045) {
             break;
         }
         let p = origin + light_dir * t;
         let sample_s = max(base_eps * 1.5, t * 0.065);
         let cheb = max(abs(p.x), max(abs(p.y), abs(p.z)));
-        let min_s = max(sample_s, cheb * (1.0 / 136.0));
+        let min_s = max(sample_s, cheb * (1.0 / 3200.0));
         let desired_l = u32(clamp(floor(log2(max(min_s, 0.001) * 1000.0)), 0.0, 53.0));
 
         var handled = false;
@@ -482,28 +657,28 @@ fn trace_shadow(
             let lmeta = level_metas[k];
             let s_l = lmeta.rel_origin_voxel.w;
             let b_l = s_l * 8.0;
-            let grid_span = b_l * 32.0;
+            let p_l = s_l * 64.0;
+            let grid_span = p_l * 64.0;
             let rel = p - lmeta.rel_origin_voxel.xyz;
             if (all(rel >= vec3<f32>(0.0)) && all(rel < vec3<f32>(grid_span))) {
-                let cell = vec3<u32>(floor(rel / b_l));
-                let t_xyz = (cell + lmeta.origin_mod.xyz) & vec3<u32>(31u);
-                let slot = k * GRID_SLOTS_PER_LEVEL + t_xyz.z * 1024u + t_xyz.y * 32u + t_xyz.x;
-                let ptr = pointer_grids[slot];
-                if (ptr == GPU_CELL_EMPTY) {
+                let page_c = vec3<u32>(floor(rel / p_l));
+                let tp = (page_c + lmeta.origin_mod.xyz) & vec3<u32>(63u);
+                let page_val = page_grids[k * PAGE_SLOTS_PER_LEVEL + tp.z * 4096u + tp.y * 64u + tp.x];
+
+                if (page_val == GPU_PAGE_EMPTY) {
                     var t_cur = t;
                     for (var dda: u32 = 0u; dda < 12u; dda = dda + 1u) {
                         let rel_c = (origin + light_dir * t_cur) - lmeta.rel_origin_voxel.xyz;
                         if (any(rel_c < vec3<f32>(0.0)) || any(rel_c >= vec3<f32>(grid_span))) {
                             break;
                         }
-                        let cell_c = vec3<u32>(floor(rel_c / b_l));
-                        let tc = (cell_c + lmeta.origin_mod.xyz) & vec3<u32>(31u);
-                        let sc = k * GRID_SLOTS_PER_LEVEL + tc.z * 1024u + tc.y * 32u + tc.x;
-                        if (pointer_grids[sc] != GPU_CELL_EMPTY) {
+                        let pc = vec3<u32>(floor(rel_c / p_l));
+                        let tpc = (pc + lmeta.origin_mod.xyz) & vec3<u32>(63u);
+                        if (page_grids[k * PAGE_SLOTS_PER_LEVEL + tpc.z * 4096u + tpc.y * 64u + tpc.x] != GPU_PAGE_EMPTY) {
                             break;
                         }
-                        let local_in_cell = rel_c - vec3<f32>(cell_c) * b_l;
-                        t_cur = t_cur + max(cell_exit_distance(local_in_cell, light_dir, b_l) + max(s_l * 0.08, 1e-4), base_eps * 3.0);
+                        let local_in_page = rel_c - vec3<f32>(pc) * p_l;
+                        t_cur = t_cur + max(cell_exit_distance(local_in_page, light_dir, p_l) + max(s_l * 0.20, 1e-4), base_eps * 3.0);
                         if (t_cur > max_t) {
                             break;
                         }
@@ -511,10 +686,38 @@ fn trace_shadow(
                     t = t_cur;
                     handled = true;
                     break;
-                } else if (s_l <= sample_s * 8.0) {
-                    if (ptr >= GPU_CELL_BRICK_OFFSET) {
-                        let brick_idx = ptr - GPU_CELL_BRICK_OFFSET;
-                        let cell_min = lmeta.rel_origin_voxel.xyz + vec3<f32>(cell) * b_l;
+                } else if (page_val >= GPU_PAGE_SUB_OFFSET) {
+                    let sub_idx = page_val - GPU_PAGE_SUB_OFFSET;
+                    let page_min = lmeta.rel_origin_voxel.xyz + vec3<f32>(page_c) * p_l;
+                    let in_page = p - page_min;
+                    let cell_c = min(vec3<u32>(floor(in_page / b_l)), vec3<u32>(7u));
+                    let cell_idx = cell_c.z * 64u + cell_c.y * 8u + cell_c.x;
+                    let cell_val = sub_pages[sub_idx * SUB_PAGE_SLOTS + cell_idx];
+
+                    if (cell_val == GPU_CELL_EMPTY) {
+                        var t_cur = t;
+                        for (var dda: u32 = 0u; dda < 12u; dda = dda + 1u) {
+                            let ip = (origin + light_dir * t_cur) - page_min;
+                            if (any(ip < vec3<f32>(0.0)) || any(ip >= vec3<f32>(p_l))) {
+                                break;
+                            }
+                            let cc = min(vec3<u32>(floor(ip / b_l)), vec3<u32>(7u));
+                            let cidx = cc.z * 64u + cc.y * 8u + cc.x;
+                            if (sub_pages[sub_idx * SUB_PAGE_SLOTS + cidx] != GPU_CELL_EMPTY) {
+                                break;
+                            }
+                            let local_in_cell = ip - vec3<f32>(cc) * b_l;
+                            t_cur = t_cur + max(cell_exit_distance(local_in_cell, light_dir, b_l) + max(s_l * 0.08, 1e-4), base_eps * 3.0);
+                            if (t_cur > max_t) {
+                                break;
+                            }
+                        }
+                        t = t_cur;
+                        handled = true;
+                        break;
+                    } else if (cell_val >= GPU_CELL_BRICK_OFFSET && cell_val < GPU_CELL_UNBAKED_FLAG) {
+                        let brick_idx = cell_val - GPU_CELL_BRICK_OFFSET;
+                        let cell_min = page_min + vec3<f32>(cell_c) * b_l;
                         let inv_bl = 1.0 / b_l;
                         var t_b = t;
                         for (var bs: u32 = 0u; bs < 4u; bs = bs + 1u) {
@@ -527,12 +730,12 @@ fn trace_shadow(
                                 let mat_id = sample_brick_mat_id(brick_idx, local_frac);
                                 let opac = materials[palette_base + mat_id].rough_spec_opac_aniso.z;
                                 if (opac >= 0.94) {
-                                    return mix(1.0, 0.04, shadow_fade);
+                                    return mix(1.0, 0.04, shadow_fade) * ring_trans;
                                 }
                                 shade = max(0.04, shade * (1.0 - opac * 0.72));
                                 translucent_hits = translucent_hits + 1u;
                                 if (translucent_hits >= 2u || shade <= 0.045) {
-                                    return mix(1.0, shade, shadow_fade);
+                                    return mix(1.0, shade, shadow_fade) * ring_trans;
                                 }
                                 t_b = t_b + max(s_l * 2.2, base_eps * 4.0);
                                 if (t_b > max_t) {
@@ -556,32 +759,22 @@ fn trace_shadow(
                         t = t_b;
                         handled = true;
                         break;
-                    } else if (ptr == GPU_CELL_SOLID) {
-                        break;
+                    } else if (cell_val == GPU_CELL_SOLID) {
+                        return mix(1.0, 0.04, shadow_fade) * ring_trans;
                     }
+                } else if (page_val == GPU_PAGE_SOLID) {
+                    return mix(1.0, 0.04, shadow_fade) * ring_trans;
                 }
             }
             k = next_populated_level(occ_lo, occ_hi, k + 1u);
         }
 
         if (!handled) {
-            if (analytic_steps >= 2u || t > base_eps * 90.0) {
-                break;
-            }
-            analytic_steps = analytic_steps + 1u;
-            let d = eval_target_terrain_only(self_kind, self_idx, p, sample_s);
-            if (d < 0.0) {
-                return mix(1.0, 0.04, shadow_fade);
-            }
-            shade = min(shade, clamp(8.0 * d / t, 0.04, 1.0));
-            if (t + d > max_t) {
-                break;
-            }
-            t = t + max(d * 0.92, base_eps * 4.5);
+            break;
         }
     }
 
-    return mix(1.0, shade, shadow_fade);
+    return mix(1.0, shade, shadow_fade) * ring_trans;
 }
 
 /// Pure clipmap brick sample for fast AO (returns `default_d` if outside populated brick, zero brick-boundary seams).
@@ -589,20 +782,13 @@ fn sample_clipmap_ao_tap(level: u32, p: vec3<f32>, default_d: f32) -> f32 {
     if (level >= CLIPMAP_LEVELS) {
         return default_d;
     }
-    let lmeta = level_metas[level];
-    let s_l = lmeta.rel_origin_voxel.w;
-    let b_l = s_l * 8.0;
-    let rel = p - lmeta.rel_origin_voxel.xyz;
-    if (all(rel >= vec3<f32>(0.0)) && all(rel < vec3<f32>(b_l * 32.0))) {
-        let cell = vec3<u32>(floor(rel / b_l));
-        let t_xyz = (cell + lmeta.origin_mod.xyz) & vec3<u32>(31u);
-        let ptr = pointer_grids[level * GRID_SLOTS_PER_LEVEL + t_xyz.z * 1024u + t_xyz.y * 32u + t_xyz.x];
-        if (ptr >= GPU_CELL_BRICK_OFFSET) {
-            let local_frac = (rel - vec3<f32>(cell) * b_l) / b_l;
-            return clamp(sample_brick_sdf(ptr - GPU_CELL_BRICK_OFFSET, local_frac, s_l), 0.0, default_d);
-        } else if (ptr == GPU_CELL_SOLID) {
-            return default_d * 0.40;
-        }
+    let lu = lookup_sparse_brick(level, p);
+    if (lu.found) {
+        let s_l = level_metas[level].rel_origin_voxel.w;
+        return clamp(sample_brick_sdf(lu.brick_idx, lu.local_frac, s_l), 0.0, default_d);
+    }
+    if (lu.is_solid) {
+        return default_d * 0.40;
     }
     return default_d;
 }
@@ -686,8 +872,178 @@ fn eval_aniso_ggx(
     return f_schlick * (d_term * vis * ndotl);
 }
 
-/// Analytical Rayleigh + Mie atmosphere scattering (sky dome, orbital limb glow & aerial perspective).
-/// Evaluated ONCE per pixel after raymarching (<0.3ms GPU cost) for any planet/moon with atmo_density > 0.
+/// Fast smooth 3D value noise in [0, 1] for orbital clouds, solar granulation, gas giants & Milky Way.
+fn smooth_noise_3d(p: vec3<f32>, seed: u32) -> f32 {
+    let fl = floor(p);
+    let fr = p - fl;
+    let u = fr * fr * (3.0 - 2.0 * fr);
+    let ix = i32(fl.x);
+    let iy = i32(fl.y);
+    let iz = i32(fl.z);
+    let n000 = hash3(ix, iy, iz, seed);
+    let n100 = hash3(ix + 1, iy, iz, seed);
+    let n010 = hash3(ix, iy + 1, iz, seed);
+    let n110 = hash3(ix + 1, iy + 1, iz, seed);
+    let n001 = hash3(ix, iy, iz + 1, seed);
+    let n101 = hash3(ix + 1, iy, iz + 1, seed);
+    let n011 = hash3(ix, iy + 1, iz + 1, seed);
+    let n111 = hash3(ix + 1, iy + 1, iz + 1, seed);
+    let nx00 = mix(n000, n100, u.x);
+    let nx10 = mix(n010, n110, u.x);
+    let nx01 = mix(n001, n101, u.x);
+    let nx11 = mix(n011, n111, u.x);
+    let nxy0 = mix(nx00, nx10, u.y);
+    let nxy1 = mix(nx01, nx11, u.y);
+    return mix(nxy0, nxy1, u.z);
+}
+
+/// Evaluates planetary ring optical density in [0, 1] at camera-relative point `ring_p`.
+fn eval_ring_opacity_only(b: BodyGpu, ring_p: vec3<f32>) -> f32 {
+    let r_in = b.ring_params.x;
+    let r_out = b.ring_params.y;
+    let dens = b.ring_params.z;
+    if (dens <= 0.01 || r_out <= r_in) {
+        return 0.0;
+    }
+    let rel = ring_p - b.rel_pos_radius.xyz;
+    let r = length(rel);
+    if (r < r_in || r > r_out) {
+        return 0.0;
+    }
+    let u = (r - r_in) / max(r_out - r_in, 1.0);
+    // Inner C-ring gossamer fade, dense bright B-ring, Cassini division, ribbed A-ring + Encke gap
+    let inner_fade = smoothstep(0.0, 0.14, u);
+    let outer_fade = 1.0 - smoothstep(0.92, 1.0, u);
+    let c_ring = mix(0.26, 1.0, smoothstep(0.10, 0.24, u));
+    let cassini = 1.0 - 0.94 * smoothstep(0.545, 0.562, u) * (1.0 - smoothstep(0.618, 0.634, u));
+    let encke = 1.0 - 0.85 * smoothstep(0.832, 0.840, u) * (1.0 - smoothstep(0.854, 0.862, u));
+    let seed_off = f32(b.meta_u32.x & 255u) * 0.17;
+    let r1 = 0.5 + 0.5 * sin(u * 46.0 + seed_off);
+    let r2 = 0.5 + 0.5 * sin(u * 138.0 - seed_off * 1.9);
+    let r3 = 0.5 + 0.5 * sin(u * 312.0 + seed_off * 3.1);
+    let band_struct = 0.58 + 0.24 * r1 + 0.12 * r2 + 0.06 * r3;
+    return clamp(dens * inner_fade * outer_fade * c_ring * cassini * encke * band_struct, 0.0, 0.94);
+}
+
+/// Evaluates shaded planetary ring radiance (rgb) and opacity (a) with Cassini gaps & planet eclipse shadow.
+fn eval_ring_color_alpha(
+    b: BodyGpu,
+    ring_p: vec3<f32>,
+    rd: vec3<f32>,
+    sun_dir: vec3<f32>,
+    sun_rad: vec3<f32>,
+) -> vec4<f32> {
+    let opac = eval_ring_opacity_only(b, ring_p);
+    if (opac <= 0.004) {
+        return vec4<f32>(0.0);
+    }
+    let rel = ring_p - b.rel_pos_radius.xyz;
+    let r = length(rel);
+    let u = clamp((r - b.ring_params.x) / max(b.ring_params.y - b.ring_params.x, 1.0), 0.0, 1.0);
+    let warmth = clamp(b.dune_col_pad.w, 0.0, 1.0);
+    let seed_off = f32(b.meta_u32.x & 255u) * 0.23;
+
+    // Physically grounded icy/silicate ring band tints (pale water-ice B-ring, warmer dusty outer A-ring)
+    let icy_col = vec3<f32>(0.76, 0.74, 0.71);
+    let dusty_col = vec3<f32>(0.68, 0.56, 0.42);
+    let c_tint = vec3<f32>(0.42, 0.40, 0.38);
+    let band_var = 0.5 + 0.5 * sin(u * 62.0 + seed_off);
+    var ring_albedo = mix(icy_col, dusty_col, warmth * (0.45 + 0.45 * band_var));
+    ring_albedo = mix(c_tint, ring_albedo, smoothstep(0.08, 0.25, u));
+    ring_albedo = ring_albedo * (0.86 + 0.22 * sin(u * 185.0 - seed_off));
+
+    // Soft planet eclipse shadow across the ring plane
+    let oc = ring_p - b.rel_pos_radius.xyz;
+    let b_dot = dot(oc, sun_dir);
+    var eclipse: f32 = 1.0;
+    if (b_dot < 0.0) {
+        let perp2 = max(dot(oc, oc) - b_dot * b_dot, 0.0);
+        let d_axis = sqrt(perp2);
+        let rad = b.rel_pos_radius.w;
+        eclipse = smoothstep(rad * 0.985, rad * 1.018, d_axis);
+    }
+
+    // Ring phase function: strong ice back-scatter + delicate forward Mie glow when backlit
+    let cos_phase = dot(rd, sun_dir);
+    let fwd_scatter = pow(max(cos_phase, 0.0), 4.0) * 0.55;
+    let back_scatter = 0.72 + 0.34 * max(-cos_phase, 0.0);
+    let plane_lit = 0.55 + 0.45 * abs(dot(b.ring_axis_pad.xyz, sun_dir));
+    let lit = ring_albedo * sun_rad * (eclipse * plane_lit * (back_scatter + fwd_scatter));
+    // Subtle planet-shine bounce onto shadowed ring particles
+    let planet_shine = ring_albedo * b.far_tint.rgb * (0.045 * (1.0 - eclipse * 0.6));
+    return vec4<f32>(lit + planet_shine, opac);
+}
+
+/// Depth-ordered planetary ring intersection up to `t_max`. Returns premultiplied radiance (rgb) & opacity (a).
+fn trace_ring_layer(rd: vec3<f32>, t_max: f32) -> vec4<f32> {
+    var best_t = t_max;
+    var best_idx: u32 = 0xFFFFFFFFu;
+    var best_p = vec3<f32>(0.0);
+    for (var i: u32 = 0u; i < frame.counts.y; i = i + 1u) {
+        let b = planets[i];
+        if (b.ring_params.z <= 0.01) {
+            continue;
+        }
+        let r_out = b.ring_params.y;
+        if ((2.0 * r_out) / max(b.ridge_dist.w, 1.0) < 0.75 * frame.pixel_angle_res_time.x) {
+            continue;
+        }
+        let axis = b.ring_axis_pad.xyz;
+        let denom = dot(rd, axis);
+        if (abs(denom) <= 1e-4) {
+            continue;
+        }
+        let t_r = dot(b.rel_pos_radius.xyz, axis) / denom;
+        if (t_r <= 0.05 || t_r >= best_t) {
+            continue;
+        }
+        let rp = rd * t_r;
+        let d2 = dot(rp - b.rel_pos_radius.xyz, rp - b.rel_pos_radius.xyz);
+        if (d2 >= b.ring_params.x * b.ring_params.x && d2 <= r_out * r_out) {
+            best_t = t_r;
+            best_idx = i;
+            best_p = rp;
+        }
+    }
+    if (best_idx == 0xFFFFFFFFu) {
+        return vec4<f32>(0.0);
+    }
+    var sun_dir = vec3<f32>(0.0, 1.0, 0.0);
+    var sun_rad = vec3<f32>(1.6, 1.54, 1.42);
+    if (frame.counts.x > 0u) {
+        let s = stars[0];
+        sun_dir = normalize(s.rel_pos_radius.xyz - best_p);
+        sun_rad = s.color_lum.rgb * (s.color_lum.w * 1.75);
+    }
+    return eval_ring_color_alpha(planets[best_idx], best_p, rd, sun_dir, sun_rad);
+}
+
+/// Evaluates swirling planetary cloud cover in [0, 1] on unit-sphere direction `dir_u`.
+fn eval_cloud_density(b: BodyGpu, dir_u: vec3<f32>, time_sec: f32) -> f32 {
+    let cover = b.flora_col_pad.w;
+    if (cover <= 0.02 || b.meta_u32.w == 5u) {
+        return 0.0;
+    }
+    let drift = time_sec * 0.00018;
+    let cd = cos(drift);
+    let sd = sin(drift);
+    let d_rot = vec3<f32>(dir_u.x * cd - dir_u.z * sd, dir_u.y, dir_u.x * sd + dir_u.z * cd);
+    let s0 = b.meta_u32.x + 8191u;
+    // Domain-warped cyclonic swirl + sheared trade winds
+    let w1 = smooth_noise_3d(d_rot * 3.8 + vec3<f32>(1.7, -2.3, 0.9), s0) - 0.5;
+    let w2 = smooth_noise_3d(d_rot * 3.8 + vec3<f32>(-1.4, 2.8, -1.9), s0 + 73u) - 0.5;
+    let swirl = vec3<f32>(d_rot.x + w1 * 0.55, d_rot.y * 1.45 + w2 * 0.28, d_rot.z - w1 * 0.55);
+    let c1 = smooth_noise_3d(swirl * 4.6, s0 + 199u);
+    let c2 = smooth_noise_3d(swirl * 10.5 + vec3<f32>(w2, w1, -w2) * 1.1, s0 + 409u);
+    let c3 = smooth_noise_3d(swirl * 24.0, s0 + 827u);
+    let raw = c1 * 0.54 + c2 * 0.31 + c3 * 0.15;
+    let lat_boost = 0.05 * cos(dir_u.y * 6.28318);
+    let thresh = clamp(0.76 - cover * 0.52, 0.24, 0.74);
+    return smoothstep(thresh, thresh + 0.28, raw + lat_boost);
+}
+
+/// Analytical Rayleigh + Mie atmosphere scattering + swirling orbital/sky cloud decks.
+/// Evaluated ONCE per pixel after raymarching for any planet/moon with atmo_density > 0.
 fn apply_atmosphere_body(
     base_col: vec3<f32>,
     rd: vec3<f32>,
@@ -712,7 +1068,7 @@ fn apply_atmosphere_body(
         return base_col;
     }
 
-    // Dominant star direction & color for sunlit sky / sunset terminator / limb glow
+    // Dominant star direction & color for sunlit sky / sunset terminator / clouds
     var star_dir = vec3<f32>(0.0, 1.0, 0.0);
     var star_col = vec3<f32>(1.0, 0.96, 0.88);
     if (frame.counts.x > 0u) {
@@ -720,6 +1076,59 @@ fn apply_atmosphere_body(
         let mid_p = rd * (0.5 * (t0 + t1));
         star_dir = normalize(s.rel_pos_radius.xyz - mid_p);
         star_col = s.color_lum.rgb * clamp(s.color_lum.w, 0.7, 1.8);
+    }
+
+    // Swirling planetary cloud deck (orbital weather systems from above + cumulus/cirrus wisps looking up from surface)
+    var work_col = base_col;
+    let cloud_cover = b.flora_col_pad.w;
+    if (cloud_cover > 0.02 && b.meta_u32.w != 5u) {
+        let cloud_alt = clamp(atmo_h * 0.16, 450.0, 14000.0);
+        let r_cloud = rad + cloud_alt;
+        let cam_shell = b.radial_up_shell.w;
+        let c_hit = ray_sphere_intersect(b.rel_pos_radius.xyz, r_cloud, rd);
+        let t_sec = frame.pixel_angle_res_time.z;
+        if (cam_shell > cloud_alt * 1.15 && c_hit.x > 0.0 && (!hit_surface || c_hit.x < hit_t)) {
+            // Viewed from space / high orbit looking down onto the cloud deck
+            let cp = rd * c_hit.x;
+            let c_up = normalize(cp - b.rel_pos_radius.xyz);
+            let cdens = eval_cloud_density(b, c_up, t_sec);
+            let alt_fade = smoothstep(cloud_alt * 1.15, cloud_alt * 2.6, cam_shell);
+            let c_alpha = clamp(cdens * 0.88 * alt_fade, 0.0, 0.88);
+            if (c_alpha > 0.005) {
+                let c_ndotl = dot(c_up, star_dir);
+                let c_day = smoothstep(-0.14, 0.34, c_ndotl);
+                let c_sunset = exp(-abs(c_ndotl - 0.03) * 6.0);
+                // 1-tap cloud-top self-shadowing toward sun for crisp 3D anvil relief
+                let c_sh_d = eval_cloud_density(b, normalize(c_up + star_dir * 0.012), t_sec);
+                let c_self = clamp(1.0 - max(c_sh_d - cdens, 0.0) * 1.35, 0.58, 1.0);
+                let cloud_tint = mix(vec3<f32>(0.94, 0.96, 0.99), vec3<f32>(0.98, 0.64, 0.40), c_sunset * 0.65);
+                let cloud_rad = cloud_tint * star_col * (1.28 * c_day * c_self)
+                    + b.atmo_col_dens.rgb * (0.045 * dens * c_day + 0.008);
+                work_col = mix(work_col, cloud_rad, c_alpha);
+            }
+        } else if (!hit_surface && cam_shell < cloud_alt * 0.88 && c_hit.y > 0.0) {
+            // Viewed from ground/low flight looking up at the sky cloud canopy
+            let elev = dot(rd, b.radial_up_shell.xyz);
+            if (elev > 0.03) {
+                let cp = rd * c_hit.y;
+                let c_up = normalize(cp - b.rel_pos_radius.xyz);
+                let cdens = eval_cloud_density(b, c_up, t_sec);
+                let horizon_fade = smoothstep(0.03, 0.24, elev);
+                let alt_fade = 1.0 - smoothstep(cloud_alt * 0.60, cloud_alt * 0.88, cam_shell);
+                let c_alpha = clamp(cdens * 0.72 * horizon_fade * alt_fade, 0.0, 0.76);
+                if (c_alpha > 0.005) {
+                    let c_ndotl = dot(c_up, star_dir);
+                    let c_day = smoothstep(-0.12, 0.32, c_ndotl);
+                    let c_sunset = exp(-abs(c_ndotl - 0.04) * 5.2);
+                    let sun_silver = pow(max(dot(rd, star_dir), 0.0), 8.0) * 0.45;
+                    let base_cloud = mix(vec3<f32>(0.88, 0.91, 0.96), vec3<f32>(0.98, 0.56, 0.32), c_sunset * 0.72);
+                    let underside_shade = mix(0.68, 1.0, 1.0 - cdens * 0.45);
+                    let cloud_rad = base_cloud * star_col * ((0.95 * underside_shade + sun_silver) * c_day)
+                        + b.atmo_col_dens.rgb * (0.08 * c_day);
+                    work_col = mix(work_col, cloud_rad, c_alpha);
+                }
+            }
+        }
     }
 
     let seg_len = t1 - t0;
@@ -770,7 +1179,7 @@ fn apply_atmosphere_body(
     let inscatter = (sky_tint * (0.72 + 0.24 * mu) + star_col * mie * 0.42) * star_col * (sun_frac * scatter_amt);
     // Subtle night-side airglow so dark skies stay rich
     let night_glow = atmo_rgb * (0.015 * scatter_amt * (1.0 - sun_frac));
-    return base_col * transmittance + inscatter + night_glow;
+    return work_col * transmittance + inscatter + night_glow;
 }
 
 fn apply_scene_atmosphere(base_col: vec3<f32>, rd: vec3<f32>, hit_t: f32, hit_surface: bool) -> vec3<f32> {
@@ -811,24 +1220,65 @@ fn apply_scene_atmosphere(base_col: vec3<f32>, rd: vec3<f32>, hit_t: f32, hit_su
     return col;
 }
 
-/// Subtle deterministic pinpoint starfield backdrop (circular stars, no blocky grid squares).
+/// Realistic deep-space backdrop: inclined Milky Way star-cloud + dark dust rift + multi-spectral pinpoint stars.
 fn deep_space_backdrop(rd: vec3<f32>) -> vec3<f32> {
-    let scaled = rd * 260.0;
-    let cell = floor(scaled);
-    let local = scaled - cell;
-    let h = hash3(i32(cell.x), i32(cell.y), i32(cell.z), 4242u);
-    if (h > 0.992) {
-        let jx = hash3(i32(cell.x), i32(cell.y), i32(cell.z), 9137u);
-        let jy = hash3(i32(cell.x), i32(cell.y), i32(cell.z), 6211u);
-        let jz = hash3(i32(cell.x), i32(cell.y), i32(cell.z), 3571u);
-        let center = vec3<f32>(0.25 + 0.5 * jx, 0.25 + 0.5 * jy, 0.25 + 0.5 * jz);
-        let dist2 = dot(local - center, local - center);
-        let spot = exp(-dist2 * 38.0);
-        let b = (h - 0.992) / 0.008;
-        let tint = vec3<f32>(0.84 + 0.16 * jx, 0.89, 0.95 + 0.05 * jy);
-        return tint * (b * b * spot * 0.32);
+    var col = vec3<f32>(0.0010, 0.0014, 0.0024);
+
+    // 1. Inclined galactic plane Milky Way band with dark interstellar dust lane & faint nebulae
+    let gal_n = normalize(vec3<f32>(0.34, 0.76, -0.55));
+    let gal_lat = abs(dot(rd, gal_n));
+    let mw_band = exp(-gal_lat * gal_lat * 18.0);
+    if (mw_band > 0.01) {
+        let m1 = smooth_noise_3d(rd * 3.4 + vec3<f32>(2.1, -1.3, 0.7), 1103u);
+        let m2 = smooth_noise_3d(rd * 8.2 - vec3<f32>(0.8, 3.1, -2.4), 2207u);
+        let dust_rift = smoothstep(0.36, 0.70, smooth_noise_3d(rd * 6.5 + vec3<f32>(m1 * 0.6), 3313u))
+            * exp(-gal_lat * gal_lat * 85.0);
+        let core_dir = normalize(vec3<f32>(-0.78, 0.42, 0.46));
+        let core_boost = 0.55 + 1.15 * pow(max(dot(rd, core_dir), 0.0), 3.0);
+        let mw_lum = mw_band * (0.28 + 0.72 * m1) * (0.55 + 0.45 * m2) * core_boost * (1.0 - dust_rift * 0.78);
+        let mw_tint = mix(vec3<f32>(0.32, 0.40, 0.56), vec3<f32>(0.58, 0.46, 0.34), clamp(core_boost - 0.55, 0.0, 1.0));
+        col = col + mw_tint * (mw_lum * 0.042);
     }
-    return vec3<f32>(0.0012, 0.0016, 0.0028);
+
+    // 2. Bright foreground stars (spectral colors: O/B blue-white, A/F white, G yellow, K/M amber)
+    let scaled1 = rd * 240.0;
+    let cell1 = floor(scaled1);
+    let local1 = scaled1 - cell1;
+    let h1 = hash3(i32(cell1.x), i32(cell1.y), i32(cell1.z), 4242u);
+    if (h1 > 0.990) {
+        let jx = hash3(i32(cell1.x), i32(cell1.y), i32(cell1.z), 9137u);
+        let jy = hash3(i32(cell1.x), i32(cell1.y), i32(cell1.z), 6211u);
+        let jz = hash3(i32(cell1.x), i32(cell1.y), i32(cell1.z), 3571u);
+        let center = vec3<f32>(0.22 + 0.56 * jx, 0.22 + 0.56 * jy, 0.22 + 0.56 * jz);
+        let dist2 = dot(local1 - center, local1 - center);
+        let spot = exp(-dist2 * 44.0);
+        let b = (h1 - 0.990) / 0.010;
+        let spec_t = jx;
+        let tint = select(
+            mix(vec3<f32>(0.74, 0.85, 1.0), vec3<f32>(1.0, 0.98, 0.94), spec_t * 2.0),
+            mix(vec3<f32>(1.0, 0.96, 0.84), vec3<f32>(1.0, 0.74, 0.50), (spec_t - 0.5) * 2.0),
+            spec_t > 0.5,
+        );
+        col = col + tint * (b * b * spot * 0.58);
+    }
+
+    // 3. Faint Milky Way dense star dust layer
+    let scaled2 = rd * 520.0;
+    let cell2 = floor(scaled2);
+    let local2 = scaled2 - cell2;
+    let h2 = hash3(i32(cell2.x), i32(cell2.y), i32(cell2.z), 7727u);
+    let thresh2 = 0.988 - mw_band * 0.018;
+    if (h2 > thresh2) {
+        let jx2 = hash3(i32(cell2.x), i32(cell2.y), i32(cell2.z), 5119u);
+        let jy2 = hash3(i32(cell2.x), i32(cell2.y), i32(cell2.z), 2903u);
+        let jz2 = hash3(i32(cell2.x), i32(cell2.y), i32(cell2.z), 1601u);
+        let c2 = vec3<f32>(0.25 + 0.5 * jx2, 0.25 + 0.5 * jy2, 0.25 + 0.5 * jz2);
+        let d2 = dot(local2 - c2, local2 - c2);
+        let b2 = (h2 - thresh2) / max(1.0 - thresh2, 0.001);
+        col = col + vec3<f32>(0.84, 0.88, 0.96) * (b2 * exp(-d2 * 52.0) * (0.14 + 0.16 * mw_band));
+    }
+
+    return col;
 }
 
 /// Quarter-resolution conservative cone-marching depth pre-pass (1/16th pixel count, R32Float).
@@ -941,39 +1391,41 @@ fn fs_prepass(in: VsOut) -> @location(0) f32 {
                 break;
             }
 
-            let target_voxel = max(0.001, t * pixel_angle_q);
+            let target_voxel = max(0.001, t * pixel_angle_q * 0.875);
             let cheb = max(abs(p.x), max(abs(p.y), abs(p.z)));
-            let min_s = max(target_voxel, cheb * (1.0 / 136.0));
+            let min_s = max(target_voxel, cheb * (1.0 / 3200.0));
             let min_l = u32(clamp(floor(log2(min_s * 1000.0)), 0.0, 53.0));
 
             var k = next_populated_level(occ_lo, occ_hi, min_l);
             var handled = false;
+            var in_any_clipmap = false;
             while (k < CLIPMAP_LEVELS) {
                 let lmeta = level_metas[k];
                 let s_l = lmeta.rel_origin_voxel.w;
                 let b_l = s_l * 8.0;
-                let grid_span = b_l * 32.0;
+                let p_l = s_l * 64.0;
+                let grid_span = p_l * 64.0;
                 let rel = p - lmeta.rel_origin_voxel.xyz;
                 if (all(rel >= vec3<f32>(0.0)) && all(rel < vec3<f32>(grid_span))) {
-                    let cell = vec3<u32>(floor(rel / b_l));
-                    let t_xyz = (cell + lmeta.origin_mod.xyz) & vec3<u32>(31u);
-                    let slot = k * GRID_SLOTS_PER_LEVEL + t_xyz.z * 1024u + t_xyz.y * 32u + t_xyz.x;
-                    let ptr = pointer_grids[slot];
-                    if (ptr == GPU_CELL_EMPTY) {
+                    in_any_clipmap = true;
+                    let page_c = vec3<u32>(floor(rel / p_l));
+                    let tp = (page_c + lmeta.origin_mod.xyz) & vec3<u32>(63u);
+                    let page_val = page_grids[k * PAGE_SLOTS_PER_LEVEL + tp.z * 4096u + tp.y * 64u + tp.x];
+
+                    if (page_val == GPU_PAGE_EMPTY) {
                         var t_cur = t;
                         for (var dda: u32 = 0u; dda < 16u; dda = dda + 1u) {
                             let rel_c = rd * t_cur - lmeta.rel_origin_voxel.xyz;
                             if (any(rel_c < vec3<f32>(0.0)) || any(rel_c >= vec3<f32>(grid_span))) {
                                 break;
                             }
-                            let cell_c = vec3<u32>(floor(rel_c / b_l));
-                            let tc = (cell_c + lmeta.origin_mod.xyz) & vec3<u32>(31u);
-                            let sc = k * GRID_SLOTS_PER_LEVEL + tc.z * 1024u + tc.y * 32u + tc.x;
-                            if (pointer_grids[sc] != GPU_CELL_EMPTY) {
+                            let pc = vec3<u32>(floor(rel_c / p_l));
+                            let tpc = (pc + lmeta.origin_mod.xyz) & vec3<u32>(63u);
+                            if (page_grids[k * PAGE_SLOTS_PER_LEVEL + tpc.z * 4096u + tpc.y * 64u + tpc.x] != GPU_PAGE_EMPTY) {
                                 break;
                             }
-                            let local_in_cell = rel_c - vec3<f32>(cell_c) * b_l;
-                            t_cur = t_cur + cell_exit_distance(local_in_cell, rd, b_l) + max(s_l * 0.05, 1e-4);
+                            let local_in_page = rel_c - vec3<f32>(pc) * p_l;
+                            t_cur = t_cur + cell_exit_distance(local_in_page, rd, p_l) + max(s_l * 0.20, 1e-4);
                             cost = cost + 1u;
                             if (t_cur > t_limit || cost >= 240u) {
                                 break;
@@ -982,15 +1434,49 @@ fn fs_prepass(in: VsOut) -> @location(0) f32 {
                         t = t_cur;
                         handled = true;
                         break;
-                    } else if (s_l <= target_voxel * 20.0) {
-                        if (ptr == GPU_CELL_SOLID) {
+                    } else if (page_val == GPU_PAGE_SOLID) {
+                        best_safe_t = min(best_safe_t, max(0.0, t - max(r_cone * 3.2, p_l * 1.2)));
+                        body_hit = true;
+                        handled = true;
+                        break;
+                    } else if (page_val >= GPU_PAGE_SUB_OFFSET) {
+                        let sub_idx = page_val - GPU_PAGE_SUB_OFFSET;
+                        let page_min = lmeta.rel_origin_voxel.xyz + vec3<f32>(page_c) * p_l;
+                        let in_page = p - page_min;
+                        let cell_c = min(vec3<u32>(floor(in_page / b_l)), vec3<u32>(7u));
+                        let cell_idx = cell_c.z * 64u + cell_c.y * 8u + cell_c.x;
+                        let cell_val = sub_pages[sub_idx * SUB_PAGE_SLOTS + cell_idx];
+
+                        if (cell_val == GPU_CELL_EMPTY) {
+                            var t_cur = t;
+                            for (var dda: u32 = 0u; dda < 12u; dda = dda + 1u) {
+                                let ip = rd * t_cur - page_min;
+                                if (any(ip < vec3<f32>(0.0)) || any(ip >= vec3<f32>(p_l))) {
+                                    break;
+                                }
+                                let cc = min(vec3<u32>(floor(ip / b_l)), vec3<u32>(7u));
+                                let cidx = cc.z * 64u + cc.y * 8u + cc.x;
+                                if (sub_pages[sub_idx * SUB_PAGE_SLOTS + cidx] != GPU_CELL_EMPTY) {
+                                    break;
+                                }
+                                let local_in_cell = ip - vec3<f32>(cc) * b_l;
+                                t_cur = t_cur + cell_exit_distance(local_in_cell, rd, b_l) + max(s_l * 0.05, 1e-4);
+                                cost = cost + 1u;
+                                if (t_cur > t_limit || cost >= 240u) {
+                                    break;
+                                }
+                            }
+                            t = t_cur;
+                            handled = true;
+                            break;
+                        } else if (cell_val == GPU_CELL_SOLID) {
                             best_safe_t = min(best_safe_t, max(0.0, t - max(r_cone * 3.2, b_l * 1.5)));
                             body_hit = true;
                             handled = true;
                             break;
-                        } else if (ptr >= GPU_CELL_BRICK_OFFSET) {
-                            let brick_idx = ptr - GPU_CELL_BRICK_OFFSET;
-                            let cell_min = lmeta.rel_origin_voxel.xyz + vec3<f32>(cell) * b_l;
+                        } else if (cell_val >= GPU_CELL_BRICK_OFFSET && cell_val < GPU_CELL_UNBAKED_FLAG) {
+                            let brick_idx = cell_val - GPU_CELL_BRICK_OFFSET;
+                            let cell_min = page_min + vec3<f32>(cell_c) * b_l;
                             let inv_bl = 1.0 / b_l;
                             var t_b = t;
                             for (var bs: u32 = 0u; bs < 8u; bs = bs + 1u) {
@@ -1033,7 +1519,12 @@ fn fs_prepass(in: VsOut) -> @location(0) f32 {
                 break;
             }
             if (!handled) {
-                if (d_sph > max_shell + r_cone * 1.5) {
+                if (in_any_clipmap) {
+                    // Inside active clipmaps but unbaked surface cell: stop conservatively so fs_main emits demand
+                    best_safe_t = min(best_safe_t, max(0.0, t - max(r_cone * 3.2, target_voxel * 4.0)));
+                    body_hit = true;
+                    break;
+                } else if (d_sph > max_shell + r_cone * 1.5) {
                     cost = cost + 1u;
                     t = t + max((d_sph - (max_shell + r_cone * 1.2)) * 0.90, max(target_voxel, 0.05));
                 } else {
@@ -1207,6 +1698,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         var prev_d: f32 = 1e30;
         var prev_was_analytic = false;
         var air_clearance: f32 = 0.0;
+        var demands_emitted: u32 = 0u;
 
         for (var iter: u32 = 0u; iter < 300u; iter = iter + 1u) {
             if (cost >= cost_cap || t > t_limit) {
@@ -1220,45 +1712,47 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 break;
             }
 
-            let target_voxel = max(0.001, t * pixel_angle);
+            // Exact True <= 1 px/sample LOD formula (Spec v0.3 §2.4): step_7(L) = 8/7 * s(L) <= t * pixel_angle
+            let target_voxel = max(0.001, t * pixel_angle * 0.875);
             let cheb = max(abs(p.x), max(abs(p.y), abs(p.z)));
-            let min_s = max(target_voxel, cheb * (1.0 / 136.0));
+            let min_s = max(target_voxel, cheb * (1.0 / 3200.0));
             let min_l = u32(clamp(floor(log2(min_s * 1000.0)), 0.0, 53.0));
             let eps = max(0.0005, target_voxel * 0.55);
 
-            // Walk populated clipmap levels: EMPTY DDA is uncapped and promotes to coarsest verified-empty cell;
-            // BRICK/SOLID sampling allows up to 20x target_voxel so 32^3 boxes engage across 0.5x-1.0x & telephoto FOVs.
+            // Walk populated 2-level sparse clipmap levels (64^3 macro-pages -> 8^3 brick sub-pages).
+            // Unallocated fine pages / unbaked fine cells emit lock-free demand and promote seamlessly to k+1.
             var k = next_populated_level(occ_lo, occ_hi, min_l);
             var handled_by_clipmap = false;
+            var in_any_clipmap = false;
 
             while (k < CLIPMAP_LEVELS) {
                 let lmeta = level_metas[k];
                 let s_l = lmeta.rel_origin_voxel.w;
                 let b_l = s_l * 8.0;
-                let grid_span = b_l * 32.0;
+                let p_l = s_l * 64.0;
+                let grid_span = p_l * 64.0;
                 let rel = p - lmeta.rel_origin_voxel.xyz;
                 if (all(rel >= vec3<f32>(0.0)) && all(rel < vec3<f32>(grid_span))) {
-                    let cell = vec3<u32>(floor(rel / b_l));
-                    let t_xyz = (cell + lmeta.origin_mod.xyz) & vec3<u32>(31u);
-                    let slot = k * GRID_SLOTS_PER_LEVEL + t_xyz.z * 1024u + t_xyz.y * 32u + t_xyz.x;
-                    let ptr = pointer_grids[slot];
+                    in_any_clipmap = true;
+                    let page_c = vec3<u32>(floor(rel / p_l));
+                    let tp = (page_c + lmeta.origin_mod.xyz) & vec3<u32>(63u);
+                    let page_val = page_grids[k * PAGE_SLOTS_PER_LEVEL + tp.z * 4096u + tp.y * 64u + tp.x];
 
-                    if (ptr == GPU_CELL_EMPTY) {
-                        // Fast inner DDA loop directly in level k (no costly multi-level k_up promotion scan!)
+                    if (page_val == GPU_PAGE_EMPTY) {
+                        // L1 Macro-Page DDA: leap 64 voxels per step through verified empty space!
                         var t_cur = t;
                         for (var dda: u32 = 0u; dda < 16u; dda = dda + 1u) {
                             let rel_c = rd * t_cur - lmeta.rel_origin_voxel.xyz;
                             if (any(rel_c < vec3<f32>(0.0)) || any(rel_c >= vec3<f32>(grid_span))) {
                                 break;
                             }
-                            let cell_c = vec3<u32>(floor(rel_c / b_l));
-                            let tc = (cell_c + lmeta.origin_mod.xyz) & vec3<u32>(31u);
-                            let sc = k * GRID_SLOTS_PER_LEVEL + tc.z * 1024u + tc.y * 32u + tc.x;
-                            if (pointer_grids[sc] != GPU_CELL_EMPTY) {
+                            let pc = vec3<u32>(floor(rel_c / p_l));
+                            let tpc = (pc + lmeta.origin_mod.xyz) & vec3<u32>(63u);
+                            if (page_grids[k * PAGE_SLOTS_PER_LEVEL + tpc.z * 4096u + tpc.y * 64u + tpc.x] != GPU_PAGE_EMPTY) {
                                 break;
                             }
-                            let local_in_cell = rel_c - vec3<f32>(cell_c) * b_l;
-                            t_cur = t_cur + cell_exit_distance(local_in_cell, rd, b_l) + max(s_l * 0.05, 1e-4);
+                            let local_in_page = rel_c - vec3<f32>(pc) * p_l;
+                            t_cur = t_cur + cell_exit_distance(local_in_page, rd, p_l) + max(s_l * 0.20, 1e-4);
                             cost = cost + 1u;
                             if (t_cur > t_limit || cost >= cost_cap) {
                                 break;
@@ -1269,14 +1763,73 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                         air_clearance = 0.0;
                         handled_by_clipmap = true;
                         break;
-                    } else if (s_l <= target_voxel * 20.0) {
-                        if (ptr == GPU_CELL_SOLID) {
-                            // Never snap to a flat cube face; hand off to exact analytical SDF refinement
+                    } else if (page_val == GPU_PAGE_SURFACE_UNALLOC) {
+                        if (demands_emitted < 2u) {
+                            emit_page_demand(k, tp);
+                            demands_emitted = demands_emitted + 1u;
+                        }
+                        // Promote seamlessly to coarser baked level k+1
+                    } else if (page_val == GPU_PAGE_SOLID) {
+                        if (iter == 0u && t_pre > t_enter) {
+                            t_pre = t_enter;
+                            t = t_enter;
+                            prev_was_analytic = false;
+                            air_clearance = 0.0;
+                            handled_by_clipmap = true;
                             break;
-                        } else if (ptr >= GPU_CELL_BRICK_OFFSET) {
-                            // Inner-brick mini-march: stay in brick_idx for up to 8 trilinear taps without re-querying clipmap grids!
-                            let brick_idx = ptr - GPU_CELL_BRICK_OFFSET;
-                            let cell_min = lmeta.rel_origin_voxel.xyz + vec3<f32>(cell) * b_l;
+                        }
+                    } else if (page_val >= GPU_PAGE_SUB_OFFSET) {
+                        let sub_idx = page_val - GPU_PAGE_SUB_OFFSET;
+                        let page_min = lmeta.rel_origin_voxel.xyz + vec3<f32>(page_c) * p_l;
+                        let in_page = p - page_min;
+                        let cell_c = min(vec3<u32>(floor(in_page / b_l)), vec3<u32>(7u));
+                        let cell_idx = cell_c.z * 64u + cell_c.y * 8u + cell_c.x;
+                        let cell_val = sub_pages[sub_idx * SUB_PAGE_SLOTS + cell_idx];
+
+                        if (cell_val == GPU_CELL_EMPTY) {
+                            // L2 Brick DDA inside this sub-page: leap 8 voxels per step!
+                            var t_cur = t;
+                            for (var dda: u32 = 0u; dda < 12u; dda = dda + 1u) {
+                                let ip = rd * t_cur - page_min;
+                                if (any(ip < vec3<f32>(0.0)) || any(ip >= vec3<f32>(p_l))) {
+                                    break;
+                                }
+                                let cc = min(vec3<u32>(floor(ip / b_l)), vec3<u32>(7u));
+                                let cidx = cc.z * 64u + cc.y * 8u + cc.x;
+                                if (sub_pages[sub_idx * SUB_PAGE_SLOTS + cidx] != GPU_CELL_EMPTY) {
+                                    break;
+                                }
+                                let local_in_cell = ip - vec3<f32>(cc) * b_l;
+                                t_cur = t_cur + cell_exit_distance(local_in_cell, rd, b_l) + max(s_l * 0.05, 1e-4);
+                                cost = cost + 1u;
+                                if (t_cur > t_limit || cost >= cost_cap) {
+                                    break;
+                                }
+                            }
+                            t = t_cur;
+                            prev_was_analytic = false;
+                            air_clearance = 0.0;
+                            handled_by_clipmap = true;
+                            break;
+                        } else if ((cell_val & GPU_CELL_UNBAKED_FLAG) != 0u) {
+                            if (demands_emitted < 2u) {
+                                emit_brick_demand(sub_idx, cell_idx);
+                                demands_emitted = demands_emitted + 1u;
+                            }
+                            // Promote seamlessly to coarser baked level k+1
+                        } else if (cell_val == GPU_CELL_SOLID) {
+                            if (iter == 0u && t_pre > t_enter) {
+                                t_pre = t_enter;
+                                t = t_enter;
+                                prev_was_analytic = false;
+                                air_clearance = 0.0;
+                                handled_by_clipmap = true;
+                                break;
+                            }
+                        } else if (cell_val >= GPU_CELL_BRICK_OFFSET && cell_val < GPU_CELL_UNBAKED_FLAG) {
+                            // Inner-brick mini-march: up to 8 trilinear taps inside baked 8x8x8 brick!
+                            let brick_idx = cell_val - GPU_CELL_BRICK_OFFSET;
+                            let cell_min = page_min + vec3<f32>(cell_c) * b_l;
                             let inv_bl = 1.0 / b_l;
                             var t_b = t;
                             for (var bs: u32 = 0u; bs < 8u; bs = bs + 1u) {
@@ -1292,7 +1845,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                                     t_b = t_enter;
                                     break;
                                 }
-                                let eps_b = max(0.0005, max(0.001, t_b * pixel_angle) * 0.55);
+                                let eps_b = max(0.0005, max(0.001, t_b * pixel_angle * 0.875) * 0.55);
                                 let brick_eps = max(eps_b * 0.45, s_l * 0.04);
                                 if (d < brick_eps) {
                                     var th_b = max(0.0, t_b + min(d, 0.0) * 0.90);
@@ -1339,7 +1892,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                             break;
                         }
                     }
-                    // GPU_CELL_UNINIT (0) or coarse brick (>2.2x voxel): fall through to analytical fallback
                 }
                 k = next_populated_level(occ_lo, occ_hi, k + 1u);
             }
@@ -1348,17 +1900,19 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 break;
             }
 
-            // Analytical + octave-clamped SDF fallback beyond populated clipmaps (Spec §2.3 & §5)
+            // Brick-Only World Access (Spec v0.3 §2.6): analytical SDF runs ONLY outside active clipmaps!
             if (!handled_by_clipmap) {
-                // Fast bounding-shell skip: well above max terrain height, advance via exact sphere SDF (0 noise octaves!)
-                if (d_sph > max_h * 1.03 + 16.0) {
+                if (in_any_clipmap) {
+                    // Transient streaming gap inside active clipmaps: advance conservatively (ZERO analytical SDF!)
+                    cost = cost + 2u;
+                    t = t + max(target_voxel * 4.0, 0.05);
+                } else if (d_sph > max_h * 1.03 + 16.0) {
                     cost = cost + 1u;
                     t = t + max((d_sph - (max_h * 1.02 + 15.0)) * 0.95, eps);
                     prev_was_analytic = false;
                     air_clearance = max(d_sph - (max_h * 1.02 + 15.0), 0.0);
                 } else {
                     let eval_voxel = max(target_voxel, select(0.0, air_clearance * 0.08, air_clearance > 4.0));
-                    // Drop fine props once >35% of budget is spent (terrain-only is ~2x cheaper and prevents grazing sky-holes!)
                     var d: f32;
                     if (cost >= 260u) {
                         cost = cost + 3u;
@@ -1377,7 +1931,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                     if (d < eps) {
                         var th = max(0.0, t + min(d, 0.0) * 0.55);
                         if (d < -eps * 0.5 && prev_was_analytic && prev_d > 0.0 && t > prev_t) {
-                            // Refine overshoots caused by >1 Lipschitz ridge slopes back onto zero level set
                             var ta = prev_t;
                             var da = prev_d;
                             var tb = t;
@@ -1386,7 +1939,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                             for (var bs: u32 = 0u; bs < 4u; bs = bs + 1u) {
                                 let frac = clamp(da / max(da - db, 1e-6), 0.15, 0.85);
                                 let tm = mix(ta, tb, frac);
-                                let dm = eval_target_body(best_kind, best_idx, rd * tm, max(0.001, tm * pixel_angle));
+                                let dm = eval_target_body(best_kind, best_idx, rd * tm, max(0.001, tm * pixel_angle * 0.875));
                                 th = tm;
                                 if (abs(dm) <= eps * 0.5) {
                                     break;
@@ -1406,7 +1959,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                         target_idx = best_idx;
                         break;
                     }
-                    // Conservative climbing-sky exit: once radially climbing faster than max macro slope and above all fine peaks
                     if (r_dot > 0.0 && d > max_h * 0.055 + 20.0) {
                         let r_len = max(body_radius + d_sph, 1.0);
                         if (r_dot > 0.22 * r_len || (d > max_h * 0.075 + 30.0 && r_dot > 0.14 * r_len)) {
@@ -1420,7 +1972,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                         min_brick_idx = 0xFFFFFFFFu;
                         min_level = CLIPMAP_LEVELS;
                     }
-                    // Lipschitz-safe relaxation near ground; accelerated stepping on terrain-only continuation so grazing rays reach distant hills!
                     let relax = select(select(0.66, 0.78, d > eps * 8.0), 0.90, cost >= 260u || (d > 16.0 && prev_d > 16.0));
                     let min_step = eps * select(0.65, 1.45, cost >= 260u);
                     prev_t = t;
@@ -1448,15 +1999,30 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
 
-    // 3. Emissive Star Hit (closer than any planet/moon hit)
+    // 3. Emissive Star Hit (closer than any planet/moon hit) — convective granulation, sunspots & limb darkening
     if (hit_star_idx != 0xFFFFFFFFu && (!hit_surface || nearest_star_t < t_hit)) {
         let s = stars[hit_star_idx];
         let hit_p = rd * nearest_star_t;
         let n = normalize(hit_p - s.rel_pos_radius.xyz);
         let ndotv = max(dot(n, -rd), 0.0);
-        // Limb darkening for crisp solar photosphere in linear HDR
-        let limb = 0.42 + 0.58 * pow(ndotv, 0.55);
-        let hdr_col = s.color_lum.rgb * (s.color_lum.w * 4.5 * limb);
+        let t_sec = frame.pixel_angle_res_time.z;
+        let g1 = smooth_noise_3d(n * 18.0 + vec3<f32>(t_sec * 0.03, 0.0, -t_sec * 0.02), 6007u + hit_star_idx * 97u);
+        let g2 = smooth_noise_3d(n * 52.0 - vec3<f32>(0.0, t_sec * 0.05, t_sec * 0.03), 7109u + hit_star_idx * 97u);
+        let gran = 0.86 + 0.26 * (g1 * 0.62 + g2 * 0.38);
+        // Active sunspot belt at mid-latitudes with dark umbra and bright faculae halo
+        let spot_lat = exp(-pow(abs(n.y) - 0.26, 2.0) * 32.0);
+        let spot_n = smooth_noise_3d(n * 9.5 + vec3<f32>(t_sec * 0.004, 0.0, 0.0), 8219u + hit_star_idx * 97u);
+        let umbra = smoothstep(0.76, 0.85, spot_n * spot_lat + (1.0 - spot_lat) * 0.35);
+        let faculae = smoothstep(0.68, 0.77, spot_n * spot_lat + (1.0 - spot_lat) * 0.35) * (1.0 - umbra);
+        let limb = 0.34 + 0.66 * pow(ndotv, 0.58);
+        let limb_tint = mix(vec3<f32>(1.0, 0.58, 0.26), vec3<f32>(1.0, 1.0, 1.0), pow(ndotv, 0.40));
+        let surface_mod = gran * (1.0 - umbra * 0.72) + faculae * 0.22;
+        var hdr_col = s.color_lum.rgb * limb_tint * (s.color_lum.w * 4.4 * limb * surface_mod);
+        // Composite any foreground planetary rings passing in front of the star
+        let ring_fg = trace_ring_layer(rd, nearest_star_t);
+        if (ring_fg.a > 0.004) {
+            hdr_col = hdr_col * (1.0 - ring_fg.a) + ring_fg.rgb * ring_fg.a;
+        }
         return vec4<f32>(hdr_col, 1.0);
     }
 
@@ -1486,48 +2052,245 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             vec4<f32>(0.0, 0.0, 0.0, 0.0),
             vec4<f32>(0.0, 0.0, 0.0, 0.0),
         );
+        var hit_mat_id: u32 = 255u;
         if ((ablation & 8u) == 0u) {
             if (hit_brick_idx < ATLAS_MAX_BRICKS && hit_level < CLIPMAP_LEVELS) {
-                pbr = fetch_baked_material(target_kind, target_idx, hit_p, hit_brick_idx, hit_level, hit_local_frac);
+                hit_mat_id = fetch_baked_mat_id(hit_p, hit_brick_idx, hit_level, hit_local_frac);
+                pbr = materials[body_material_base(target_kind, target_idx) + hit_mat_id];
             } else {
                 pbr = material_from_surface_mat(evaluate_body_material(body, hit_p, normal, hit_voxel, t_hit));
             }
         }
 
         let far_blend = smoothstep(body.rel_pos_radius.w * 3.0, body.rel_pos_radius.w * 20.0, t_hit);
-        let albedo = mix(pbr.base_color_metallic.rgb, body.far_tint.rgb, far_blend);
-        let metallic = pbr.base_color_metallic.w * (1.0 - far_blend);
-        let roughness = pbr.rough_spec_opac_aniso.x;
+        var albedo = mix(pbr.base_color_metallic.rgb, body.far_tint.rgb, far_blend);
+        var metallic = pbr.base_color_metallic.w * (1.0 - far_blend);
+        var roughness = pbr.rough_spec_opac_aniso.x;
         let specular = pbr.rough_spec_opac_aniso.y;
         let anisotropy = pbr.rough_spec_opac_aniso.w;
-        let emissive_rad = pbr.emissive_col_str.rgb * pbr.emissive_col_str.w;
+        var emissive_rad = pbr.emissive_col_str.rgb * pbr.emissive_col_str.w;
         let sss_col = pbr.sss_col_str.rgb;
         let sss_str = pbr.sss_col_str.w * (1.0 - far_blend);
         let tangent_mode = pbr.tangent_water_flags.x;
         let is_water = pbr.tangent_water_flags.y;
         let foliage_sheen = pbr.tangent_water_flags.z;
+        let detail_gain = pbr.tangent_water_flags.w;
 
         var shade_n = normal;
         let base_ref = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(r_up.y) > 0.9);
         let r_tang = normalize(cross(r_up, base_ref));
         let r_bitang = cross(r_up, r_tang);
+        let slope = clamp(1.0 - dot(normal, r_up), 0.0, 1.0);
+        let arch = body.meta_u32.w;
+        let t_sec = frame.pixel_angle_res_time.z;
+        let near_surface = body.ridge_dist.w < 1.5e9;
+        let dir_u = normalize(hit_p - body.rel_pos_radius.xyz);
 
-        if (is_water > 0.5 && body.ridge_dist.w < 1.5e9 && hit_voxel < 250.0) {
-            // Subtle analytical wind ripples on liquid ocean/lake water
-            let wp = body.cam_frac_1m.xyz + hit_p;
-            let t_sec = frame.pixel_angle_res_time.z;
-            let wave_scale = clamp(0.032 / max(hit_voxel * 0.06, 1.0), 0.004, 0.032);
-            let wx = sin(wp.x * 0.65 + t_sec * 1.2 + wp.z * 0.35);
-            let wz = cos(wp.z * 0.72 - t_sec * 0.9 + wp.x * 0.28);
-            shade_n = normalize(normal + (r_tang * wx + r_bitang * wz) * wave_scale);
-        } else if (hit_voxel < 0.12 && foliage_sheen > 0.45 && body.ridge_dist.w < 1.5e9) {
-            // Isotropic value-noise micro-turf normal perturbation (zero periodic waffle grid!)
-            let mp = body.cam_frac_1m.xyz + hit_p;
-            let micro_fade = smoothstep(0.12, 0.006, hit_voxel) * max(dot(normal, r_up), 0.0);
-            let n0 = value_noise_pow2_lt1(body.cam_cell_1m.xyz, mp, 32i, 32.0, body.meta_u32.x + 907u);
-            let nx = value_noise_pow2_lt1(body.cam_cell_1m.xyz, mp + r_tang * 0.014, 32i, 32.0, body.meta_u32.x + 907u) - n0;
-            let nz = value_noise_pow2_lt1(body.cam_cell_1m.xyz, mp + r_bitang * 0.014, 32i, 32.0, body.meta_u32.x + 907u) - n0;
-            shade_n = normalize(normal + (r_tang * nx + r_bitang * nz) * (0.16 * micro_fade));
+        // 4a-ii. Photorealistic Micro-Surface Detail & Normal Perturbation (zero extra SDF rays!)
+        if ((ablation & 8u) == 0u && far_blend < 0.85) {
+            let det_fade = (1.0 - far_blend) * clamp(detail_gain + select(0.0, 0.55, hit_mat_id == 255u), 0.15, 1.15);
+            if (is_water > 0.5 || hit_mat_id == 1u || hit_mat_id == 2u || hit_mat_id == 38u || hit_mat_id == 39u) {
+                // Multi-octave animated ocean swells + capillary cross-waves + lacy coastal surf foam
+                if (near_surface && hit_voxel < 320.0) {
+                    let wp = body.cam_frac_1m.xyz + hit_p;
+                    let w_scale = clamp(0.042 / max(hit_voxel * 0.05, 1.0), 0.005, 0.045);
+                    let w1x = sin(wp.x * 0.34 + t_sec * 0.95 + wp.z * 0.21);
+                    let w1z = cos(wp.z * 0.41 - t_sec * 0.78 + wp.x * 0.17);
+                    let w2x = sin(wp.x * 1.45 - t_sec * 1.65 - wp.z * 0.92);
+                    let w2z = cos(wp.z * 1.62 + t_sec * 1.42 + wp.x * 0.85);
+                    let wx = w1x * 0.65 + w2x * 0.35;
+                    let wz = w1z * 0.65 + w2z * 0.35;
+                    shade_n = normalize(normal + (r_tang * wx + r_bitang * wz) * w_scale);
+                    if (hit_mat_id == 38u) {
+                        // Lacy shoreline breaking foam
+                        let fn0 = value_noise_pow2_lt1(body.cam_cell_1m.xyz, wp, 4i, 4.0, body.meta_u32.x + 1901u);
+                        let lace = smoothstep(0.32, 0.72, fn0 + 0.18 * w1x);
+                        albedo = mix(body.ocean_col_arch.rgb * 1.35 + vec3<f32>(0.06, 0.12, 0.12), albedo, lace);
+                        roughness = mix(0.18, 0.68, lace);
+                    } else if (hit_mat_id == 39u) {
+                        // Turquoise coral lagoon reef mottling
+                        let cn = value_noise_pow2_ge1(body.cam_cell_1m.xyz, wp, 3u, 0.125, body.meta_u32.x + 1933u);
+                        albedo = mix(albedo * 0.78, albedo * 1.24 + vec3<f32>(0.02, 0.04, 0.02), cn);
+                    }
+                }
+            } else if (arch == 5u || hit_mat_id == 23u || hit_mat_id == 24u || hit_mat_id == 28u || hit_mat_id == 29u || hit_mat_id == 49u || hit_mat_id == 50u) {
+                // Gas Giant sheared jet-stream zonal filaments & turbulent Cassini-style eddy swirls
+                let lat = dir_u.y;
+                let s_g = body.meta_u32.x + 4409u;
+                let warp = smooth_noise_3d(vec3<f32>(dir_u.x * 5.0, lat * 16.0, dir_u.z * 5.0), s_g) - 0.5;
+                let jet1 = smooth_noise_3d(vec3<f32>(dir_u.x * 9.0 + warp * 1.8, lat * 42.0 + warp * 0.9, dir_u.z * 9.0), s_g + 53u);
+                let jet2 = smooth_noise_3d(vec3<f32>(dir_u.x * 22.0, lat * 96.0 + warp * 2.2, dir_u.z * 22.0), s_g + 137u);
+                let band_mix = clamp(jet1 * 0.65 + jet2 * 0.35, 0.0, 1.0);
+                albedo = albedo * (0.82 + 0.36 * band_mix);
+                if (hit_mat_id == 49u) {
+                    // Anticyclonic storm vortex concentric spiral tint
+                    albedo = mix(albedo * 0.76, albedo * 1.22 + vec3<f32>(0.05, 0.01, 0.0), jet2);
+                }
+                roughness = clamp(roughness + (band_mix - 0.5) * 0.10, 0.45, 0.92);
+            } else if (near_surface) {
+                let mp = body.cam_frac_1m.xyz + hit_p;
+                let s_m = body.meta_u32.x;
+                let m_macro = value_noise_pow2_ge1(body.cam_cell_1m.xyz, mp, 4u, 0.0625, s_m + 3001u);
+                let m_mid = value_noise_pow2_ge1(body.cam_cell_1m.xyz, mp, 1u, 0.5, s_m + 3109u);
+                let m_fine = value_noise_pow2_lt1(body.cam_cell_1m.xyz, mp, 8i, 8.0, s_m + 3217u);
+                let fine_w = smoothstep(1.2, 0.02, hit_voxel);
+                let mid_w = smoothstep(28.0, 0.25, hit_voxel);
+
+                if (hit_mat_id == 14u || hit_mat_id == 16u || hit_mat_id == 31u || hit_mat_id == 33u) {
+                    // Porous 3D leafy cluster dapple + interior crown darkening + crisp leaf-facet normal breakup
+                    let leaf_macro = value_noise_pow2_ge1(body.cam_cell_1m.xyz, mp, 1u, 0.5, s_m + 3307u);
+                    let leaf_clump = value_noise_pow2_lt1(body.cam_cell_1m.xyz, mp, 4i, 4.0, s_m + 3343u);
+                    let leaf_micro = value_noise_pow2_lt1(body.cam_cell_1m.xyz, mp, 16i, 16.0, s_m + 3389u);
+                    let canopy_ao = mix(0.46, 1.18, clamp(0.42 * leaf_macro + 0.38 * leaf_clump + 0.20 * leaf_micro, 0.0, 1.0));
+                    let tip_warmth = smoothstep(0.58, 0.92, leaf_clump) * max(dot(normal, r_up), 0.0);
+                    let warm_tip = select(vec3<f32>(0.16, 0.20, 0.05), vec3<f32>(0.07, 0.14, 0.08), hit_mat_id == 31u);
+                    albedo = mix(albedo * canopy_ao, warm_tip, tip_warmth * 0.34);
+                    roughness = clamp(roughness + (0.5 - leaf_clump) * 0.18, 0.52, 0.94);
+                    if (hit_voxel < 0.85) {
+                        let ln_w = smoothstep(0.85, 0.02, hit_voxel);
+                        let nx = value_noise_pow2_lt1(body.cam_cell_1m.xyz, mp + r_tang * 0.06, 8i, 8.0, s_m + 3389u) - m_fine;
+                        let nz = value_noise_pow2_lt1(body.cam_cell_1m.xyz, mp + r_bitang * 0.06, 8i, 8.0, s_m + 3389u) - m_fine;
+                        shade_n = normalize(normal + (r_tang * nx + r_bitang * nz) * (0.42 * ln_w));
+                    }
+                } else if (hit_mat_id == 12u || hit_mat_id == 13u || hit_mat_id == 30u || hit_mat_id == 32u || hit_mat_id == 35u) {
+                    // Furrowed tree bark + horizontal birch/acacia lenticels (32) + upward-facing lichen & moss
+                    let wp_b = vec3<f32>(body.cam_cell_1m.xyz & vec3<i32>(255)) + mp;
+                    let h_coord = dot(wp_b, r_up);
+                    let horiz_ang = dot(wp_b, r_tang) * 14.0 + dot(wp_b, r_bitang) * 14.0;
+                    let furrow_wave = 0.5 + 0.5 * sin(horiz_ang + m_mid * 4.5 + m_fine * 2.2);
+                    let bark_ridge = smoothstep(0.18, 0.82, furrow_wave * 0.65 + m_fine * 0.35);
+                    if (hit_mat_id == 32u) {
+                        // Pale acacia / birch bark with subtle dark horizontal lenticel dashes
+                        let lent = smoothstep(0.68, 0.86, sin(h_coord * 12.56637 + m_mid * 4.0) * 0.5 + 0.5) * smoothstep(0.45, 0.75, m_fine);
+                        albedo = mix(albedo * (0.84 + 0.24 * bark_ridge), albedo * 0.38, lent * 0.55);
+                    } else {
+                        albedo = albedo * (0.58 + 0.56 * bark_ridge) * (0.86 + 0.28 * m_mid);
+                    }
+                    // Lush moss on upward-facing bark & especially fallen nurse logs (35)
+                    let moss_bias = select(0.28, 0.72, hit_mat_id == 35u);
+                    let moss_mask = smoothstep(0.35, 0.82, dot(normal, r_up)) * smoothstep(0.38, 0.75, m_mid + moss_bias * 0.35);
+                    albedo = mix(albedo, vec3<f32>(0.09, 0.17, 0.06), moss_mask * moss_bias);
+                    if (hit_voxel < 0.65) {
+                        let bw = smoothstep(0.65, 0.015, hit_voxel);
+                        let f_grad = cos(horiz_ang + m_mid * 4.5 + m_fine * 2.2);
+                        let nx = value_noise_pow2_lt1(body.cam_cell_1m.xyz, mp + r_tang * 0.04, 8i, 8.0, s_m + 3511u) - m_fine;
+                        let nz = value_noise_pow2_lt1(body.cam_cell_1m.xyz, mp + r_bitang * 0.04, 8i, 8.0, s_m + 3511u) - m_fine;
+                        shade_n = normalize(normal + (r_tang * (nx + f_grad * 0.28) + r_bitang * (nz + f_grad * 0.28)) * (0.34 * bw));
+                    }
+                } else if (hit_mat_id == 40u || hit_mat_id == 41u || hit_mat_id == 42u) {
+                    // Stratified Navajo red sandstone canyons, ochre badland shale & varnished desert pavement
+                    let elev_approx = body.radial_up_shell.w + precise_sphere_delta(body, hit_p);
+                    let strata_y = elev_approx * 0.14 + m_macro * 1.45;
+                    let s1 = 0.5 + 0.5 * sin(strata_y * 6.28318);
+                    let s2 = 0.5 + 0.5 * sin(strata_y * 19.5 + m_mid * 1.8);
+                    let strata = clamp(s1 * 0.65 + s2 * 0.35, 0.0, 1.0);
+                    let cream_band = vec3<f32>(0.48, 0.35, 0.22);
+                    let rust_band = vec3<f32>(0.34, 0.11, 0.055);
+                    let band_col = mix(rust_band, cream_band, strata);
+                    let strata_str = select(0.42, 0.68, hit_mat_id == 40u || hit_mat_id == 41u);
+                    albedo = mix(albedo, band_col, strata_str * (0.45 + 0.55 * slope));
+                    albedo = albedo * (0.82 + 0.34 * m_mid * mid_w + 0.16 * (m_fine - 0.5) * fine_w);
+                    if (hit_voxel < 2.5) {
+                        let rw = smoothstep(2.5, 0.03, hit_voxel);
+                        let strata_n = cos(strata_y * 6.28318) * 0.22 * slope;
+                        shade_n = normalize(normal + r_up * (strata_n * rw) + (r_tang * (m_fine - 0.5) + r_bitang * (m_mid - 0.5)) * (0.16 * rw));
+                    }
+                } else if (hit_mat_id == 5u || hit_mat_id == 37u) {
+                    // Wind-blown sand ripples + close-range quartz grain micro-sparkle (+ dark wet mirror sheen on 37)
+                    let wp_s = vec3<f32>(body.cam_cell_1m.xyz & vec3<i32>(255)) + mp;
+                    let wind_coord = dot(wp_s, r_tang) * 4.5 + dot(wp_s, r_bitang) * 1.5 + m_macro * 3.2;
+                    let rip = sin(wind_coord * 6.28318);
+                    let rip_grad = cos(wind_coord * 6.28318);
+                    let rip_w = smoothstep(0.65, 0.015, hit_voxel) * (1.0 - smoothstep(0.35, 0.72, slope));
+                    albedo = albedo * (0.90 + 0.18 * m_macro + 0.07 * rip * rip_w);
+                    shade_n = normalize(normal + (r_tang * 0.94 + r_bitang * 0.32) * (rip_grad * 0.16 * rip_w));
+                    if (hit_voxel < 0.06) {
+                        // Quartz sand grain micro-sparkle at ant/macro scale
+                        let gr = value_noise_pow2_lt1(body.cam_cell_1m.xyz, mp, 64i, 64.0, s_m + 3701u);
+                        let glint = smoothstep(0.86, 0.98, gr) * smoothstep(0.06, 0.004, hit_voxel);
+                        albedo = albedo * (0.86 + 0.28 * gr);
+                        roughness = mix(roughness, 0.18, glint * 0.65);
+                    }
+                } else if (hit_mat_id == 6u || hit_mat_id == 7u || hit_mat_id == 8u || hit_mat_id == 21u || hit_mat_id == 44u) {
+                    // Natural mottled meadow / forest humus / tundra + steep-slope stratified bedrock breakout!
+                    let mottle = m_macro * 0.55 + m_mid * 0.30 + m_fine * 0.15;
+                    let dry_patch = vec3<f32>(0.18, 0.15, 0.08);
+                    let rich_soil = vec3<f32>(0.08, 0.06, 0.04);
+                    albedo = mix(albedo * 0.72, albedo * 1.22, mottle);
+                    albedo = mix(albedo, dry_patch, smoothstep(0.66, 0.92, m_macro) * 0.32);
+                    albedo = mix(albedo, rich_soil, smoothstep(0.70, 0.94, m_mid) * 0.24 * mid_w);
+                    // Exposed weathered bedrock on steep hillsides (> 32 deg) kills flat green cliff paint!
+                    let cliff_break = smoothstep(0.28, 0.58, slope + (m_macro - 0.5) * 0.16);
+                    if (cliff_break > 0.01) {
+                        let rock_col = body.ridge_dist.rgb * (0.78 + 0.42 * m_mid);
+                        albedo = mix(albedo, rock_col, cliff_break);
+                        roughness = mix(roughness, 0.90, cliff_break);
+                    }
+                    if (hit_voxel < 0.20) {
+                        let micro_fade = smoothstep(0.20, 0.008, hit_voxel) * (1.0 - cliff_break);
+                        let n0 = value_noise_pow2_lt1(body.cam_cell_1m.xyz, mp, 32i, 32.0, s_m + 907u);
+                        let nx = value_noise_pow2_lt1(body.cam_cell_1m.xyz, mp + r_tang * 0.014, 32i, 32.0, s_m + 907u) - n0;
+                        let nz = value_noise_pow2_lt1(body.cam_cell_1m.xyz, mp + r_bitang * 0.014, 32i, 32.0, s_m + 907u) - n0;
+                        shade_n = normalize(normal + (r_tang * nx + r_bitang * nz) * (0.22 * micro_fade));
+                    }
+                } else if (hit_mat_id == 3u || hit_mat_id == 25u || hit_mat_id == 43u) {
+                    // Snow sastrugi wind drifts & crystal micro-glint (3, 25); deep sapphire glacial ice (43)
+                    let drift_n = value_noise_pow2_ge1(body.cam_cell_1m.xyz, mp, 2u, 0.25, s_m + 3821u);
+                    if (hit_mat_id == 43u) {
+                        let ice_crack = smoothstep(0.60, 0.92, m_mid);
+                        albedo = mix(albedo * 0.75, vec3<f32>(0.24, 0.52, 0.72), ice_crack * 0.55);
+                        roughness = mix(0.14, 0.34, m_fine);
+                    } else {
+                        albedo = mix(albedo * vec3<f32>(0.88, 0.93, 1.0), albedo * 1.06, drift_n);
+                        if (hit_voxel < 0.25) {
+                            let sp = value_noise_pow2_lt1(body.cam_cell_1m.xyz, mp, 32i, 32.0, s_m + 3853u);
+                            let glint = smoothstep(0.88, 0.99, sp) * smoothstep(0.25, 0.01, hit_voxel);
+                            roughness = mix(roughness, 0.10, glint * 0.75);
+                        }
+                    }
+                    let sw = smoothstep(8.0, 0.05, hit_voxel);
+                    shade_n = normalize(normal + (r_tang * (drift_n - 0.5) + r_bitang * (m_mid - 0.5)) * (0.14 * sw));
+                } else if (hit_mat_id == 22u || hit_mat_id == 45u || hit_mat_id == 46u) {
+                    // Active volcanic magma fissures (22), ropy pahoehoe basalt (45) & sulfur crusts (46)
+                    if (hit_mat_id == 22u && body.peak_pad.w > 0.45) {
+                        // Cooled dark basaltic crust plates floating over bright molten lava fissures
+                        let crack_f = abs(value_noise_pow2_ge1(body.cam_cell_1m.xyz, mp, 2u, 0.25, s_m + 3911u) - 0.5) * 2.0;
+                        let molten = 1.0 - smoothstep(0.08, 0.42, crack_f + 0.12 * sin(t_sec * 1.4 + m_macro * 6.0));
+                        let crust_col = vec3<f32>(0.045, 0.042, 0.044) * (0.75 + 0.5 * m_mid);
+                        albedo = mix(crust_col, albedo, molten);
+                        emissive_rad = mix(vec3<f32>(0.0), emissive_rad * (0.85 + 0.35 * m_fine), molten);
+                        roughness = mix(0.84, 0.28, molten);
+                    } else if (hit_mat_id == 45u) {
+                        let rope = sin(m_macro * 14.0 + m_mid * 6.5);
+                        albedo = albedo * (0.74 + 0.44 * (0.5 + 0.5 * rope));
+                        let rw = smoothstep(2.0, 0.02, hit_voxel);
+                        shade_n = normalize(normal + (r_tang * rope + r_bitang * (m_fine - 0.5)) * (0.20 * rw));
+                    } else {
+                        albedo = albedo * (0.76 + 0.48 * m_mid);
+                    }
+                } else if (hit_mat_id == 11u && body.ocean_params.z < 0.50) {
+                    // Dry salt-flat polygonal evaporite crust cracks
+                    let wp_p = vec3<f32>(body.cam_cell_1m.xyz & vec3<i32>(255)) + mp;
+                    let p1 = abs(fract(dot(wp_p, r_tang) * 0.5 + m_mid * 0.35) - 0.5);
+                    let p2 = abs(fract(dot(wp_p, r_bitang) * 0.5 - m_mid * 0.35) - 0.5);
+                    let crack = 1.0 - smoothstep(0.015, 0.055, min(p1, p2));
+                    let cw = smoothstep(3.0, 0.04, hit_voxel);
+                    albedo = mix(albedo * (0.90 + 0.16 * m_macro), albedo * 0.56, crack * 0.65 * cw);
+                } else {
+                    // General rock, cliffs, boulders, lunar maria/ejecta, cacti, mushrooms: crisp mineral grain + bedding
+                    let grain = (m_macro * 0.45 + m_mid * 0.35 + m_fine * 0.20) - 0.5;
+                    albedo = albedo * (1.0 + grain * 0.42 * det_fade);
+                    // Subtle upward-facing dust/moss/snow dusting on rocky ledges (9, 10, 15, 51)
+                    if ((hit_mat_id == 9u || hit_mat_id == 10u || hit_mat_id == 15u || hit_mat_id == 51u) && body.biome_params.y > 0.18) {
+                        let ledge = smoothstep(0.65, 0.94, dot(normal, r_up)) * smoothstep(0.45, 0.80, m_macro);
+                        albedo = mix(albedo, body.flora_col_pad.rgb * 0.85, ledge * 0.36);
+                    }
+                    if (hit_voxel < 2.0) {
+                        let gw = smoothstep(2.0, 0.02, hit_voxel) * det_fade;
+                        shade_n = normalize(normal + (r_tang * (m_fine - 0.5) + r_bitang * (m_mid - 0.5)) * (0.20 * gw));
+                    }
+                }
+            }
         }
 
         // Procedural anisotropic tangent frame (vertical bark, wave flow, or contour/latitudinal grain)
@@ -1541,7 +2304,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
         let aniso_b = safe_normalize_or(cross(shade_n, aniso_t), r_bitang);
 
-        // 4b. Direct PBR Star Lighting (Anisotropic GGX + Metallic-Roughness + Subsurface Scattering + Clipmap Shadows)
+        // 4b. Direct PBR Star Lighting (Anisotropic GGX + Metallic-Roughness + Subsurface Scattering + Clipmap & Cloud Shadows)
         let view_dir = -rd;
         let ndotv = max(dot(shade_n, view_dir), 0.0);
         let fresnel_v = pow(1.0 - ndotv, 4.0);
@@ -1577,6 +2340,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                     target_idx,
                     hit_voxel,
                 );
+                // Soft drifting planetary cloud shadow on sunlit surfaces (1 cheap noise tap!)
+                if (si == 0u && body.flora_col_pad.w > 0.04 && arch != 5u && body.atmo_col_dens.w > 0.02) {
+                    let cloud_alt = clamp(body.ice_col_pad.w * 0.16, 450.0, 14000.0);
+                    let sun_elev = max(dot(r_up, light_dir), 0.18);
+                    let proj_p = hit_p + light_dir * (cloud_alt / sun_elev);
+                    let c_sh = eval_cloud_density(body, normalize(proj_p - body.rel_pos_radius.xyz), t_sec);
+                    shadow = shadow * (1.0 - c_sh * 0.48);
+                }
             }
 
             // Energy-conserving diffuse + anisotropic GGX specular
@@ -1678,10 +2449,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         if ((ablation & 1u) == 0u) {
             lit_col = apply_atmosphere_body(lit_col, rd, t_hit, true, body);
         }
+        // Composite any foreground planetary rings passing in front of this surface hit
+        let ring_fg = trace_ring_layer(rd, t_hit);
+        if (ring_fg.a > 0.004) {
+            lit_col = lit_col * (1.0 - ring_fg.a) + ring_fg.rgb * ring_fg.a;
+        }
         return vec4<f32>(lit_col, 1.0);
     }
 
-    // 5. Deep space backdrop + atmospheric sky dome / orbital limb glow + solar corona
+    // 5. Deep space backdrop + atmospheric sky dome / orbital limb glow + planetary rings + solar corona
     var sky = deep_space_backdrop(rd);
     for (var si: u32 = 0u; si < frame.counts.x; si = si + 1u) {
         let s = stars[si];
@@ -1697,6 +2473,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 sky = sky + s.color_lum.rgb * (s.color_lum.w * corona);
             }
         }
+    }
+    let ring_sky = trace_ring_layer(rd, 1e30);
+    if (ring_sky.a > 0.004) {
+        sky = sky * (1.0 - ring_sky.a) + ring_sky.rgb * ring_sky.a;
     }
     if ((ablation & 1u) == 0u) {
         sky = apply_scene_atmosphere(sky, rd, 1e30, false);

@@ -1,5 +1,8 @@
-// GPU-driven clipmap cell reclamation, frustum-prioritized SDF classification,
-// lock-free brick atlas allocation, and direct 8x8x8 rgba8snorm textureStore baking.
+// GPU-driven 2-level sparse clipmap allocator:
+//   - 2-stage toroidal macro-page & L2 sub-page reclamation (64^3 x 8^3)
+//   - Macro-page classification + hybrid proactive-coarse & core-bubble seeding
+//   - Lock-free ray-guided L1 sub-page & L2 brick demand allocation
+//   - Direct 8x8x8 rgba8snorm (.r SDF + .g hard material_id) textureStore baking
 // Concatenated after sdf.wgsl in renderer.rs.
 
 struct BrickJobGpu {
@@ -7,15 +10,20 @@ struct BrickJobGpu {
     job_meta: vec4<u32>,      // x = brick_index, y = level, z = body_index, w = body_kind (1=planet, 2=moon)
 };
 
+struct SubPageJobGpu {
+    page_local_sub: vec4<u32>, // xyz = local macro-page coords (0..63), w = sub_idx
+    meta: vec4<u32>,           // x = level, y = proactive_bake (0 or 1), z = unused, w = unused
+};
+
 struct ReclaimTaskGpu {
     level: u32,
     full_clear: u32,
-    x_mask: u32,
-    y_mask: u32,
-    z_mask: u32,
-    _pad0: u32,
-    _pad1: u32,
-    _pad2: u32,
+    x_mask_lo: u32,
+    x_mask_hi: u32,
+    y_mask_lo: u32,
+    y_mask_hi: u32,
+    z_mask_lo: u32,
+    z_mask_hi: u32,
 };
 
 struct ClassifyParamsGpu {
@@ -24,26 +32,30 @@ struct ClassifyParamsGpu {
     dirty_levels_lo: u32,
     dirty_levels_hi: u32,
     frame_index: u32,
-    _pad0: u32,
+    proactive_coarse_min_level: u32,
     _pad1: u32,
     _pad2: u32,
-    active_levels: array<vec4<u32>, 4>, // up to 16 active levels
+    active_levels: array<vec4<u32>, 6>, // up to 24 active levels
 };
 
 // alloc_state layout (128 x atomic<u32>):
-//   [0]       = free_top (number of free bricks on free_stack; initialized to ATLAS_MAX_BRICKS)
-//   [1]       = job_count (number of brick bake jobs claimed this frame)
+//   [0]       = free_top (free bricks on free_stack; init ATLAS_MAX_BRICKS = 131072)
+//   [1]       = job_count (brick bake jobs claimed this frame)
 //   [2]       = total_baked_accum (cumulative bricks baked since reset)
 //   [3]       = total_freed_accum (cumulative bricks freed since reset)
-//   [4..58]   = level_dirty[0..54] (1 if level has remaining UNINIT cells)
-//   [58..112] = level_run[0..54] (snapshot of level_dirty for this frame's classify passes)
+//   [4..58]   = level_dirty[0..54] (1 if level has remaining UNINIT macro-pages)
+//   [58..112] = level_run[0..54] (snapshot of level_dirty for this frame's classify pass)
 //   [112]     = frame_brick_cap = min(free_top, MAX_BRICKS_PER_FRAME)
+//   [113]     = sub_free_top (free L2 sub-pages on sub_page_free_stack; init MAX_SUB_PAGES = 16384)
+//   [114]     = reclaim_sub_count (freed sub-pages queued for L2 brick reclamation this frame)
+//   [115]     = new_sub_count (newly allocated sub-pages queued for classify_sub_pages this frame)
+//   [116]     = frame_sub_cap = min(sub_free_top, MAX_DEMAND_PAGES)
 
 @group(0) @binding(0) var<uniform> frame: FrameUniforms;
 @group(0) @binding(1) var<storage, read> planets: array<BodyGpu>;
 @group(0) @binding(2) var<storage, read> moons: array<BodyGpu>;
 @group(0) @binding(3) var<storage, read> level_metas: array<LevelMeta>;
-@group(0) @binding(4) var<storage, read_write> pointer_grids: array<u32>;
+@group(0) @binding(4) var<storage, read_write> page_grids: array<u32>;
 @group(0) @binding(5) var<storage, read_write> free_stack: array<u32>;
 @group(0) @binding(6) var<storage, read_write> alloc_state: array<atomic<u32>>;
 @group(0) @binding(7) var<storage, read_write> brick_jobs: array<BrickJobGpu>;
@@ -52,6 +64,16 @@ struct ClassifyParamsGpu {
 @group(0) @binding(10) var<storage, read_write> bake_indirect: array<u32>;
 @group(0) @binding(11) var brick_atlas_storage: texture_storage_3d<rgba8snorm, write>;
 @group(0) @binding(12) var<storage, read_write> brick_bake_frame: array<u32>;
+@group(0) @binding(13) var<storage, read_write> sub_pages: array<u32>;
+@group(0) @binding(14) var<storage, read_write> sub_page_free_stack: array<u32>;
+@group(0) @binding(15) var<storage, read_write> sub_page_meta: array<u32>;
+@group(0) @binding(16) var<storage, read_write> reclaim_sub_queue: array<u32>;
+@group(0) @binding(17) var<storage, read_write> sub_page_jobs: array<SubPageJobGpu>;
+@group(0) @binding(18) var<storage, read_write> demand_buf: array<atomic<u32>>;
+@group(0) @binding(19) var<storage, read_write> reclaim_sub_indirect: array<u32>;
+@group(0) @binding(20) var<storage, read_write> classify_sub_indirect: array<u32>;
+
+const PROACTIVE_PAGE_FLAG: u32 = 0x80000000u;
 
 fn get_active_level(idx: u32) -> u32 {
     let v = classify_params.active_levels[idx >> 2u];
@@ -69,12 +91,70 @@ fn is_level_bit_set(lo: u32, hi: u32, level: u32) -> bool {
     return (hi & (1u << (level - 32u))) != 0u;
 }
 
-/// Initializes the GPU brick free-list stack and allocator state on startup or reset_all.
+fn bit64_set(lo: u32, hi: u32, bit: u32) -> bool {
+    if (bit < 32u) {
+        return ((lo >> bit) & 1u) != 0u;
+    }
+    return ((hi >> (bit - 32u)) & 1u) != 0u;
+}
+
+fn page_in_frustum(center: vec3<f32>, pad: f32) -> bool {
+    let vz = dot(center, frame.cam_fwd_player_scale.xyz);
+    if (vz < -pad) {
+        return false;
+    }
+    let vx = abs(dot(center, frame.cam_right_tan_half_fov.xyz));
+    let vy = abs(dot(center, frame.cam_up_aspect.xyz));
+    let tan_v = frame.cam_right_tan_half_fov.w;
+    let tan_h = tan_v * frame.cam_up_aspect.w;
+    let z_pos = max(vz, 0.0);
+    if (vx > z_pos * tan_h + pad * sqrt(1.0 + tan_h * tan_h)
+        || vy > z_pos * tan_v + pad * sqrt(1.0 + tan_v * tan_v))
+    {
+        return false;
+    }
+    return true;
+}
+
+fn enqueue_proactive_page_demand(packed_page: u32) -> bool {
+    if (atomicLoad(&demand_buf[DEMAND_PAGE_COUNT_IDX]) >= MAX_DEMAND_PAGES) {
+        return false;
+    }
+    let key = packed_page + 1u;
+    let h0 = hash_mix(key) & DEMAND_PAGE_DEDUP_MASK;
+    var claimed = false;
+    for (var probe: u32 = 0u; probe < 4u; probe = probe + 1u) {
+        let slot = (h0 + probe) & DEMAND_PAGE_DEDUP_MASK;
+        let res = atomicCompareExchangeWeak(&demand_buf[DEMAND_PAGE_DEDUP_OFF + slot], 0u, key);
+        if (res.exchanged) {
+            claimed = true;
+            break;
+        }
+        if (res.old_value == key) {
+            return true; // already queued this frame
+        }
+    }
+    if (!claimed) {
+        return false; // 4-probe bucket full; retry next frame (never emit duplicates)
+    }
+    let pos = atomicAdd(&demand_buf[DEMAND_PAGE_COUNT_IDX], 1u);
+    if (pos < MAX_DEMAND_PAGES) {
+        atomicStore(&demand_buf[DEMAND_PAGE_LIST_OFF + pos], packed_page | PROACTIVE_PAGE_FLAG);
+        return true;
+    }
+    return false;
+}
+
+/// Initializes GPU brick & L2 sub-page free stacks, sub_page_meta, and allocator state on startup / reset.
 @compute @workgroup_size(64, 1, 1)
 fn reset_allocator(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.x;
     if (idx < ATLAS_MAX_BRICKS) {
         free_stack[idx] = idx;
+    }
+    if (idx < MAX_SUB_PAGES) {
+        sub_page_free_stack[idx] = idx;
+        sub_page_meta[idx] = 0xFFFFFFFFu;
     }
     if (idx == 0u) {
         atomicStore(&alloc_state[0], ATLAS_MAX_BRICKS);
@@ -82,6 +162,10 @@ fn reset_allocator(@builtin(global_invocation_id) gid: vec3<u32>) {
         atomicStore(&alloc_state[2], 0u);
         atomicStore(&alloc_state[3], 0u);
         atomicStore(&alloc_state[112], 0u);
+        atomicStore(&alloc_state[113], MAX_SUB_PAGES);
+        atomicStore(&alloc_state[114], 0u);
+        atomicStore(&alloc_state[115], 0u);
+        atomicStore(&alloc_state[116], 0u);
     }
     if (idx < CLIPMAP_LEVELS) {
         atomicStore(&alloc_state[4u + idx], 0u);
@@ -89,55 +173,14 @@ fn reset_allocator(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 }
 
-/// Reclaims scrolled-out toroidal slices or fully deactivated levels and returns freed bricks to free_stack.
-@compute @workgroup_size(4, 4, 4)
-fn reclaim_cells(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let task_idx = gid.z >> 5u;
-    if (task_idx >= classify_params.reclaim_count) {
-        return;
-    }
-    let tx = gid.x;
-    let ty = gid.y;
-    let tz = gid.z & 31u;
-    let task = reclaim_tasks[task_idx];
-    if (task.level >= CLIPMAP_LEVELS) {
-        return;
-    }
-
-    var dirty = task.full_clear != 0u;
-    if (!dirty) {
-        dirty = ((task.x_mask >> tx) & 1u) != 0u
-            || ((task.y_mask >> ty) & 1u) != 0u
-            || ((task.z_mask >> tz) & 1u) != 0u;
-    }
-    if (!dirty) {
-        return;
-    }
-
-    let slot = task.level * GRID_SLOTS_PER_LEVEL + tz * 1024u + ty * 32u + tx;
-    let old = pointer_grids[slot];
-    if (old != GPU_CELL_UNINIT) {
-        pointer_grids[slot] = GPU_CELL_UNINIT;
-        if (old >= GPU_CELL_BRICK_OFFSET) {
-            let brick_idx = old - GPU_CELL_BRICK_OFFSET;
-            let pos = atomicAdd(&alloc_state[0], 1u);
-            if (pos < ATLAS_MAX_BRICKS) {
-                free_stack[pos] = brick_idx;
-            }
-            atomicAdd(&alloc_state[3], 1u);
-        }
-    }
-}
-
-/// Snapshots per-level dirty flags and computes the safe per-frame brick allocation cap.
+/// Resets per-frame counters and snapshots CPU/GPU dirty flags for active levels before reclamation/classify.
 @compute @workgroup_size(64, 1, 1)
-fn prepare_classify(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn prepare_frame(@builtin(global_invocation_id) gid: vec3<u32>) {
     let l = gid.x;
     if (l == 0u) {
-        let avail = atomicLoad(&alloc_state[0]);
-        let cap = min(avail, MAX_BRICKS_PER_FRAME);
         atomicStore(&alloc_state[1], 0u);
-        atomicStore(&alloc_state[112], cap);
+        atomicStore(&alloc_state[114], 0u);
+        atomicStore(&alloc_state[115], 0u);
     }
     if (l < CLIPMAP_LEVELS) {
         let cpu_dirty = is_level_bit_set(
@@ -151,8 +194,103 @@ fn prepare_classify(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 }
 
-fn classify_cells_common(gid: vec3<u32>, frustum_only: bool) {
-    let active_idx = gid.z >> 5u;
+/// Stage 1 Reclamation: clears scrolled-out toroidal slices (64^3) in page_grids and queues freed L2 sub-pages.
+@compute @workgroup_size(4, 4, 4)
+fn reclaim_pages(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let task_idx = gid.z >> 6u;
+    if (task_idx >= classify_params.reclaim_count) {
+        return;
+    }
+    let tx = gid.x;
+    let ty = gid.y;
+    let tz = gid.z & 63u;
+    let task = reclaim_tasks[task_idx];
+    if (task.level >= CLIPMAP_LEVELS) {
+        return;
+    }
+
+    var dirty = task.full_clear != 0u;
+    if (!dirty) {
+        dirty = bit64_set(task.x_mask_lo, task.x_mask_hi, tx)
+            || bit64_set(task.y_mask_lo, task.y_mask_hi, ty)
+            || bit64_set(task.z_mask_lo, task.z_mask_hi, tz);
+    }
+    if (!dirty) {
+        return;
+    }
+
+    let slot = task.level * PAGE_SLOTS_PER_LEVEL + tz * 4096u + ty * 64u + tx;
+    let old = page_grids[slot];
+    if (old != GPU_PAGE_UNINIT) {
+        page_grids[slot] = GPU_PAGE_UNINIT;
+        if (old >= GPU_PAGE_SUB_OFFSET) {
+            let sub_idx = old - GPU_PAGE_SUB_OFFSET;
+            if (sub_idx < MAX_SUB_PAGES) {
+                sub_page_meta[sub_idx] = 0xFFFFFFFFu;
+                let q_pos = atomicAdd(&alloc_state[114], 1u);
+                if (q_pos < MAX_SUB_PAGES) {
+                    reclaim_sub_queue[q_pos] = sub_idx;
+                }
+                let s_pos = atomicAdd(&alloc_state[113], 1u);
+                if (s_pos < MAX_SUB_PAGES) {
+                    sub_page_free_stack[s_pos] = sub_idx;
+                }
+            }
+        }
+    }
+}
+
+/// Populates indirect dispatch args for Stage 2 sub-page brick reclamation (1 WG per freed sub-page).
+@compute @workgroup_size(1, 1, 1)
+fn prepare_reclaim_sub_indirect() {
+    let cnt = min(atomicLoad(&alloc_state[114]), MAX_SUB_PAGES);
+    reclaim_sub_indirect[0] = cnt;
+    reclaim_sub_indirect[1] = 1u;
+    reclaim_sub_indirect[2] = 1u;
+    reclaim_sub_indirect[3] = 0u;
+}
+
+/// Stage 2 Reclamation: clears all 8^3 = 512 slots of each freed L2 sub-page and returns baked bricks to free_stack.
+@compute @workgroup_size(8, 8, 8)
+fn reclaim_sub_pages(
+    @builtin(workgroup_id) wg_id: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let sub_idx = reclaim_sub_queue[wg_id.x];
+    if (sub_idx >= MAX_SUB_PAGES) {
+        return;
+    }
+    let cell_idx = lid.z * 64u + lid.y * 8u + lid.x;
+    let slot = sub_idx * SUB_PAGE_SLOTS + cell_idx;
+    let old = sub_pages[slot];
+    if (old != GPU_CELL_UNINIT) {
+        sub_pages[slot] = GPU_CELL_UNINIT;
+        if (old >= GPU_CELL_BRICK_OFFSET && old < GPU_CELL_UNBAKED_FLAG) {
+            let brick_idx = old - GPU_CELL_BRICK_OFFSET;
+            let pos = atomicAdd(&alloc_state[0], 1u);
+            if (pos < ATLAS_MAX_BRICKS) {
+                free_stack[pos] = brick_idx;
+            }
+            atomicAdd(&alloc_state[3], 1u);
+        }
+    }
+}
+
+/// Computes safe per-frame brick & sub-page allocation caps AFTER reclamation completes.
+@compute @workgroup_size(1, 1, 1)
+fn prepare_caps() {
+    let avail_bricks = atomicLoad(&alloc_state[0]);
+    let avail_subs = atomicLoad(&alloc_state[113]);
+    atomicStore(&alloc_state[112], min(avail_bricks, MAX_BRICKS_PER_FRAME));
+    atomicStore(&alloc_state[116], min(avail_subs, MAX_DEMAND_PAGES));
+}
+
+/// Classifies UNINIT 64^3 macro-pages for dirty active levels into EMPTY / SOLID / SURFACE_UNALLOC.
+/// Coarsest anchor levels and the immediate camera core bubble proactively enqueue into demand_buf
+/// so Frame 0 / teleports / fast 360° spins always have solid coverage with zero black holes.
+@compute @workgroup_size(4, 4, 4)
+fn classify_pages(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let active_idx = gid.z >> 6u;
     if (active_idx >= classify_params.active_count) {
         return;
     }
@@ -166,41 +304,289 @@ fn classify_cells_common(gid: vec3<u32>, frustum_only: bool) {
 
     let lx = gid.x;
     let ly = gid.y;
-    let lz = gid.z & 31u;
+    let lz = gid.z & 63u;
     let lmeta = level_metas[l];
-    let t_xyz = (vec3<u32>(lx, ly, lz) + lmeta.origin_mod.xyz) & vec3<u32>(31u);
-    let slot = l * GRID_SLOTS_PER_LEVEL + t_xyz.z * 1024u + t_xyz.y * 32u + t_xyz.x;
+    let t_xyz = (vec3<u32>(lx, ly, lz) + lmeta.origin_mod.xyz) & vec3<u32>(63u);
+    let slot = l * PAGE_SLOTS_PER_LEVEL + t_xyz.z * 4096u + t_xyz.y * 64u + t_xyz.x;
 
-    if (pointer_grids[slot] != GPU_CELL_UNINIT) {
+    if (page_grids[slot] != GPU_PAGE_UNINIT) {
         return;
     }
 
     let s_l = lmeta.rel_origin_voxel.w;
-    let b_l = s_l * 8.0;
-    let half_diag = 0.8660254 * b_l;
-    let cell_min = lmeta.rel_origin_voxel.xyz + vec3<f32>(f32(lx), f32(ly), f32(lz)) * b_l;
-    let center = cell_min + vec3<f32>(0.5 * b_l);
+    let p_l = s_l * 64.0; // 8 bricks * 8 voxels = 64 voxels per macro-page
+    let half_diag = 0.8660254 * p_l;
+    let page_min = lmeta.rel_origin_voxel.xyz + vec3<f32>(f32(lx), f32(ly), f32(lz)) * p_l;
+    let center = page_min + vec3<f32>(0.5 * p_l);
 
-    // Sub-pass A prioritizes cells inside the camera frustum (+ generous padding) before off-screen 360° fill
-    if (frustum_only) {
-        let vz = dot(center, frame.cam_fwd_player_scale.xyz);
-        let pad = half_diag * 1.6 + b_l;
-        if (vz < -pad) {
+    var near_any_shell = false;
+    var best_d: f32 = 1e30;
+    var best_flora: f32 = 0.0;
+    var best_d_sph: f32 = 1e30;
+    var best_max_h: f32 = 0.0;
+
+    for (var i: u32 = 0u; i < frame.counts.y; i = i + 1u) {
+        let b = planets[i];
+        let d_sph = precise_sphere_sdf(b, center);
+        let max_h = b.cam_frac_1m.w;
+        let shell_margin = half_diag + max_h * 1.15 + 24.0;
+        if (d_sph < -shell_margin) {
+            page_grids[slot] = GPU_PAGE_SOLID;
             return;
         }
-        let vx = abs(dot(center, frame.cam_right_tan_half_fov.xyz));
-        let vy = abs(dot(center, frame.cam_up_aspect.xyz));
-        let tan_v = frame.cam_right_tan_half_fov.w;
-        let tan_h = tan_v * frame.cam_up_aspect.w;
-        let z_pos = max(vz, 0.0);
-        if (vx > z_pos * tan_h + pad * sqrt(1.0 + tan_h * tan_h)
-            || vy > z_pos * tan_v + pad * sqrt(1.0 + tan_v * tan_v))
-        {
+        if (d_sph <= shell_margin) {
+            near_any_shell = true;
+            let d_eval = evaluate_single_body_sdf_brick(b, center, s_l);
+            if (d_eval < best_d) {
+                best_d = d_eval;
+                best_flora = b.biome_params.y;
+                best_d_sph = d_sph;
+                best_max_h = max_h;
+            }
+        }
+    }
+
+    for (var i: u32 = 0u; i < frame.counts.z; i = i + 1u) {
+        let b = moons[i];
+        let d_sph = precise_sphere_sdf(b, center);
+        let max_h = b.cam_frac_1m.w;
+        let shell_margin = half_diag + max_h * 1.15 + 24.0;
+        if (d_sph < -shell_margin) {
+            page_grids[slot] = GPU_PAGE_SOLID;
+            return;
+        }
+        if (d_sph <= shell_margin) {
+            near_any_shell = true;
+            let d_eval = evaluate_single_body_sdf_brick(b, center, s_l);
+            if (d_eval < best_d) {
+                best_d = d_eval;
+                best_flora = b.biome_params.y;
+                best_d_sph = d_sph;
+                best_max_h = max_h;
+            }
+        }
+    }
+
+    if (!near_any_shell) {
+        page_grids[slot] = GPU_PAGE_EMPTY;
+        return;
+    }
+
+    // Conservative Lipschitz margins for a 64-voxel macro-page (+ tree canopy envelope guard)
+    let empty_thresh = half_diag * 1.60;
+    let solid_thresh = half_diag * 2.35;
+    let extra_prop = select(
+        0.0,
+        min(p_l * 0.5, 16.0),
+        s_l < 12.0 && best_flora > 0.05 && best_d_sph < best_max_h + 20.0,
+    );
+
+    if (best_d > empty_thresh + extra_prop) {
+        page_grids[slot] = GPU_PAGE_EMPTY;
+        return;
+    }
+    if (best_d < -solid_thresh) {
+        page_grids[slot] = GPU_PAGE_SOLID;
+        return;
+    }
+
+    // Surface-crossing macro-page: check if it belongs to the proactive coarse anchor or camera core bubble
+    let cam_page = (-lmeta.rel_origin_voxel.xyz) / p_l;
+    let d_cam = max(
+        abs(f32(lx) + 0.5 - cam_page.x),
+        max(abs(f32(ly) + 0.5 - cam_page.y), abs(f32(lz) + 0.5 - cam_page.z)),
+    );
+    let in_frust = page_in_frustum(center, half_diag * 1.35 + p_l);
+    let is_coarse_anchor = l >= classify_params.proactive_coarse_min_level && (in_frust || d_cam <= 4.5);
+    let is_core_bubble = d_cam <= 1.8 || (in_frust && d_cam <= 2.6);
+
+    if (is_coarse_anchor || is_core_bubble) {
+        let packed_page = (l << 18u) | (t_xyz.x << 12u) | (t_xyz.y << 6u) | t_xyz.z;
+        if (!enqueue_proactive_page_demand(packed_page)) {
+            // Queue saturated this frame: keep UNINIT so next frame finishes seeding coarse coverage
+            atomicStore(&alloc_state[4u + l], 1u);
             return;
         }
     }
 
-    // Fast coarse bounding-shell rejection + exact GPU SDF evaluation (including trees & boulders!)
+    page_grids[slot] = GPU_PAGE_SURFACE_UNALLOC;
+}
+
+/// Allocates sparse L2 sub-pages for ray-demanded & proactive macro-pages in demand_buf.
+@compute @workgroup_size(64, 1, 1)
+fn alloc_demand_pages(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    let req_cnt = min(atomicLoad(&demand_buf[DEMAND_PAGE_COUNT_IDX]), MAX_DEMAND_PAGES);
+    if (idx >= req_cnt) {
+        return;
+    }
+
+    let raw_req = atomicLoad(&demand_buf[DEMAND_PAGE_LIST_OFF + idx]);
+    let proactive = (raw_req >> 31u) & 1u;
+    let packed_page = raw_req & 0x7FFFFFFFu;
+
+    let l = (packed_page >> 18u) & 63u;
+    let tpx = (packed_page >> 12u) & 63u;
+    let tpy = (packed_page >> 6u) & 63u;
+    let tpz = packed_page & 63u;
+    if (l >= CLIPMAP_LEVELS) {
+        return;
+    }
+    let lmeta = level_metas[l];
+    if (lmeta.origin_mod.w == 0u) {
+        return;
+    }
+
+    let slot = l * PAGE_SLOTS_PER_LEVEL + tpz * 4096u + tpy * 64u + tpx;
+    if (page_grids[slot] != GPU_PAGE_SURFACE_UNALLOC) {
+        return;
+    }
+
+    let sub_cap = atomicLoad(&alloc_state[116]);
+    if (atomicLoad(&alloc_state[115]) >= sub_cap) {
+        return;
+    }
+    let job_slot = atomicAdd(&alloc_state[115], 1u);
+    if (job_slot >= sub_cap) {
+        return;
+    }
+
+    let prev_sub_top = atomicSub(&alloc_state[113], 1u);
+    let sub_idx = sub_page_free_stack[prev_sub_top - 1u];
+
+    page_grids[slot] = GPU_PAGE_SUB_OFFSET + sub_idx;
+    sub_page_meta[sub_idx] = packed_page;
+
+    let lpx = (tpx + 64u - lmeta.origin_mod.x) & 63u;
+    let lpy = (tpy + 64u - lmeta.origin_mod.y) & 63u;
+    let lpz = (tpz + 64u - lmeta.origin_mod.z) & 63u;
+
+    sub_page_jobs[job_slot] = SubPageJobGpu(
+        vec4<u32>(lpx, lpy, lpz, sub_idx),
+        vec4<u32>(l, proactive, 0u, 0u),
+    );
+}
+
+/// Allocates 8x8x8 bricks for exact visible L2 cells demanded by fs_main on the previous frame.
+/// Runs BEFORE classify_sub_pages so visible pixel brick demands have top priority and stale sub_idx
+/// values (whose sub_pages slots are UNINIT = 0) are safely ignored.
+@compute @workgroup_size(64, 1, 1)
+fn alloc_demand_bricks(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    let req_cnt = min(atomicLoad(&demand_buf[DEMAND_BRICK_COUNT_IDX]), MAX_DEMAND_BRICKS);
+    if (idx >= req_cnt) {
+        return;
+    }
+
+    let packed_brick = atomicLoad(&demand_buf[DEMAND_BRICK_LIST_OFF + idx]);
+    let sub_idx = packed_brick >> 9u;
+    let cell_idx = packed_brick & 511u;
+    if (sub_idx >= MAX_SUB_PAGES) {
+        return;
+    }
+
+    let meta = sub_page_meta[sub_idx];
+    if (meta == 0xFFFFFFFFu) {
+        return;
+    }
+    let l = (meta >> 18u) & 63u;
+    let tpx = (meta >> 12u) & 63u;
+    let tpy = (meta >> 6u) & 63u;
+    let tpz = meta & 63u;
+    if (l >= CLIPMAP_LEVELS) {
+        return;
+    }
+    let lmeta = level_metas[l];
+    if (lmeta.origin_mod.w == 0u) {
+        return;
+    }
+    let page_slot = l * PAGE_SLOTS_PER_LEVEL + tpz * 4096u + tpy * 64u + tpx;
+    if (page_grids[page_slot] != (GPU_PAGE_SUB_OFFSET + sub_idx)) {
+        return;
+    }
+
+    let sub_slot = sub_idx * SUB_PAGE_SLOTS + cell_idx;
+    let cell_val = sub_pages[sub_slot];
+    if ((cell_val & GPU_CELL_UNBAKED_FLAG) == 0u) {
+        return;
+    }
+
+    let brick_cap = atomicLoad(&alloc_state[112]);
+    if (atomicLoad(&alloc_state[1]) >= brick_cap) {
+        return;
+    }
+    let job_slot = atomicAdd(&alloc_state[1], 1u);
+    if (job_slot >= brick_cap) {
+        return;
+    }
+
+    let prev_top = atomicSub(&alloc_state[0], 1u);
+    let brick_idx = free_stack[prev_top - 1u];
+    sub_pages[sub_slot] = GPU_CELL_BRICK_OFFSET + brick_idx;
+
+    let lpx = (tpx + 64u - lmeta.origin_mod.x) & 63u;
+    let lpy = (tpy + 64u - lmeta.origin_mod.y) & 63u;
+    let lpz = (tpz + 64u - lmeta.origin_mod.z) & 63u;
+    let cx = cell_idx & 7u;
+    let cy = (cell_idx >> 3u) & 7u;
+    let cz = cell_idx >> 6u;
+
+    let s_l = lmeta.rel_origin_voxel.w;
+    let b_l = s_l * 8.0;
+    let cell_min = lmeta.rel_origin_voxel.xyz
+        + vec3<f32>(f32(lpx * 8u + cx), f32(lpy * 8u + cy), f32(lpz * 8u + cz)) * b_l;
+    let best_kind = (cell_val >> 8u) & 3u;
+    let best_idx = cell_val & 0xFFu;
+
+    brick_jobs[job_slot] = BrickJobGpu(
+        vec4<f32>(cell_min, s_l),
+        vec4<u32>(brick_idx, l, best_idx, best_kind),
+    );
+    atomicAdd(&alloc_state[2], 1u);
+}
+
+/// Populates indirect dispatch args for classify_sub_pages (1 WG of 8x8x8 per newly allocated sub-page).
+@compute @workgroup_size(1, 1, 1)
+fn prepare_sub_classify_indirect() {
+    let cap = atomicLoad(&alloc_state[116]);
+    let cnt = min(atomicLoad(&alloc_state[115]), cap);
+    classify_sub_indirect[0] = cnt;
+    classify_sub_indirect[1] = 1u;
+    classify_sub_indirect[2] = 1u;
+    classify_sub_indirect[3] = 0u;
+}
+
+/// Classifies all 8^3 = 512 brick cells inside each newly allocated L2 sub-page.
+/// Proactive coarse/core sub-pages eagerly claim & bake bricks; fine ray-demanded sub-pages
+/// mark surface cells UNBAKED so fs_main demands only the exact visible bricks.
+@compute @workgroup_size(8, 8, 8)
+fn classify_sub_pages(
+    @builtin(workgroup_id) wg_id: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let job = sub_page_jobs[wg_id.x];
+    let lpx = job.page_local_sub.x;
+    let lpy = job.page_local_sub.y;
+    let lpz = job.page_local_sub.z;
+    let sub_idx = job.page_local_sub.w;
+    let l = job.meta.x;
+    let proactive_bake = job.meta.y != 0u;
+
+    if (sub_idx >= MAX_SUB_PAGES || l >= CLIPMAP_LEVELS) {
+        return;
+    }
+
+    let lmeta = level_metas[l];
+    let s_l = lmeta.rel_origin_voxel.w;
+    let b_l = s_l * 8.0;
+    let half_diag = 0.8660254 * b_l;
+    let cell_min = lmeta.rel_origin_voxel.xyz
+        + vec3<f32>(f32(lpx * 8u + lid.x), f32(lpy * 8u + lid.y), f32(lpz * 8u + lid.z)) * b_l;
+    let center = cell_min + vec3<f32>(0.5 * b_l);
+
+    let cell_idx = lid.z * 64u + lid.y * 8u + lid.x;
+    let sub_slot = sub_idx * SUB_PAGE_SLOTS + cell_idx;
+
     var near_any_shell = false;
     var best_d: f32 = 1e30;
     var best_kind: u32 = 0u;
@@ -215,7 +601,7 @@ fn classify_cells_common(gid: vec3<u32>, frustum_only: bool) {
         let max_h = b.cam_frac_1m.w;
         let shell_margin = half_diag + max_h * 1.15 + 16.0;
         if (d_sph < -shell_margin) {
-            pointer_grids[slot] = GPU_CELL_SOLID;
+            sub_pages[sub_slot] = GPU_CELL_SOLID;
             return;
         }
         if (d_sph <= shell_margin) {
@@ -238,7 +624,7 @@ fn classify_cells_common(gid: vec3<u32>, frustum_only: bool) {
         let max_h = b.cam_frac_1m.w;
         let shell_margin = half_diag + max_h * 1.15 + 16.0;
         if (d_sph < -shell_margin) {
-            pointer_grids[slot] = GPU_CELL_SOLID;
+            sub_pages[sub_slot] = GPU_CELL_SOLID;
             return;
         }
         if (d_sph <= shell_margin) {
@@ -256,14 +642,12 @@ fn classify_cells_common(gid: vec3<u32>, frustum_only: bool) {
     }
 
     if (!near_any_shell) {
-        pointer_grids[slot] = GPU_CELL_EMPTY;
+        sub_pages[sub_slot] = GPU_CELL_EMPTY;
         return;
     }
 
-    // Conservative Lipschitz margins: heightfield terrain d = d_sph - h(p) has |grad d| = sqrt(1 + |grad h|^2) > 1.35 on steep cliffs/ridges
     let empty_thresh = half_diag * 1.50;
     let solid_thresh = half_diag * 2.25;
-    // Small prop-seam guard ONLY within tree canopy altitude band (GPU SDF already evaluates exact local trees!)
     let extra_prop = select(
         0.0,
         min(b_l * 0.5, 2.2),
@@ -271,44 +655,35 @@ fn classify_cells_common(gid: vec3<u32>, frustum_only: bool) {
     );
 
     if (best_d > empty_thresh + extra_prop) {
-        pointer_grids[slot] = GPU_CELL_EMPTY;
+        sub_pages[sub_slot] = GPU_CELL_EMPTY;
         return;
     }
     if (best_d < -solid_thresh) {
-        pointer_grids[slot] = GPU_CELL_SOLID;
+        sub_pages[sub_slot] = GPU_CELL_SOLID;
         return;
     }
 
-    // Surface-crossing cell: claim a bake slot within safe per-frame cap (guaranteed <= free_top)
-    let cap = atomicLoad(&alloc_state[112]);
-    if (atomicLoad(&alloc_state[1]) >= cap) {
-        atomicStore(&alloc_state[4u + l], 1u);
-        return;
+    let unbaked_tag = GPU_CELL_UNBAKED_FLAG | ((best_kind & 3u) << 8u) | (best_idx & 0xFFu);
+
+    if (proactive_bake) {
+        let brick_cap = atomicLoad(&alloc_state[112]);
+        if (atomicLoad(&alloc_state[1]) < brick_cap) {
+            let job_slot = atomicAdd(&alloc_state[1], 1u);
+            if (job_slot < brick_cap) {
+                let prev_top = atomicSub(&alloc_state[0], 1u);
+                let brick_idx = free_stack[prev_top - 1u];
+                sub_pages[sub_slot] = GPU_CELL_BRICK_OFFSET + brick_idx;
+                brick_jobs[job_slot] = BrickJobGpu(
+                    vec4<f32>(cell_min, s_l),
+                    vec4<u32>(brick_idx, l, best_idx, best_kind),
+                );
+                atomicAdd(&alloc_state[2], 1u);
+                return;
+            }
+        }
     }
-    let job_slot = atomicAdd(&alloc_state[1], 1u);
-    if (job_slot >= cap) {
-        atomicStore(&alloc_state[4u + l], 1u);
-        return;
-    }
 
-    let prev_top = atomicSub(&alloc_state[0], 1u);
-    let brick_idx = free_stack[prev_top - 1u];
-    pointer_grids[slot] = brick_idx + GPU_CELL_BRICK_OFFSET;
-    brick_jobs[job_slot] = BrickJobGpu(
-        vec4<f32>(cell_min, s_l),
-        vec4<u32>(brick_idx, l, best_idx, best_kind),
-    );
-    atomicAdd(&alloc_state[2], 1u);
-}
-
-@compute @workgroup_size(4, 4, 4)
-fn classify_cells_frustum(@builtin(global_invocation_id) gid: vec3<u32>) {
-    classify_cells_common(gid, true);
-}
-
-@compute @workgroup_size(4, 4, 4)
-fn classify_cells_sphere(@builtin(global_invocation_id) gid: vec3<u32>) {
-    classify_cells_common(gid, false);
+    sub_pages[sub_slot] = unbaked_tag;
 }
 
 /// Populates indirect dispatch arguments for bake_bricks from the exact number of claimed brick jobs.
@@ -322,8 +697,8 @@ fn prepare_bake_indirect() {
     bake_indirect[3] = 0u;
 }
 
-/// Evaluates the procedural SDF across an 8x8x8 brick at seam-free i/7.0 boundary points and writes
-/// directly into the 256x256x1024 rgba8snorm 3D brick atlas via textureStore (zero staging copies!).
+/// Evaluates the procedural SDF + material_id across an 8x8x8 brick at seam-free i/7.0 boundary points
+/// and writes directly into the 256x256x1024 rgba8snorm 3D brick atlas via textureStore.
 @compute @workgroup_size(1, 8, 8)
 fn bake_bricks(
     @builtin(workgroup_id) wg_id: vec3<u32>,
