@@ -1192,7 +1192,7 @@ fn apply_procgen_mangrove_pose(
     let tangent = v3_norm(v3_cross(to_star, up_ref));
     let bitangent = v3_norm(v3_cross(to_star, tangent));
 
-    // Find a sunlit tropical coastal shoreline point (sea_alt in [0.4, 4.5] m, |y| < 0.42).
+    // Find a sunlit, FLAT tropical coastal shoreline point (sea_alt in [0.3, 4.0] m, |y| < 0.42, low slope).
     let mut best_up = to_star;
     let mut best_score = f64::NEG_INFINITY;
     for k in 0..256 {
@@ -1216,12 +1216,23 @@ fn apply_procgen_mangrove_pose(
             1.0,
         );
         let above = disp - planet.climate.ocean_level_m;
-        // Prefer gentle coastal marsh elevation ~2.2 m above sea level
-        let score = if (0.0..=5.2).contains(&above) {
-            1000.0 - (above - 2.2).abs() * 120.0 - cand[1].abs() * 200.0
-        } else {
-            -above.abs()
-        };
+        if above < -0.5 || above > 6.5 {
+            continue;
+        }
+        // Check local slope so we land on a gentle estuarine beach, never a steep cliffside
+        let t1 = v3_norm(v3_cross(cand, up_ref));
+        let t2 = v3_norm(v3_cross(cand, t1));
+        let d1 = crate::solar_system::evaluate_terrain_displacement(
+            v3_scale(v3_norm(v3_add(rel, v3_scale(t1, 16.0))), planet.radius),
+            planet.radius, planet.max_terrain_height, planet.terrain_roughness as f64, &planet.climate, planet.seed, 1.0,
+        );
+        let d2 = crate::solar_system::evaluate_terrain_displacement(
+            v3_scale(v3_norm(v3_add(rel, v3_scale(t2, 16.0))), planet.radius),
+            planet.radius, planet.max_terrain_height, planet.terrain_roughness as f64, &planet.climate, planet.seed, 1.0,
+        );
+        let slope = ((d1 - disp).abs().max((d2 - disp).abs()) / 16.0).min(2.0);
+        // Prefer gentle coastal marsh elevation ~2.0 m above sea level with flat beach slope
+        let score = 1000.0 - (above - 2.0).abs() * 90.0 - slope * 1800.0 - cand[1].abs() * 180.0;
         if score > best_score {
             best_score = score;
             best_up = cand;
@@ -1261,8 +1272,8 @@ fn apply_procgen_mangrove_pose(
             if h <= 0.50 || h <= best_h {
                 continue;
             }
-            let jx = (wgsl_hash2(cx, cy, planet.seed.wrapping_add(3163)) - 0.5) * 4.2;
-            let jy = (wgsl_hash2(cx, cy, planet.seed.wrapping_add(3181)) - 0.5) * 4.2;
+            let jx = (wgsl_hash2(cx, cy, planet.seed.wrapping_add(3163)) - 0.5) * 6.4;
+            let jy = (wgsl_hash2(cx, cy, planet.seed.wrapping_add(3181)) - 0.5) * 6.4;
             let tu = (cx as f64 + 0.5) * 16.0 + jx as f64;
             let tv = (cy as f64 + 0.5) * 16.0 + jy as f64;
             let mut obj_rel = rel_surf;
@@ -1303,20 +1314,20 @@ fn apply_procgen_mangrove_pose(
     } else {
         ((tick - warmup) as f64 / measure.saturating_sub(1).max(1) as f64).clamp(0.0, 1.0)
     };
-    // Logarithmic 4-tier distance ladder: 110 m (Tier 1) -> 28 m (Tier 2) -> 8 m (Tier 3) -> 2.1 m (Tier 4 prop roots & shells)
-    let dist = 110.0 * (2.1 / 110.0_f64).powf(u);
+    // Logarithmic 4-tier hero ladder: 42 m (grove + coast) -> 13.5 m (arched prop roots & crown) -> 3.6 m (roots & shells)
+    let dist = 42.0 * (3.6 / 42.0_f64).powf(u);
     let ang = -0.35 + u * 0.90;
     let horiz_sun = v3_norm(v3_sub(sun_dir, v3_scale(obj_up, v3_dot(sun_dir, obj_up))));
     let side = v3_norm(v3_cross(obj_up, horiz_sun));
     let cam_dir = v3_norm(v3_add(v3_scale(horiz_sun, ang.cos()), v3_scale(side, ang.sin())));
 
-    let cam_h = (dist * 0.28).clamp(0.85, 36.0);
+    let cam_h = (dist * 0.22).clamp(0.95, 11.0);
     let mut pos = v3_add(v3_add(obj_base, v3_scale(cam_dir, dist)), v3_scale(obj_up, cam_h));
     let ground_d = evaluate_solar_system_sdf(pos, system, 0.02).distance;
-    if ground_d < 0.70 {
-        pos = v3_add(pos, v3_scale(obj_up, 0.70 - ground_d));
+    if ground_d < 0.85 {
+        pos = v3_add(pos, v3_scale(obj_up, 0.85 - ground_d));
     }
-    let aim_h = 2.6 * (1.0 - u) + 0.75 * u;
+    let aim_h = 2.4 * (1.0 - u) + 1.05 * u;
     let look_target = v3_add(obj_base, v3_scale(obj_up, aim_h));
     let look_dir = v3_norm(v3_sub(look_target, pos));
 
