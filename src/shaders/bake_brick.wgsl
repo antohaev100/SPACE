@@ -116,7 +116,7 @@ fn page_in_frustum(center: vec3<f32>, pad: f32) -> bool {
     return true;
 }
 
-fn enqueue_proactive_page_demand(packed_page: u32) -> bool {
+fn enqueue_proactive_page_demand(packed_page: u32, proactive_bake: bool) -> bool {
     if (atomicLoad(&demand_buf[DEMAND_PAGE_COUNT_IDX]) >= MAX_DEMAND_PAGES) {
         return false;
     }
@@ -139,7 +139,8 @@ fn enqueue_proactive_page_demand(packed_page: u32) -> bool {
     }
     let pos = atomicAdd(&demand_buf[DEMAND_PAGE_COUNT_IDX], 1u);
     if (pos < MAX_DEMAND_PAGES) {
-        atomicStore(&demand_buf[DEMAND_PAGE_LIST_OFF + pos], packed_page | PROACTIVE_PAGE_FLAG);
+        let entry = select(packed_page, packed_page | PROACTIVE_PAGE_FLAG, proactive_bake);
+        atomicStore(&demand_buf[DEMAND_PAGE_LIST_OFF + pos], entry);
         return true;
     }
     return false;
@@ -375,9 +376,9 @@ fn classify_pages(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    // Conservative Lipschitz margins for a 64-voxel macro-page (+ tree canopy envelope guard)
-    let empty_thresh = half_diag * 1.60;
-    let solid_thresh = half_diag * 2.35;
+    // Tight conservative Lipschitz margins for a 64-voxel macro-page (+ tree canopy envelope guard)
+    let empty_thresh = half_diag * 1.25;
+    let solid_thresh = half_diag * 1.45;
     let extra_prop = select(
         0.0,
         min(p_l * 0.5, 16.0),
@@ -393,22 +394,26 @@ fn classify_pages(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    // Surface-crossing macro-page: check if it belongs to the proactive coarse anchor or camera core bubble
+    // Surface-crossing macro-page:
+    // - Only the single coarsest active level proactively bakes bricks (lightweight global safety floor).
+    // - Immediate 1-page core bubble pre-allocates L2 sub-pages ONLY (0 proactive bricks; visible cells bake in 1 frame).
     let cam_page = (-lmeta.rel_origin_voxel.xyz) / p_l;
     let d_cam = max(
         abs(f32(lx) + 0.5 - cam_page.x),
         max(abs(f32(ly) + 0.5 - cam_page.y), abs(f32(lz) + 0.5 - cam_page.z)),
     );
     let in_frust = page_in_frustum(center, half_diag * 1.35 + p_l);
-    let is_coarse_anchor = l >= classify_params.proactive_coarse_min_level && (in_frust || d_cam <= 4.5);
-    let is_core_bubble = d_cam <= 1.8 || (in_frust && d_cam <= 2.6);
+    let is_coarse_anchor = l >= classify_params.proactive_coarse_min_level
+        && ((in_frust && (d_cam <= 14.0 || l >= 25u)) || d_cam <= 3.5);
+    let is_core_bubble = d_cam <= 1.15;
 
     if (is_coarse_anchor || is_core_bubble) {
         let packed_page = (l << 18u) | (t_xyz.x << 12u) | (t_xyz.y << 6u) | t_xyz.z;
-        if (!enqueue_proactive_page_demand(packed_page)) {
-            // Queue saturated this frame: keep UNINIT so next frame finishes seeding coarse coverage
-            atomicStore(&alloc_state[4u + l], 1u);
-            return;
+        if (!enqueue_proactive_page_demand(packed_page, is_coarse_anchor)) {
+            if (is_coarse_anchor) {
+                atomicStore(&alloc_state[4u + l], 1u);
+                return;
+            }
         }
     }
 
@@ -659,8 +664,8 @@ fn classify_sub_pages(
             continue;
         }
 
-        let empty_thresh = half_diag * 1.50;
-        let solid_thresh = half_diag * 2.25;
+        let empty_thresh = half_diag * 1.15;
+        let solid_thresh = half_diag * 1.35;
         let extra_prop = select(
             0.0,
             min(b_l * 0.5, 2.2),

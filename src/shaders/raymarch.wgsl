@@ -1715,15 +1715,18 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             // Exact True <= 1 px/sample LOD formula (Spec v0.3 §2.4): step_7(L) = 8/7 * s(L) <= t * pixel_angle
             let target_voxel = max(0.001, t * pixel_angle * 0.875);
             let cheb = max(abs(p.x), max(abs(p.y), abs(p.z)));
-            let min_s = max(target_voxel, cheb * (1.0 / 3200.0));
+            let min_s = max(target_voxel, cheb * (1.0 / 2900.0));
             let min_l = u32(clamp(floor(log2(min_s * 1000.0)), 0.0, 53.0));
             let eps = max(0.0005, target_voxel * 0.55);
 
             // Walk populated 2-level sparse clipmap levels (64^3 macro-pages -> 8^3 brick sub-pages).
-            // Unallocated fine pages / unbaked fine cells emit lock-free demand and promote seamlessly to k+1.
+            // Emit demand ONLY for the finest unready level at this step so 100% of atlas budget goes to <=1 px/sample.
             var k = next_populated_level(occ_lo, occ_hi, min_l);
             var handled_by_clipmap = false;
             var in_any_clipmap = false;
+            var demanded_this_step = false;
+            var saw_solid = false;
+            var solid_level: u32 = CLIPMAP_LEVELS;
 
             while (k < CLIPMAP_LEVELS) {
                 let lmeta = level_metas[k];
@@ -1764,8 +1767,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                         handled_by_clipmap = true;
                         break;
                     } else if (page_val == GPU_PAGE_SURFACE_UNALLOC) {
-                        if (demands_emitted < 2u) {
+                        if (!demanded_this_step && demands_emitted < 4u) {
                             emit_page_demand(k, tp);
+                            demanded_this_step = true;
                             demands_emitted = demands_emitted + 1u;
                         }
                         // Promote seamlessly to coarser baked level k+1
@@ -1777,6 +1781,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                             air_clearance = 0.0;
                             handled_by_clipmap = true;
                             break;
+                        }
+                        if (!saw_solid) {
+                            saw_solid = true;
+                            solid_level = k;
                         }
                     } else if (page_val >= GPU_PAGE_SUB_OFFSET) {
                         let sub_idx = page_val - GPU_PAGE_SUB_OFFSET;
@@ -1812,8 +1820,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                             handled_by_clipmap = true;
                             break;
                         } else if ((cell_val & GPU_CELL_UNBAKED_FLAG) != 0u) {
-                            if (demands_emitted < 2u) {
+                            if (!demanded_this_step && demands_emitted < 4u) {
                                 emit_brick_demand(sub_idx, cell_idx);
+                                demanded_this_step = true;
                                 demands_emitted = demands_emitted + 1u;
                             }
                             // Promote seamlessly to coarser baked level k+1
@@ -1825,6 +1834,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                                 air_clearance = 0.0;
                                 handled_by_clipmap = true;
                                 break;
+                            }
+                            if (!saw_solid) {
+                                saw_solid = true;
+                                solid_level = k;
                             }
                         } else if (cell_val >= GPU_CELL_BRICK_OFFSET && cell_val < GPU_CELL_UNBAKED_FLAG) {
                             // Inner-brick mini-march: up to 8 trilinear taps inside baked 8x8x8 brick!
@@ -1903,9 +1916,19 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             // Brick-Only World Access (Spec v0.3 §2.6): analytical SDF runs ONLY outside active clipmaps!
             if (!handled_by_clipmap) {
                 if (in_any_clipmap) {
-                    // Transient streaming gap inside active clipmaps: advance conservatively (ZERO analytical SDF!)
-                    cost = cost + 2u;
-                    t = t + max(target_voxel * 4.0, 0.05);
+                    if (saw_solid) {
+                        hit_surface = true;
+                        t_hit = select(t, min_t, min_d < 1e20);
+                        hit_brick_idx = min_brick_idx;
+                        hit_level = select(solid_level, min_level, min_d < 1e20);
+                        hit_local_frac = min_local_frac;
+                        target_kind = best_kind;
+                        target_idx = best_idx;
+                        break;
+                    }
+                    // Transient 1-frame streaming gap inside active clipmaps: leap quickly (ZERO analytical SDF!)
+                    cost = cost + 4u;
+                    t = t + max(target_voxel * 12.0, 0.25);
                 } else if (d_sph > max_h * 1.03 + 16.0) {
                     cost = cost + 1u;
                     t = t + max((d_sph - (max_h * 1.02 + 15.0)) * 0.95, eps);

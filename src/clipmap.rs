@@ -14,7 +14,7 @@ pub const PAGE_SLOTS_PER_LEVEL: usize = PAGE_GRID_DIM * PAGE_GRID_DIM * PAGE_GRI
 pub const PAGE_SUB_DIM: usize = 8; // 8 x 8 x 8 bricks per macro-page
 pub const SUB_PAGE_SLOTS: usize = PAGE_SUB_DIM * PAGE_SUB_DIM * PAGE_SUB_DIM; // 512
 pub const MAX_SUB_PAGES: u32 = 16_384; // 32 MB sparse L2 pool
-pub const FRUSTUM_SHIFT_PAGES: f64 = 18.0; // +18 pages forward -> 50 pages (3,200 voxels) forward reach
+pub const FRUSTUM_SHIFT_PAGES: f64 = 14.0; // +14 pages forward -> 46 pages (2,944 voxels) forward reach
 
 // 3D Brick Atlas: 256 x 256 x 1024 rgba8snorm texels = 32 x 32 x 128 = 131,072 bricks (256 MB VRAM)
 pub const ATLAS_BRICKS_PER_AXIS: u32 = 32;
@@ -347,9 +347,9 @@ impl ClipmapManager {
             let s_l = self.levels[l].voxel_spacing;
             let b_l = self.levels[l].brick_size;
             let p_l = self.levels[l].page_size;
-            // Farthest corner of a frustum-shifted 64^3 macro-page box (+18 pages forward, +-32 pages):
-            // sqrt(50^2 + 32^2 + 32^2) = 67.44 pages = 4,316 voxels.
-            let grid_max_reach = 67.5 * p_l;
+            // Farthest corner of a frustum-shifted 64^3 macro-page box (+14 pages forward, +-32 pages):
+            // sqrt(46^2 + 32^2 + 32^2) = 64.53 pages = 4,130 voxels.
+            let grid_max_reach = 65.0 * p_l;
 
             let mut needed = forced_level >= 0 && l == forced_level as usize;
             if !needed && grid_max_reach >= cam_surf_dist * 0.85 {
@@ -422,11 +422,11 @@ impl ClipmapManager {
             }
 
             let old_origin = self.levels[l].origin_page;
-            // Apply 0.85-page deadzone hysteresis so slight mouse look jitter never thrashes macro-pages
+            // Apply 2.5-page deadzone hysteresis so camera rotation/look jitter never thrashes macro-pages
             let mut new_origin = old_origin;
             for a in 0..3 {
                 let cur_center = (old_origin[a] + half_pages) as f64;
-                if (target_center_page[a] - cur_center).abs() >= 0.85 {
+                if (target_center_page[a] - cur_center).abs() >= 2.5 {
                     new_origin[a] = target_center_page[a].floor() as i64 - half_pages;
                 }
             }

@@ -1008,7 +1008,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             // Exact True <= 1 px/sample LOD formula (Spec v0.3 §2.4): step_7(L) = 8/7 * s(L) <= t * pixel_angle
             let target_voxel = max(0.001, t * pixel_angle * 0.875);
             let cheb = max(abs(p.x), max(abs(p.y), abs(p.z)));
-            let min_s = max(target_voxel, cheb * (1.0 / 3200.0));
+            let min_s = max(target_voxel, cheb * (1.0 / 2900.0));
             let min_l = select(
                 u32(clamp(floor(log2(min_s * 1000.0)), 0.0, 53.0)),
                 u32(clamp(debug.forced_level, 0, 53)),
@@ -1019,6 +1019,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             var k = next_populated_level(occ_lo, occ_hi, min_l);
             var handled_by_clipmap = false;
             var in_any_clipmap = false;
+            var saw_solid = false;
+            var solid_level: u32 = CLIPMAP_LEVELS;
 
             while (k < CLIPMAP_LEVELS) {
                 let lmeta = level_metas[k];
@@ -1066,6 +1068,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                         air_clearance = 0.0;
                         handled_by_clipmap = true;
                         break;
+                    } else if (page_val == GPU_PAGE_SOLID) {
+                        if (!saw_solid) {
+                            saw_solid = true;
+                            solid_level = k;
+                        }
                     } else if (page_val >= GPU_PAGE_SUB_OFFSET) {
                         let sub_idx = page_val - GPU_PAGE_SUB_OFFSET;
                         let page_min = lmeta.rel_origin_voxel.xyz + vec3<f32>(page_c) * p_l;
@@ -1100,6 +1107,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                             air_clearance = 0.0;
                             handled_by_clipmap = true;
                             break;
+                        } else if (cell_val == GPU_CELL_SOLID) {
+                            if (!saw_solid) {
+                                saw_solid = true;
+                                solid_level = k;
+                            }
                         } else if (cell_val >= GPU_CELL_BRICK_OFFSET && cell_val < GPU_CELL_UNBAKED_FLAG) {
                             let brick_idx = cell_val - GPU_CELL_BRICK_OFFSET;
                             let cell_min = page_min + vec3<f32>(cell_c) * b_l;
@@ -1164,8 +1176,16 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             // Brick-Only World Access (Spec v0.3 §2.6): analytical SDF runs ONLY outside active clipmaps!
             if (!handled_by_clipmap) {
                 if (in_any_clipmap || !allow_analytical) {
-                    cost = cost + 2u;
-                    t = t + max(target_voxel * 4.0, 0.05);
+                    if (saw_solid) {
+                        hit_surface = true;
+                        hit_tier = select(1u, min_tier, min_d < 1e20);
+                        t_hit = select(t, min_t, min_d < 1e20);
+                        hit_brick_idx = min_brick_idx;
+                        hit_level = select(solid_level, min_level, min_d < 1e20);
+                        break;
+                    }
+                    cost = cost + 4u;
+                    t = t + max(target_voxel * 12.0, 0.25);
                     prev_was_analytic = false;
                     air_clearance = 0.0;
                     continue;
