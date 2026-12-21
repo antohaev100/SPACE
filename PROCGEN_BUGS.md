@@ -17,12 +17,12 @@ This document tracks **bugs, artifacts, and tooling issues** discovered during p
 | PG-002 | Fixed | SDF / Clipping | Hard `sea_alt < 6.0` ceiling slices mangrove canopies flat on top | `d5218f8` (`src/shaders/sdf.wgsl`) |
 | PG-003 | Fixed | SDF / Grouping | 3D `cove_n` evaluated at `p` instead of `p_proj` slices props into horizontal slats | `17db3a4` (`src/shaders/sdf.wgsl`) |
 | PG-004 | Fixed | Materials | Basin rock fallback (`mat 4`) overrides wet tidal beach sand (`mat 37`) up to `~20 m` above sea level | `e02267c` (`src/shaders/sdf.wgsl`) |
-| PG-005 | Open | Colab Tooling | `colab_github_worker.py` checks out stale local branch for `--ref main` without pulling | `tools/colab_github_worker.py` |
+| PG-005 | Fixed | Colab Tooling | `colab_github_worker.py` now prefers `origin/<ref>` instead of stale local branch | `e85f6b0` (`tools/colab_github_worker.py`) |
 | PG-006 | Open | Colab Tooling | Dirty local files (e.g. removed `perf_results/latest.json`) block `git checkout` on Colab worker | `tools/colab_github_worker.py` |
 | PG-007 | Documented | CLI UX | `--debug-views` rejects numeric IDs and `--out-dir` after `--` is forwarded to `perf_bench` | `tools/colab_github_client.py` / `perf_bench` |
 | PG-008 | Open | Test Harness | `15_procgen_trees_rocks` fails `vis` gate only due to stale golden reference diff (`diff_mean: 0.140`) | `golden_refs/` on Colab |
 | PG-009 | Fixed | SDF / Lipschitz | Hex basalt `floor()` step seams showed red `MODE_10_BRICK_ERROR` | `01af5a7` (`src/shaders/sdf.wgsl`) |
-| PG-010 | Fixed | Lighting / Material | Added zero-ray vertical cleavage striation & mineral speckle for basalt `mat_id == 55u` | `src/shaders/raymarch.wgsl` |
+| PG-010 | Fixed | Lighting / Material | Added zero-ray basalt cleavage detail & brightened slot `55` to weathered slate-grey (`[0.23, 0.24, 0.26]`) | `3c2fab7` (`src/renderer.rs`, `src/shaders/raymarch.wgsl`) |
 | PG-011 | Fixed | Scenarios / Biomes | Added `19_procgen_volcanic` (`arch == 4u`) and `20_procgen_canyon` (`arch == 1u`) inspection scenarios | `src/profiler.rs`, `src/bin/perf_bench.rs` |
 | PG-012 | Fixed | Materials | Expanded `MATERIALS_PER_BODY` from `64` to `128` (0 brick VRAM cost; slots `58..127` free) | `src/renderer.rs`, `src/shaders/` |
 | PG-013 | Suggestion | Hygiene | Minor compiler warnings: dead `system_material_key` and unused deps (`png`, `pollster`, `wgpu`) | `src/renderer.rs`, `Cargo.toml` |
@@ -30,8 +30,9 @@ This document tracks **bugs, artifacts, and tooling issues** discovered during p
 | PG-015 | Fixed | Volcanic / Polish | Widened/bulged hornito fumaroles, raised vent core, replaced hard `v_field` cutoff & bumped warmup to 12 | `src/shaders/sdf.wgsl`, `src/profiler.rs` |
 | PG-016 | Partial | SDF / Slopes | Steep dune slopes tilt hoodoo caprocks when `hp.y = base_sdf`; softened strata & thicker caprock | `src/shaders/sdf.wgsl` |
 | PG-017 | Fixed | Desert Terrain | Softened `i == 5u` knife-edge & `i == 8u` sand ripple slope to reduce `MODE_10_BRICK_ERROR` | `src/shaders/sdf.wgsl` |
-| PG-018 | Open | Debug View | Glacial seracs (`mat_id == 61u`) look icy-blue in main pass but brownish in `MODE_13_ALBEDO` | `src/shaders/raymarch_debug.wgsl` |
-| PG-019 | Open | Clipmap / Swoop | Ultra-fast orbit→ant swoop outruns brick streaming, showing blocky `UNINIT` coarse patches | `09`, `11`, `12` swoop runs (`job #85`) |
+| PG-018 | Fixed | Debug View | `raymarch_debug.wgsl` now binds `material_buf` (`@binding(12)`) + `level_metas` uniform; glacial seracs (`mat 61`) render icy-blue in `MODE_13_ALBEDO` (`job #89`) | `e85f6b0`, `3c2fab7` (`src/shaders/raymarch_debug.wgsl`, `src/renderer.rs`) |
+| PG-019 | Open | Clipmap / Swoop | Ultra-fast orbit→ant swoop outruns brick streaming, showing blocky `UNINIT` coarse patches (confirmed at 1080p by `anomaly_analyzer.py`, `job #87`) | `09`, `11`, `12` swoop runs (`job #85`, `#87`) |
+| PG-020 | Fixed | Backdrop / Flicker | Removed flickering procedural pinpoint background star layers from `deep_space_backdrop` in main & debug shaders | `e85f6b0` (`src/shaders/raymarch.wgsl`, `src/shaders/raymarch_debug.wgsl`) |
 
 ---
 
@@ -150,10 +151,16 @@ This document tracks **bugs, artifacts, and tooling issues** discovered during p
 - **Files:** `src/shaders/sdf.wgsl`
 
 ### PG-018 — Glacial seracs read brown in `MODE_13_ALBEDO` debug view
-- **Status:** **Open**
-- **Finding:** In `21_procgen_glacial` (`job #83`), ice seracs (`prop_id = 28.0` → slot `61`) render icy blue-white in `contact_sheet.png` but appear brownish in `debug_matrix.png` row 4 (`MODE_13_ALBEDO`).
-- **Potential Fix:** Check `MODE_13_ALBEDO` in `src/shaders/raymarch_debug.wgsl` to verify whether it reads `base_color` or has a fallback/stride mismatch after `MATERIALS_PER_BODY = 128` (also check `src/shaders/raymarch_debug.wgsl` for any hardcoded `64u`).
-- **Files:** `src/shaders/raymarch_debug.wgsl`
+- **Status:** **Fixed** (`e85f6b0`, `3c2fab7`, verified at 1920×1080p in `job #89`)
+- **Root Cause:** `RaymarchDebugBG` did not bind `material_buf`, so `raymarch_debug.wgsl` fell back to `evaluate_body_material(...)` instead of the baked brick `mat_id`. Binding `material_buf` at `@binding(12)` initially exceeded the default 8 storage buffers/stage limit (`job #88`); switching `level_metas` to `var<uniform> level_metas: array<LevelMeta, 54>` brought it back to 8/stage.
+- **Verification:** `job #89` (`3c2fab7`, `1920×1080 @ 1.0x`) produced zero validation errors (`dbg=pass views=4 bad_nrm=0.0000`) and crisp icy-blue glacial seracs in `MODE_13_ALBEDO`.
+- **Files:** `src/shaders/raymarch_debug.wgsl`, `src/renderer.rs`
+
+### PG-020 — Flickering procedural background pinpoint stars
+- **Status:** **Fixed** (`e85f6b0`)
+- **Symptom:** Sub-mm camera movement caused distracting aliasing/flicker from hash-based pinpoint star layers in `deep_space_backdrop` (shader backdrop, not real sub-pixel stars).
+- **Fix Applied:** Removed both pinpoint star layers (`240.0` and `520.0`) from `raymarch.wgsl` and the `260.0` layer from `raymarch_debug.wgsl`, keeping the smooth Milky Way dust band and real sub-pixel stars.
+- **Files:** `src/shaders/raymarch.wgsl`, `src/shaders/raymarch_debug.wgsl`
 
 ### PG-019 — Fast orbit→ant swoop outruns demand streaming (`UNINIT` coarse patches)
 - **Status:** **Open**
