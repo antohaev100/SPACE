@@ -1921,12 +1921,20 @@ mod gpu {
             #[cfg(not(feature = "debug_vis"))]
             let req_features = wgpu::Features::empty();
 
+            let adapter_limits = adapter.limits();
+            let mut required_limits =
+                wgpu::Limits::defaults().using_resolution(adapter_limits.clone());
+            // Dawn allocates a staging buffer matching the 3D brick atlas (1.5 GiB for 512x512x1536 rgba8snorm)
+            // during lazy zero-init, so raise max_buffer_size up to what the adapter supports (capped at 2 GiB).
+            required_limits.max_buffer_size = required_limits
+                .max_buffer_size
+                .max(adapter_limits.max_buffer_size.min(2 * 1024 * 1024 * 1024));
+
             let (device, queue) = adapter
                 .request_device(&wgpu::DeviceDescriptor {
                     label: Some("SolarSDF WebGPU Device"),
                     required_features: req_features,
-                    required_limits: wgpu::Limits::defaults()
-                        .using_resolution(adapter.limits()),
+                    required_limits,
                     ..Default::default()
                 })
                 .await
@@ -1995,12 +2003,18 @@ mod gpu {
             #[cfg(not(feature = "debug_vis"))]
             let req_features = wgpu::Features::empty();
 
+            let adapter_limits = adapter.limits();
+            let mut required_limits =
+                wgpu::Limits::defaults().using_resolution(adapter_limits.clone());
+            required_limits.max_buffer_size = required_limits
+                .max_buffer_size
+                .max(adapter_limits.max_buffer_size.min(2 * 1024 * 1024 * 1024));
+
             let (device, queue) = adapter
                 .request_device(&wgpu::DeviceDescriptor {
                     label: Some("SolarSDF Headless Bench Device"),
                     required_features: req_features,
-                    required_limits: wgpu::Limits::defaults()
-                        .using_resolution(adapter.limits()),
+                    required_limits,
                     ..Default::default()
                 })
                 .await
