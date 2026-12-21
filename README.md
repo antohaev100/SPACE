@@ -27,6 +27,7 @@ A real-time, pure-**WebGPU** procedural solar system engine written in **Rust (`
 .
 ├── Specification.md                            # Core engine, 2-level sparse 1 px/sample & brick-only spec (v0.3)
 ├── ProcGen_spec.md                             # Hierarchical procgen, Nyquist LOD & realism spec
+├── PROCGEN_AGENT_GUIDE.md                      # ProcGen agent playbook, WGSL/Rust examples & Colab visual loop
 ├── Natural_Objects_Nested_List_Cosmic_to_Ant.md # Cosmic-to-ant natural objects taxonomy reference
 ├── debug_spec.md                               # Debug visualization & probe specification
 ├── Test_spec.md                                # 3-pass headless perf/visual/debug test spec

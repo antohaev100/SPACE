@@ -1,5 +1,7 @@
 # AI Agent Instructions — SPACE
 
+> **Building Procedural Generation (Biomes, Geology, Flora, Ant-Scale Objects)?** Read **[PROCGEN_AGENT_GUIDE.md](PROCGEN_AGENT_GUIDE.md)** first for exact shader/material entry points, multi-LOD WGSL/Rust worked examples, and the mandatory multi-distance Google Colab visual inspection workflow (paired with [Natural_Objects_Nested_List_Cosmic_to_Ant.md](Natural_Objects_Nested_List_Cosmic_to_Ant.md) and [ProcGen_spec.md](ProcGen_spec.md)).
+
 This repository supports **two** remote Google Colab GPU benchmark transports:
 1. **Google Drive tunnel (`colab_drive_*`)** — fastest for local Windows/Antigravity machines with `.gdrive_credentials.json` (see [COLAB_DRIVE_SETUP.md](COLAB_DRIVE_SETUP.md)).
 2. **GitHub Issues & Releases (`colab_github_*`)** — works from Google AI Studio or any terminal with `GITHUB_TOKEN` and zero pip dependencies (see [COLAB_GITHUB_SETUP.md](COLAB_GITHUB_SETUP.md)).

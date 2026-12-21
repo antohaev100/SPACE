@@ -1,6 +1,7 @@
 # Hierarchical Procedural Generation, Materials & Realism Specification (`ProcGen_spec.md`)
 
 > **Master Inspiration Taxonomy:** [Natural_Objects_Nested_List_Cosmic_to_Ant.md](Natural_Objects_Nested_List_Cosmic_to_Ant.md)
+> **Agent Implementation Playbook & Colab Visual Loop:** [PROCGEN_AGENT_GUIDE.md](PROCGEN_AGENT_GUIDE.md)
 > **Core Engine Architecture:** [Specification.md](Specification.md)
 
 ---
