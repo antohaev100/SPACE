@@ -1369,6 +1369,24 @@ fn populate_body_materials(
         0.0,
         0.0,
     );
+
+    // 60: Arid Canyon Stratified Sandstone Hoodoo (warm terracotta-ochre sedimentary rock)
+    out[60] = make_pbr(
+        mix3([0.32, 0.14, 0.08], scale3(pal.ridge, 0.90), 0.35),
+        0.0,
+        0.88,
+        0.12,
+        1.0,
+        0.04,
+        z3,
+        0.0,
+        z3,
+        0.0,
+        2.0,
+        0.0,
+        0.0,
+        0.26,
+    );
 }
 
 pub fn build_system_materials(system: &SolarSystem) -> Vec<MaterialPbrGpu> {

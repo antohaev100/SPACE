@@ -2237,7 +2237,7 @@ fn shade_ray_result(
                         let nz = value_noise_pow2_lt1(body.cam_cell_1m.xyz, mp + r_bitang * 0.04, 8i, 8.0, s_m + 3511u) - m_fine;
                         shade_n = normalize(normal + (r_tang * (nx + f_grad * 0.28) + r_bitang * (nz + f_grad * 0.28)) * (0.34 * bw));
                     }
-                } else if (hit_mat_id == 40u || hit_mat_id == 41u || hit_mat_id == 42u) {
+                } else if (hit_mat_id == 40u || hit_mat_id == 41u || hit_mat_id == 42u || hit_mat_id == 60u) {
                     // Stratified Navajo red sandstone canyons, ochre badland shale & varnished desert pavement
                     let elev_approx = body.radial_up_shell.w + precise_sphere_delta(body, hit_p);
                     let strata_y = elev_approx * 0.14 + m_macro * 1.45;

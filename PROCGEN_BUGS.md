@@ -23,10 +23,11 @@ This document tracks **bugs, artifacts, and tooling issues** discovered during p
 | PG-008 | Open | Test Harness | `15_procgen_trees_rocks` fails `vis` gate only due to stale golden reference diff (`diff_mean: 0.140`) | `golden_refs/` on Colab |
 | PG-009 | Fixed | SDF / Lipschitz | Hex basalt `floor()` step seams showed red `MODE_10_BRICK_ERROR` | `01af5a7` (`src/shaders/sdf.wgsl`) |
 | PG-010 | Fixed | Lighting / Material | Added zero-ray vertical cleavage striation & mineral speckle for basalt `mat_id == 55u` | `src/shaders/raymarch.wgsl` |
-| PG-011 | Suggestion | Scenarios / Biomes | Add dedicated Volcanic (`arch == 4u`) and Arid Canyon (`arch == 1u`) inspection scenarios | `src/profiler.rs` |
+| PG-011 | Fixed | Scenarios / Biomes | Added `19_procgen_volcanic` (`arch == 4u`) and `20_procgen_canyon` (`arch == 1u`) inspection scenarios | `src/profiler.rs`, `src/bin/perf_bench.rs` |
 | PG-012 | Fixed | Materials | Expanded `MATERIALS_PER_BODY` from `64` to `128` (0 brick VRAM cost; slots `58..127` free) | `src/renderer.rs`, `src/shaders/` |
 | PG-013 | Suggestion | Hygiene | Minor compiler warnings: dead `system_material_key` and unused deps (`png`, `pollster`, `wgpu`) | `src/renderer.rs`, `Cargo.toml` |
 | PG-014 | Fixed | Realism / SDF | Added elbow bend, side stub & flutes to driftwood and angular/porous carving to coral | `src/shaders/sdf.wgsl` |
+| PG-015 | Fixed | Volcanic / Polish | Widened/bulged hornito fumaroles, raised vent core, replaced hard `v_field` cutoff & bumped warmup to 12 | `src/shaders/sdf.wgsl`, `src/profiler.rs` |
 
 ---
 

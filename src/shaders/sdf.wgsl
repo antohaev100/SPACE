@@ -679,7 +679,7 @@ fn sd_hex_prism_y(p: vec3<f32>, r: f32, top_h: f32) -> f32 {
 ///   19.0 = Mangrove Prop-Root Bark, 20.0 = Mangrove Waxy Canopy, 21.0 = Tide-Line Oyster/Barnacle Shell,
 ///   22.0 = Columnar Volcanic Basalt Outcrop, 23.0 = Sun-Bleached Coastal Driftwood,
 ///   24.0 = Tide-Pool Coral/Limestone Boulder, 25.0 = Volcanic Sulfur Fumarole Chimney,
-///   26.0 = Glowing Volcanic Vent Core.
+///   26.0 = Glowing Volcanic Vent Core, 27.0 = Arid Canyon Sandstone Hoodoo.
 fn evaluate_body_props_ex(
     body: BodyGpu,
     p: vec3<f32>,
@@ -976,47 +976,81 @@ fn evaluate_body_props_ex(
     }
 
     // --- Layer 12g: Volcanic Sulfur Fumarole Chimneys & Hornitos (arch == 4u) ---
-    // Nested geothermal vent fields (64 m at p_proj -> 16 m cell -> tapered fluted chimney + glowing summit vent).
-    if (arch == 4u && body.peak_pad.w > 0.30 && voxel_spacing < 3.5 && base_sdf > -0.6 && base_sdf < 7.8) {
+    // Nested geothermal vent fields (64 m at p_proj -> 16 m cell -> lumpy fluted hornito + glowing summit vent).
+    if (arch == 4u && body.peak_pad.w > 0.30 && voxel_spacing < 3.5 && base_sdf > -0.6 && base_sdf < 8.0) {
         let w_horn = nyquist_weight(0.95, voxel_spacing);
         if (w_horn > 0.005) {
             let v_field = value_noise_pow2_ge1(body.cam_cell_1m.xyz, body.cam_frac_1m.xyz + p_proj, 6u, 1.0 / 64.0, seed + 5101u);
-            if (v_field > 0.08) {
-                let vpc = prop_cell_2d_ge1(cam_uv, frac_uv, 4u, 16.0, 0.0625);
-                let vh = hash2(vpc.id.x, vpc.id.y, seed + 5119u);
-                if (vh > 0.56) {
-                    let jx = (hash2(vpc.id.x, vpc.id.y, seed + 5147u) - 0.5) * 4.0;
-                    let jy = (hash2(vpc.id.x, vpc.id.y, seed + 5167u) - 0.5) * 4.0;
-                    let vp = vec3<f32>(vpc.duv.x - jx, base_sdf, vpc.duv.y - jy);
-                    let v_sz = clamp((vh - 0.56) / 0.44, 0.0, 1.0);
-                    let v_h = (2.2 + v_sz * 3.8) * w_horn;
-                    let r_bot = (1.15 + v_sz * 0.85) * w_horn;
-                    let r_top = (0.34 + v_sz * 0.22) * w_horn;
-                    let lean_v = vec2<f32>((hash2(vpc.id.x, vpc.id.y, seed + 5179u) - 0.5) * 0.55, (hash2(vpc.id.x, vpc.id.y, seed + 5189u) - 0.5) * 0.55);
-                    let top_pt = vec3<f32>(lean_v.x, v_h, lean_v.y);
-                    let w_rib = nyquist_weight(0.24, voxel_spacing);
-                    let vang = atan2(vp.z, vp.x);
-                    let flute = (0.065 * sin(vang * 7.0 + vh * 9.0) + 0.032 * cos(vang * 13.0 - vp.y * 2.2)) * w_rib;
-                    var d_chim = (sd_taper_capsule(vp, vec3<f32>(0.0, -0.45, 0.0), top_pt, r_bot, r_top) + flute) * 0.76;
+            let v_thresh = 0.68 - 0.24 * clamp(v_field, -0.5, 0.8);
+            let vpc = prop_cell_2d_ge1(cam_uv, frac_uv, 4u, 16.0, 0.0625);
+            let vh = hash2(vpc.id.x, vpc.id.y, seed + 5119u);
+            if (vh > v_thresh) {
+                let jx = (hash2(vpc.id.x, vpc.id.y, seed + 5147u) - 0.5) * 4.0;
+                let jy = (hash2(vpc.id.x, vpc.id.y, seed + 5167u) - 0.5) * 4.0;
+                let vp = vec3<f32>(vpc.duv.x - jx, base_sdf, vpc.duv.y - jy);
+                let v_sz = clamp((vh - v_thresh) / max(1.0 - v_thresh, 0.05), 0.0, 1.0);
+                let v_h = (2.1 + v_sz * 3.9) * w_horn;
+                let r_bot = (1.35 + v_sz * 0.95) * w_horn;
+                let r_top = (0.42 + v_sz * 0.26) * w_horn;
+                let lean_v = vec2<f32>((hash2(vpc.id.x, vpc.id.y, seed + 5179u) - 0.5) * 0.65, (hash2(vpc.id.x, vpc.id.y, seed + 5189u) - 0.5) * 0.65);
+                let top_pt = vec3<f32>(lean_v.x, v_h, lean_v.y);
+                let w_rib = nyquist_weight(0.24, voxel_spacing);
+                let vang = atan2(vp.z, vp.x);
+                // Irregular lumpy hornito silhouette (avoids smooth cone look — PG-015)
+                let bulge = 0.14 * sin(vp.y * 2.4 + vh * 11.0) * (1.0 - smoothstep(0.0, v_h, vp.y));
+                let flute = (0.085 * sin(vang * 5.0 + vh * 9.0) + 0.045 * cos(vang * 11.0 - vp.y * 2.5) + bulge) * w_rib;
+                var d_chim = (sd_taper_capsule(vp, vec3<f32>(0.0, -0.45, 0.0), top_pt, r_bot, r_top) + flute) * 0.72;
 
-                    // Carve recessed summit crater throat & place glowing molten vent core (Nyquist-gated)
-                    let w_vent = nyquist_weight(0.28, voxel_spacing);
-                    var is_core = false;
-                    if (w_vent > 0.01) {
-                        let d_throat = length(vp - (top_pt + vec3<f32>(0.0, r_top * 0.35, 0.0))) - r_top * 0.62;
-                        d_chim = max(d_chim, -d_throat * 0.78);
-                        let d_core = length(vp - (top_pt - vec3<f32>(0.0, r_top * 0.25, 0.0))) - r_top * 0.34 * w_vent;
-                        if (d_core < d_chim) {
-                            d_chim = d_core;
-                            is_core = true;
-                        }
+                // Carve recessed summit crater throat & place glowing molten vent core (Nyquist-gated)
+                let w_vent = nyquist_weight(0.28, voxel_spacing);
+                var is_core = false;
+                if (w_vent > 0.01) {
+                    let d_throat = length(vp - (top_pt + vec3<f32>(0.0, r_top * 0.32, 0.0))) - r_top * 0.68;
+                    d_chim = max(d_chim, -d_throat * 0.76);
+                    let d_core = length(vp - (top_pt - vec3<f32>(0.0, r_top * 0.15, 0.0))) - r_top * 0.48 * w_vent;
+                    if (d_core < d_chim) {
+                        d_chim = d_core;
+                        is_core = true;
                     }
+                }
 
-                    if (d_chim < d) {
-                        d = d_chim;
-                        prop_id = select(25.0, 26.0, is_core);
-                        prop_var = v_sz;
-                    }
+                if (d_chim < d) {
+                    d = d_chim;
+                    prop_id = select(25.0, 26.0, is_core);
+                    prop_var = v_sz;
+                }
+            }
+        }
+    }
+
+    // --- Layer 12h: Arid Canyon Sandstone Hoodoos (arch == 1u) ---
+    // Eroded sedimentary pillar with narrow shale waist + wider sun-baked sandstone caprock slab.
+    if (arch == 1u && voxel_spacing < 4.5 && base_sdf > -0.6 && base_sdf < 9.5) {
+        let w_hoodoo = nyquist_weight(1.4, voxel_spacing);
+        if (w_hoodoo > 0.005) {
+            let h_field = value_noise_pow2_ge1(body.cam_cell_1m.xyz, body.cam_frac_1m.xyz + p_proj, 6u, 1.0 / 64.0, seed + 6101u);
+            let h_thresh = 0.72 - 0.22 * clamp(h_field, -0.5, 0.8);
+            let hpc = prop_cell_2d_ge1(cam_uv, frac_uv, 4u, 16.0, 0.0625);
+            let hh = hash2(hpc.id.x, hpc.id.y, seed + 6121u);
+            if (hh > h_thresh) {
+                let jx = (hash2(hpc.id.x, hpc.id.y, seed + 6143u) - 0.5) * 4.2;
+                let jy = (hash2(hpc.id.x, hpc.id.y, seed + 6163u) - 0.5) * 4.2;
+                let hp = vec3<f32>(hpc.duv.x - jx, base_sdf, hpc.duv.y - jy);
+                let h_sz = clamp((hh - h_thresh) / max(1.0 - h_thresh, 0.05), 0.0, 1.0);
+                let tot_h = (3.4 + h_sz * 4.6) * w_hoodoo;
+                let waist_r = (0.58 + h_sz * 0.34) * w_hoodoo;
+                // Stepped sedimentary pinch/bulge profile
+                let strata = 0.14 * sin(hp.y * 3.1 + hh * 13.0) + 0.08 * cos(hp.y * 6.4);
+                let d_shaft = (sd_taper_capsule(hp, vec3<f32>(0.0, -0.45, 0.0), vec3<f32>(0.0, tot_h * 0.84, 0.0), waist_r * 1.48, waist_r * 0.82) + strata) * 0.74;
+                // Wider overhanging caprock slab balanced on top
+                let cap_c = hp - vec3<f32>(0.0, tot_h * 0.88, 0.0);
+                let cap_r = (1.15 + h_sz * 0.65) * w_hoodoo;
+                let d_cap = (length(vec3<f32>(cap_c.x, cap_c.y * 2.25, cap_c.z)) - cap_r) * 0.74;
+                let d_hoodoo = smin_poly(d_shaft, d_cap, max(0.18 * w_hoodoo, 0.02));
+                if (d_hoodoo < d) {
+                    d = d_hoodoo;
+                    prop_id = 27.0; // Stratified sandstone hoodoo
+                    prop_var = h_sz;
                 }
             }
         }
