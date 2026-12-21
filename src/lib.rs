@@ -36,7 +36,8 @@ mod wasm_app {
     use crate::renderer::WebGpuRenderer;
     use crate::solar_system::{SolarSystem, parse_seed_input, v3_len};
     use crate::state::{
-        EngineState, InputState, NavFrame, default_or_saved_state, format_scale, format_speed_mult,
+        EngineState, InputState, MIN_RESOLUTION_SCALE, NavFrame, default_or_saved_state,
+        format_scale, format_speed_mult, required_vram_bytes,
     };
 
     struct App {
@@ -61,8 +62,11 @@ mod wasm_app {
         el_levels: Option<web_sys::Element>,
         el_atlas: Option<web_sys::Element>,
         el_res_label: Option<web_sys::Element>,
+        el_res_slider: Option<web_sys::HtmlInputElement>,
         el_fov_label: Option<web_sys::Element>,
         el_noclip: Option<web_sys::Element>,
+        last_viewport_w: u32,
+        last_viewport_h: u32,
         #[cfg(feature = "debug_vis")]
         debug: DebugState,
         #[cfg(feature = "debug_vis")]
@@ -73,10 +77,31 @@ mod wasm_app {
         bench: BenchmarkRunner,
     }
 
+    fn warn_if_below_min_vram(
+        available_vram_bytes: u64,
+        viewport_w: u32,
+        viewport_h: u32,
+        fov_deg: f32,
+        horizontal_fov: f32,
+    ) {
+        let min_req = required_vram_bytes(
+            viewport_w,
+            viewport_h,
+            horizontal_fov,
+            MIN_RESOLUTION_SCALE,
+        );
+        if available_vram_bytes < min_req {
+            let avail_mib = (available_vram_bytes as f64) / (1024.0 * 1024.0);
+            let req_mib = (min_req as f64) / (1024.0 * 1024.0);
+            let msg = format!(
+                "Warning: Available VRAM ({avail_mib:.0} MiB) is lower than the {req_mib:.0} MiB required for minimum resolution scale {MIN_RESOLUTION_SCALE:.2}x at {viewport_w}x{viewport_h}, {fov_deg:.0}° FOV. Clamping to {MIN_RESOLUTION_SCALE:.2}x."
+            );
+            web_sys::console::warn_1(&JsValue::from_str(&msg));
+        }
+    }
+
     impl App {
-        /// Resizes canvas backing buffer to floor(viewport * resolution_scale) and returns
-        /// (viewport_width, canvas_width, canvas_height).
-        fn sync_canvas_size(&mut self) -> (u32, u32, u32) {
+        fn viewport_size() -> (u32, u32) {
             let window = web_sys::window().expect("window");
             let vw = window
                 .inner_width()
@@ -88,12 +113,42 @@ mod wasm_app {
                 .ok()
                 .and_then(|v| v.as_f64())
                 .unwrap_or(720.0);
+            ((vw.floor() as u32).max(64), (vh.floor() as u32).max(64))
+        }
+
+        fn sync_resolution_limits(&mut self, vw: u32, vh: u32, warn_if_low: bool) {
+            let vram = self.renderer.vram_budget_bytes();
+            let (max_scale, below_min) = self.state.update_max_resolution_scale(vram, vw, vh);
+            if below_min && warn_if_low {
+                warn_if_below_min_vram(
+                    vram,
+                    vw,
+                    vh,
+                    self.state.fov_deg,
+                    self.state.horizontal_fov,
+                );
+            }
+            if let Some(slider) = &self.el_res_slider {
+                slider.set_max(&format!("{max_scale:.2}"));
+                slider.set_value(&format!("{:.2}", self.state.resolution_scale));
+            }
+            self.last_viewport_w = vw;
+            self.last_viewport_h = vh;
+        }
+
+        /// Resizes canvas backing buffer to floor(viewport * resolution_scale) and returns
+        /// (viewport_width, canvas_width, canvas_height).
+        fn sync_canvas_size(&mut self) -> (u32, u32, u32) {
+            let (vw_u32, vh_u32) = Self::viewport_size();
+            if vw_u32 != self.last_viewport_w || vh_u32 != self.last_viewport_h {
+                self.sync_resolution_limits(vw_u32, vh_u32, false);
+            }
             // Spec §2.4: floor(viewport_width * resolution_scale) x floor(viewport_height * resolution_scale)
             let scale = self.state.resolution_scale as f64;
-            let target_w = ((vw * scale).floor() as u32).max(64);
-            let target_h = ((vh * scale).floor() as u32).max(64);
+            let target_w = ((vw_u32 as f64 * scale).floor() as u32).max(64);
+            let target_h = ((vh_u32 as f64 * scale).floor() as u32).max(64);
             self.renderer.resize(&self.canvas, target_w, target_h);
-            ((vw.floor() as u32).max(64), target_w, target_h)
+            (vw_u32, target_w, target_h)
         }
 
         fn update_hud(&self) {
@@ -136,8 +191,8 @@ mod wasm_app {
             if let Some(el) = &self.el_res_label {
                 let (w, h) = self.renderer.dimensions();
                 el.set_text_content(Some(&format!(
-                    "{:.2}x ({w}x{h})",
-                    self.state.resolution_scale
+                    "{:.2}x / max {:.2}x ({w}x{h})",
+                    self.state.resolution_scale, self.state.max_resolution_scale
                 )));
             }
             if let Some(el) = &self.el_fov_label {
@@ -435,7 +490,7 @@ mod wasm_app {
             .dyn_into::<web_sys::HtmlCanvasElement>()
             .map_err(|_| "#viewport is not a canvas")?;
 
-        let (system, state) = default_or_saved_state();
+        let (system, mut state) = default_or_saved_state();
 
         let vw = window
             .inner_width()
@@ -447,16 +502,40 @@ mod wasm_app {
             .ok()
             .and_then(|v| v.as_f64())
             .unwrap_or(720.0);
-        let init_w = ((vw * state.resolution_scale as f64).floor() as u32).max(64);
-        let init_h = ((vh * state.resolution_scale as f64).floor() as u32).max(64);
+        let vw_u32 = (vw.floor() as u32).max(64);
+        let vh_u32 = (vh.floor() as u32).max(64);
 
-        let renderer = WebGpuRenderer::new(canvas.clone(), init_w, init_h).await?;
+        // Start with minimum safe render targets before querying adapter VRAM limits.
+        let min_init_w = ((vw_u32 as f64 * MIN_RESOLUTION_SCALE as f64).floor() as u32).max(64);
+        let min_init_h = ((vh_u32 as f64 * MIN_RESOLUTION_SCALE as f64).floor() as u32).max(64);
+
+        let mut renderer = WebGpuRenderer::new(canvas.clone(), min_init_w, min_init_h).await?;
+
+        // Compute max allowed resolution scale from VRAM budget and load with VRAM-based scale.
+        let vram_bytes = renderer.vram_budget_bytes();
+        let (max_scale, below_min) = state.update_max_resolution_scale(vram_bytes, vw_u32, vh_u32);
+        if below_min {
+            warn_if_below_min_vram(
+                vram_bytes,
+                vw_u32,
+                vh_u32,
+                state.fov_deg,
+                state.horizontal_fov,
+            );
+        }
+        state.set_resolution_scale(max_scale);
+
+        let init_w = ((vw_u32 as f64 * state.resolution_scale as f64).floor() as u32).max(64);
+        let init_h = ((vh_u32 as f64 * state.resolution_scale as f64).floor() as u32).max(64);
+        renderer.resize(&canvas, init_w, init_h);
+
+        let el_res_slider = doc
+            .get_element_by_id("res-slider")
+            .and_then(|e| e.dyn_into::<web_sys::HtmlInputElement>().ok());
 
         // Initialize HUD input values from state
-        if let Some(el) = doc
-            .get_element_by_id("res-slider")
-            .and_then(|e| e.dyn_into::<web_sys::HtmlInputElement>().ok())
-        {
+        if let Some(el) = &el_res_slider {
+            el.set_max(&format!("{:.2}", state.max_resolution_scale));
             el.set_value(&format!("{:.2}", state.resolution_scale));
         }
         if let Some(el) = doc
@@ -502,8 +581,11 @@ mod wasm_app {
             el_levels: doc.get_element_by_id("hud-levels"),
             el_atlas: doc.get_element_by_id("hud-atlas"),
             el_res_label: doc.get_element_by_id("hud-res-label"),
+            el_res_slider,
             el_fov_label: doc.get_element_by_id("hud-fov-label"),
             el_noclip: doc.get_element_by_id("hud-noclip"),
+            last_viewport_w: vw_u32,
+            last_viewport_h: vh_u32,
             #[cfg(feature = "debug_vis")]
             debug: DebugState::new(),
             #[cfg(feature = "debug_vis")]
@@ -699,6 +781,22 @@ mod wasm_app {
             cb.forget();
         }
 
+        // --- Window Resize (recompute max resolution scale from VRAM) ---
+        {
+            let app_c = Rc::clone(&app);
+            let cb = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
+                let mut a = app_c.borrow_mut();
+                let (vw, vh) = App::viewport_size();
+                a.sync_resolution_limits(vw, vh, false);
+                a.sync_canvas_size();
+                a.update_hud();
+            });
+            window
+                .add_event_listener_with_callback("resize", cb.as_ref().unchecked_ref())
+                .map_err(|_| "Failed to bind resize")?;
+            cb.forget();
+        }
+
         // --- HUD Controls (Spec §7.1 & §7.2) ---
         if let Some(slider) = doc
             .get_element_by_id("res-slider")
@@ -710,6 +808,7 @@ mod wasm_app {
                 if let Ok(v) = slider_c.value().parse::<f32>() {
                     let mut a = app_c.borrow_mut();
                     a.state.set_resolution_scale(v);
+                    slider_c.set_value(&format!("{:.2}", a.state.resolution_scale));
                     a.sync_canvas_size();
                     a.update_hud();
                 }
@@ -730,6 +829,9 @@ mod wasm_app {
                 if let Ok(v) = slider_c.value().parse::<f32>() {
                     let mut a = app_c.borrow_mut();
                     a.state.set_fov_deg(v);
+                    let (vw, vh) = App::viewport_size();
+                    a.sync_resolution_limits(vw, vh, false);
+                    a.sync_canvas_size();
                     a.update_hud();
                 }
             });

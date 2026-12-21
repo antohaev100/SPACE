@@ -1775,6 +1775,7 @@ mod gpu {
     struct BenchAnalyzeParamsGpu {
         width: u32,
         height: u32,
+        adapter_max_buffer_size: u64,
         has_prev: u32,
         check_normals: u32,
     }
@@ -1830,6 +1831,7 @@ mod gpu {
         queue: wgpu::Queue,
         width: u32,
         height: u32,
+        adapter_max_buffer_size: u64,
 
         // Buffers
         frame_buf: wgpu::Buffer,
@@ -1976,6 +1978,7 @@ mod gpu {
             let req_features = wgpu::Features::empty();
 
             let adapter_limits = adapter.limits();
+            let adapter_max_buffer_size = adapter_limits.max_buffer_size;
             let mut required_limits =
                 wgpu::Limits::defaults().using_resolution(adapter_limits.clone());
             // Dawn allocates a staging buffer matching the 3D brick atlas (1.5 GiB for 512x512x1536 rgba8snorm)
@@ -2021,7 +2024,7 @@ mod gpu {
             };
             surface.configure(&device, &config);
 
-            Self::init_common(device, queue, format, req_features, width, height, surface, config)
+            Self::init_common(device, queue, format, req_features, width, height, adapter_max_buffer_size, surface, config)
         }
 
         #[cfg(not(target_arch = "wasm32"))]
@@ -2058,6 +2061,7 @@ mod gpu {
             let req_features = wgpu::Features::empty();
 
             let adapter_limits = adapter.limits();
+            let adapter_max_buffer_size = adapter_limits.max_buffer_size;
             let mut required_limits =
                 wgpu::Limits::defaults().using_resolution(adapter_limits.clone());
             required_limits.max_buffer_size = required_limits
@@ -2110,6 +2114,7 @@ mod gpu {
                 req_features,
                 width,
                 height,
+                adapter_max_buffer_size,
                 headless_tex,
                 headless_view,
                 headless_readback_buf,
@@ -2127,6 +2132,7 @@ mod gpu {
             #[allow(unused_variables)] req_features: wgpu::Features,
             width: u32,
             height: u32,
+            adapter_max_buffer_size: u64,
             #[cfg(target_arch = "wasm32")] surface: wgpu::Surface<'static>,
             #[cfg(target_arch = "wasm32")] config: wgpu::SurfaceConfiguration,
             #[cfg(not(target_arch = "wasm32"))] headless_tex: wgpu::Texture,
@@ -3467,6 +3473,7 @@ mod gpu {
                 queue,
                 width,
                 height,
+                adapter_max_buffer_size,
                 raymarch_ablation_mask: 0,
                 frame_buf,
                 star_buf,
@@ -3791,6 +3798,10 @@ mod gpu {
 
         pub fn dimensions(&self) -> (u32, u32) {
             (self.width, self.height)
+        }
+
+        pub fn vram_budget_bytes(&self) -> u64 {
+            self.adapter_max_buffer_size
         }
 
         #[cfg(not(target_arch = "wasm32"))]
