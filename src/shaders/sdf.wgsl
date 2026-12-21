@@ -727,15 +727,13 @@ fn evaluate_body_props_ex(
     if (is_coastal_marsh && voxel_spacing < 6.5 && base_sdf > -0.6 && base_sdf < 10.0) {
         // Grouped randomness: 64 m coastal cove cluster modulates density smoothly (dense coves -> lone pioneers)
         let cove_n = value_noise_pow2_ge1(body.cam_cell_1m.xyz, body.cam_frac_1m.xyz + p, 6u, 1.0 / 64.0, seed + 3109u);
-        let w_shore = smoothstep(-0.30, 0.25, sea_alt) * smoothstep(6.2, 4.4, sea_alt);
-        if (cove_n > -0.45 && w_shore > 0.005) {
+        if (cove_n > -0.35) {
             // Precision-safe 16 m cell grid (2^4 = 16 m)
             let mpc = prop_cell_2d_ge1(cam_uv, frac_uv, 4u, 16.0, 0.0625);
-            let m_edge = smoothstep(7.9, 6.0, max(abs(mpc.duv.x), abs(mpc.duv.y)));
-            if (m_edge > 0.001) {
+            if (max(abs(mpc.duv.x), abs(mpc.duv.y)) < 7.6) {
                 // Deterministic parent seed inherited by EVERY LOD tier (Tier 1..4)
                 let mh = hash2(mpc.id.x, mpc.id.y, seed + 3137u);
-                let m_thresh = 0.62 - 0.30 * clamp(cove_n, -0.5, 0.8);
+                let m_thresh = 0.62 - 0.25 * clamp(cove_n, -0.4, 0.8);
                 if (mh > m_thresh) {
                     let size_m = clamp((mh - m_thresh) / max(1.0 - m_thresh, 0.05), 0.0, 1.0);
                     let jx = (hash2(mpc.id.x, mpc.id.y, seed + 3163u) - 0.5) * 4.4;
@@ -745,16 +743,15 @@ fn evaluate_body_props_ex(
                     let mp = vec3<f32>(lx, base_sdf, lz);
 
                     let w_stand = nyquist_weight(3.2, voxel_spacing);
-                    let m_blend = w_stand * m_edge * w_shore;
                     let w_roots = nyquist_weight(0.32, voxel_spacing);   // Tier 2: arched prop-root legs (~0.16 m radius)
                     let w_carve = nyquist_weight(0.36, voxel_spacing);   // Tier 3: porous sunlit crown cutouts
                     let w_shell = nyquist_weight(0.055, voxel_spacing);  // Tier 4: ant-scale tide-line shells on roots
 
-                    let trunk_h = (3.6 + size_m * 2.1) * w_stand;
-                    let crown_r = (2.2 + size_m * 1.2) * w_stand;
+                    let trunk_h = (3.4 + size_m * 1.9) * w_stand;
+                    let crown_r = (2.1 + size_m * 1.1) * w_stand;
                     let lean = vec2<f32>(
-                        (hash2(mpc.id.x, mpc.id.y, seed + 3191u) - 0.5) * 1.25,
-                        (hash2(mpc.id.x, mpc.id.y, seed + 3203u) - 0.5) * 1.25,
+                        (hash2(mpc.id.x, mpc.id.y, seed + 3191u) - 0.5) * 1.15,
+                        (hash2(mpc.id.x, mpc.id.y, seed + 3203u) - 0.5) * 1.15,
                     );
                     let env_c = vec3<f32>(lean.x * 0.5, trunk_h + crown_r * 0.35, lean.y * 0.5);
                     let eq = mp - env_c;
@@ -762,13 +759,10 @@ fn evaluate_body_props_ex(
                     let d_env = (length(vec3<f32>(eq.x, eq.y * 1.45, eq.z)) - crown_r * 1.35) * 0.78;
 
                     if (w_roots <= 0.005) {
-                        let d_bl = mix(d, smin_poly(d, d_env, 0.28 * w_stand), m_blend);
-                        if (d_bl < d) {
-                            d = d_bl;
-                            if (d_env <= base_sdf + 0.08) {
-                                prop_id = 20.0; // Mangrove foliage canopy
-                                prop_var = size_m;
-                            }
+                        if (d_env < d) {
+                            d = d_env;
+                            prop_id = 20.0; // Mangrove foliage canopy
+                            prop_var = size_m;
                         }
                     } else {
                         // Tier 2+: Elevated central trunk starting at prop-root junction (y = 1.40 m)
@@ -799,24 +793,11 @@ fn evaluate_body_props_ex(
                             let l_off = vec3<f32>(cos(lang) * crown_r * 0.55, 0.35 + 0.32 * (fl % 2.0), sin(lang) * crown_r * 0.55);
                             let l_rad = crown_r * (0.72 + 0.14 * (fl % 2.0));
                             let lr = mp - (trunk_top + l_off);
-                            // Attenuate carving cleanly with w_carve so bricks never Swiss-cheese
                             let carve = select(0.0, leaf_cluster_carve(lr * 1.2, mh + fl * 1.9) * (0.30 * l_rad) * w_carve, w_carve > 0.01);
                             let d_lobe = (length(vec3<f32>(lr.x, lr.y * 1.45, lr.z)) - l_rad + carve) * 0.64;
                             d_canopy = smin_poly(d_canopy, d_lobe, 0.24 * w_stand);
                         }
                         d_canopy = mix(d_env, d_canopy, w_roots);
-
-                        // Companion leaning sapling (kept strictly inside 16 m cell border)
-                        if (mh > 0.72) {
-                            let s_ang = base_ang + 2.3;
-                            let s_off = vec3<f32>(cos(s_ang) * 1.85, 0.0, sin(s_ang) * 1.85);
-                            let sp = mp - s_off;
-                            let s_top = vec3<f32>(cos(s_ang) * 0.35, 2.3 + size_m * 0.85, sin(s_ang) * 0.35);
-                            let d_sap_w = sd_taper_capsule(sp, vec3<f32>(0.0, -0.35, 0.0), s_top, 0.11 * w_roots, 0.06 * w_roots) * 0.80;
-                            let d_sap_c = (length(vec3<f32>(sp.x - s_top.x, (sp.y - s_top.y) * 1.35, sp.z - s_top.z)) - 0.95 * w_stand) * 0.72;
-                            d_wood = smin_poly(d_wood, d_sap_w, 0.06 * w_roots);
-                            d_canopy = smin_poly(d_canopy, d_sap_c, 0.14 * w_stand);
-                        }
 
                         // Tier 4: Ant-scale tide-line oyster/barnacle nodules clustered on lower prop roots (y < 0.75 m)
                         var is_shell = false;
@@ -828,21 +809,15 @@ fn evaluate_body_props_ex(
                             }
                         }
 
-                        let dt_w = mix(d, smin_poly(d, d_wood, 0.12 * w_stand), m_blend * w_roots);
-                        if (dt_w < d) {
-                            d = dt_w;
-                            if (d_wood <= base_sdf + 0.05 && d_wood <= d_canopy) {
-                                prop_id = select(19.0, 21.0, is_shell); // 19: Mangrove wood, 21: Tide-line oyster shell
-                                prop_var = size_m;
-                            }
+                        if (d_wood < d) {
+                            d = d_wood;
+                            prop_id = select(19.0, 21.0, is_shell); // 19: Mangrove wood, 21: Tide-line oyster shell
+                            prop_var = size_m;
                         }
-                        let dc_m = mix(d, smin_poly(d, d_canopy, 0.16 * w_stand), m_blend);
-                        if (dc_m < d) {
-                            d = dc_m;
-                            if (d_canopy <= base_sdf + 0.05 && d_canopy < d_wood) {
-                                prop_id = 20.0; // Mangrove canopy
-                                prop_var = size_m;
-                            }
+                        if (d_canopy < d) {
+                            d = d_canopy;
+                            prop_id = 20.0; // Mangrove canopy
+                            prop_var = size_m;
                         }
                     }
                 }
