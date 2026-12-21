@@ -10,12 +10,10 @@
 @group(0) @binding(6) var brick_atlas: texture_3d<f32>;
 @group(0) @binding(7) var brick_sampler: sampler;
 @group(0) @binding(8) var prepass_tex: texture_2d<f32>;
-@group(0) @binding(9) var<storage, read> materials: array<MaterialPbr>;
 @group(0) @binding(10) var<storage, read> sub_pages: array<u32>;
-@group(0) @binding(11) var<storage, read_write> demand_buf: array<atomic<u32>>;
 
 const MAX_TAIL_RAYS: u32 = 1048576u; // 1M compacted tail rays (64 MB VRAM)
-const FAST_PASS_COST_CAP: u32 = 180u; // Fast Pass 1 finishes ~80% of screen in registers; compacts true grazing tail
+const FAST_PASS_COST_CAP: u32 = 128u; // Wavefront Pass 1 cap: finishes fast pixels quickly, compacts grazing tail
 
 struct TailRayState {
     px_masks: vec4<u32>,  // x = (py << 16) | px, y = skip_mask_planets, z = skip_mask_moons, w = (attempt << 24) | (best_kind << 16) | best_idx
@@ -24,9 +22,13 @@ struct TailRayState {
     min_hit: vec4<u32>,   // x = min_brick_idx, y = min_level, z = hit_star_idx, w = packed min_local_frac
 };
 
-@group(1) @binding(0) var hdr_out: texture_storage_2d<rgba16float, write>;
+// Group 1 bindings: march pipelines bind (0,1,2,3) [total 8 storage bufs]; shade binds (0,4,5) [total 6 storage bufs].
+@group(1) @binding(0) var<storage, read_write> gbuf: array<vec4<u32>>;
 @group(1) @binding(1) var<storage, read_write> tail_queue: array<TailRayState>;
 @group(1) @binding(2) var<storage, read_write> tail_state: array<atomic<u32>>;
+@group(1) @binding(3) var<storage, read_write> demand_buf: array<atomic<u32>>;
+@group(1) @binding(4) var hdr_out: texture_storage_2d<rgba16float, write>;
+@group(1) @binding(5) var<storage, read> materials: array<MaterialPbr>;
 
 fn pack_local_frac(v: vec3<f32>) -> u32 {
     let q = vec3<u32>(clamp(v, vec3<f32>(0.0), vec3<f32>(1.0)) * 1023.0 + 0.5);
@@ -2604,18 +2606,50 @@ fn pick_nearest_body(
     return vec4<f32>(f32(best_kind), f32(best_idx), t_enter, t_exit);
 }
 
+fn pack_gbuf_hit(
+    hit_surface: bool,
+    t_hit: f32,
+    hit_brick_idx: u32,
+    hit_level: u32,
+    hit_local_frac: vec3<f32>,
+    target_kind: u32,
+    target_idx: u32,
+    nearest_star_t: f32,
+    hit_star_idx: u32,
+) -> vec4<u32> {
+    if (hit_star_idx != 0xFFFFFFFFu && (!hit_surface || nearest_star_t < t_hit)) {
+        return vec4<u32>(
+            bitcast<u32>(nearest_star_t),
+            0xFFFFFFFFu,
+            (3u << 24u) | ((hit_star_idx & 0xFFu) << 16u),
+            0u,
+        );
+    }
+    if (hit_surface) {
+        let meta = ((target_kind & 0xFFu) << 24u)
+            | ((target_idx & 0xFFu) << 16u)
+            | (hit_level & 0xFFu);
+        return vec4<u32>(
+            bitcast<u32>(t_hit),
+            hit_brick_idx,
+            meta,
+            pack_local_frac(hit_local_frac),
+        );
+    }
+    return vec4<u32>(0u, 0xFFFFFFFFu, 0u, 0u);
+}
+
 var<workgroup> wg_tail_cnt: atomic<u32>;
 var<workgroup> wg_base_slot: u32;
 
-/// Pass 1 (Fast Primary Compute Raymarch): finishes ~80% of screen pixels within FAST_PASS_COST_CAP
-/// in registers, and compacts unfinished grazing/foliage tail rays CONTIGUOUSLY per 8x8 tile into
-/// tail_queue (64x fewer global atomics + preserving 2D L1 brick/shadow cache coherence in Pass 2!).
+/// Pass 1 (Wavefront Primary Traversal): ZERO shading code -> low register count & high SM occupancy!
+/// Finishes fast rays directly to gbuf and compacts unfinished grazing tail rays contiguously per 8x8 tile.
 @compute @workgroup_size(8, 8, 1)
 fn cs_raymarch_primary(
     @builtin(global_invocation_id) gid: vec3<u32>,
     @builtin(local_invocation_index) lid: u32,
 ) {
-    let dims = textureDimensions(hdr_out);
+    let dims = frame.occupancy.zw;
     let in_bounds = gid.x < dims.x && gid.y < dims.y;
 
     let pixel_angle = frame.pixel_angle_res_time.x;
@@ -2625,7 +2659,6 @@ fn cs_raymarch_primary(
     let cost_cap = select(720u, 240u, (ablation & 128u) != 0u);
     let fast_cap = min(FAST_PASS_COST_CAP, cost_cap);
 
-    var rd = frame.cam_fwd_player_scale.xyz;
     var nearest_star_t: f32 = 1e30;
     var hit_star_idx: u32 = 0xFFFFFFFFu;
     var hit_surface = false;
@@ -2644,7 +2677,7 @@ fn cs_raymarch_primary(
         let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
         let tan_half_fov = frame.cam_right_tan_half_fov.w;
         let aspect = frame.cam_up_aspect.w;
-        rd = normalize(
+        let rd = normalize(
             frame.cam_fwd_player_scale.xyz
             + frame.cam_right_tan_half_fov.xyz * (ndc.x * aspect * tan_half_fov)
             + frame.cam_up_aspect.xyz * (ndc.y * tan_half_fov)
@@ -2739,7 +2772,6 @@ fn cs_raymarch_primary(
                     vec4<f32>(res.min_t, res.min_eps, t_enter, f32(res.cost)),
                     vec4<u32>(res.min_brick_idx, res.min_level, hit_star_idx, pack_local_frac(res.min_local_frac)),
                 );
-                // Safe fallback if queue ever overflows: keep closest surface approach
                 if (res.min_d < res.min_eps * 2.5) {
                     hit_surface = true;
                     t_hit = res.min_t;
@@ -2798,10 +2830,7 @@ fn cs_raymarch_primary(
         }
     }
 
-    let hdr_col = shade_ray_result(
-        rd,
-        pixel_angle,
-        ablation,
+    gbuf[gid.y * dims.x + gid.x] = pack_gbuf_hit(
         hit_surface,
         t_hit,
         hit_brick_idx,
@@ -2812,11 +2841,10 @@ fn cs_raymarch_primary(
         nearest_star_t,
         hit_star_idx,
     );
-    textureStore(hdr_out, vec2<i32>(gid.xy), hdr_col);
 }
 
-/// Pass 2 (Compacted Tail Compute Raymarch): resumes ONLY unfinished tail rays packed 100% densely
-/// into warps so slow grazing/foliage rays never stall finished neighbor pixels!
+/// Pass 2 (Wavefront Compacted Tail Traversal): ZERO shading code -> maximum SM occupancy!
+/// Resumes ONLY tile-coherent unfinished grazing tail rays and writes their final hit to gbuf.
 @compute @workgroup_size(64, 1, 1)
 fn cs_raymarch_tail(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.x;
@@ -2827,7 +2855,7 @@ fn cs_raymarch_tail(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let st = tail_queue[idx];
     let px = vec2<u32>(st.px_masks.x & 0xFFFFu, st.px_masks.x >> 16u);
-    let dims = textureDimensions(hdr_out);
+    let dims = frame.occupancy.zw;
     if (px.x >= dims.x || px.y >= dims.y) {
         return;
     }
@@ -2864,7 +2892,6 @@ fn cs_raymarch_tail(@builtin(global_invocation_id) gid: vec3<u32>) {
     var target_kind: u32 = 0u;
     var target_idx: u32 = 0u;
 
-    // Resume exact in-progress body from Pass 1
     let res0 = march_body_segment(
         rd,
         pixel_angle,
@@ -2896,7 +2923,6 @@ fn cs_raymarch_tail(@builtin(global_invocation_id) gid: vec3<u32>) {
         target_kind = cur_kind;
         target_idx = cur_idx;
     } else {
-        // Continue any remaining background bodies along this ray
         for (var attempt: u32 = attempt_start + 1u; attempt < 3u; attempt = attempt + 1u) {
             let pick = pick_nearest_body(rd, pixel_angle, nearest_star_t, skip_mask_planets, skip_mask_moons);
             let best_kind = u32(pick.x + 0.5);
@@ -2949,10 +2975,7 @@ fn cs_raymarch_tail(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    let hdr_col = shade_ray_result(
-        rd,
-        pixel_angle,
-        ablation,
+    gbuf[px.y * dims.x + px.x] = pack_gbuf_hit(
         hit_surface,
         t_hit,
         hit_brick_idx,
@@ -2963,5 +2986,66 @@ fn cs_raymarch_tail(@builtin(global_invocation_id) gid: vec3<u32>) {
         nearest_star_t,
         hit_star_idx,
     );
-    textureStore(hdr_out, vec2<i32>(px), hdr_col);
+}
+
+/// Pass 3 (Screen-Coherent Deferred Shading): shades ALL pixels (fast + compacted tail) in 8x8
+/// screen-space tiles so normals, shadows, AO, PBR, and atmosphere achieve 100% L1 cache coherence!
+@compute @workgroup_size(8, 8, 1)
+fn cs_raymarch_shade(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let dims = textureDimensions(hdr_out);
+    if (gid.x >= dims.x || gid.y >= dims.y) {
+        return;
+    }
+
+    let uv = (vec2<f32>(gid.xy) + vec2<f32>(0.5)) / vec2<f32>(dims);
+    let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    let tan_half_fov = frame.cam_right_tan_half_fov.w;
+    let aspect = frame.cam_up_aspect.w;
+    let rd = normalize(
+        frame.cam_fwd_player_scale.xyz
+        + frame.cam_right_tan_half_fov.xyz * (ndc.x * aspect * tan_half_fov)
+        + frame.cam_up_aspect.xyz * (ndc.y * tan_half_fov)
+    );
+
+    let g = gbuf[gid.y * dims.x + gid.x];
+    let kind = (g.z >> 24u) & 0xFFu;
+
+    var hit_surface = false;
+    var t_hit: f32 = 1e30;
+    var hit_brick_idx: u32 = 0xFFFFFFFFu;
+    var hit_level: u32 = CLIPMAP_LEVELS;
+    var hit_local_frac = vec3<f32>(0.5);
+    var target_kind: u32 = 0u;
+    var target_idx: u32 = 0u;
+    var nearest_star_t: f32 = 1e30;
+    var hit_star_idx: u32 = 0xFFFFFFFFu;
+
+    if (kind == 3u) {
+        nearest_star_t = bitcast<f32>(g.x);
+        hit_star_idx = (g.z >> 16u) & 0xFFu;
+    } else if (kind == 1u || kind == 2u) {
+        hit_surface = true;
+        t_hit = bitcast<f32>(g.x);
+        hit_brick_idx = g.y;
+        target_kind = kind;
+        target_idx = (g.z >> 16u) & 0xFFu;
+        hit_level = g.z & 0xFFu;
+        hit_local_frac = unpack_local_frac(g.w);
+    }
+
+    let hdr_col = shade_ray_result(
+        rd,
+        frame.pixel_angle_res_time.x,
+        frame.counts.w,
+        hit_surface,
+        t_hit,
+        hit_brick_idx,
+        hit_level,
+        hit_local_frac,
+        target_kind,
+        target_idx,
+        nearest_star_t,
+        hit_star_idx,
+    );
+    textureStore(hdr_out, vec2<i32>(gid.xy), hdr_col);
 }
