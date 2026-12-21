@@ -655,21 +655,19 @@ fn leaf_cluster_carve(p: vec3<f32>, phase: f32) -> f32 {
     return g1 * 0.22 + g2 * 0.09;
 }
 
-/// Precision-safe 2D hexagonal column height & edge distance (returns vec2(stepped_height_0_1, edge_dist_m))
-fn hex_basalt_column(u: f32, v: f32, cell_m: f32, seed: u32) -> vec2<f32> {
-    let hp = vec2<f32>(u, v) / cell_m;
-    let s = vec2<f32>(1.0, 1.7320508);
-    let h = s * 0.5;
-    let a = hp - s * floor(hp / s + 0.5);
-    let b = (hp - h) - s * floor((hp - h) / s + 0.5);
-    let use_a = dot(a, a) < dot(b, b);
-    let gv = select(b, a, use_a);
-    let id_f = floor((hp - gv) * 2.0 + 0.5);
-    let col_h = hash2(i32(id_f.x), i32(id_f.y), seed);
-    let ax = abs(gv.x);
-    let ay = abs(gv.y);
-    let hex_d = max(dot(vec2<f32>(ax, ay), normalize(s)), ax);
-    return vec2<f32>(col_h, (0.5 - hex_d) * cell_m);
+/// Exact Euclidean SDF for a vertical regular hexagonal organ-pipe basalt column (y from -0.45 to top_h).
+/// Flat-top inradius `r` with slight edge chamfer for natural volcanic cleavage (Lipschitz = 1.0, fixes PG-009).
+fn sd_hex_prism_y(p: vec3<f32>, r: f32, top_h: f32) -> f32 {
+    let k = vec3<f32>(-0.8660254, 0.5, 0.57735027);
+    var q = abs(vec2<f32>(p.x, p.z));
+    q = q - 2.0 * min(dot(k.xy, q), 0.0) * k.xy;
+    q = q - vec2<f32>(clamp(q.x, -k.z * r, k.z * r), r);
+    let d_xz = length(q) * sign(q.y);
+    let mid_y = (top_h - 0.45) * 0.5;
+    let half_y = (top_h + 0.45) * 0.5;
+    let d_y = abs(p.y - mid_y) - half_y;
+    let w = vec2<f32>(d_xz, d_y);
+    return min(max(w.x, w.y), 0.0) + length(max(w, vec2<f32>(0.0))) - 0.035;
 }
 
 /// Evaluates all 100% procedural hierarchical SDF prop layers (Layers 12..20 + multi-species realistic trees):
@@ -852,11 +850,10 @@ fn evaluate_body_props_ex(
     }
 
     // --- Layer 12e: Columnar Basalt Sea Cliffs & Hexagonal Organ-Pipe Outcrops ---
-    // Nested hierarchy: 4 km volcanic province -> 64 m outcrop cluster (at p_proj!) -> 16 m basalt stack -> 1.15 m hex columns.
-    // Smooth radial outcrop mask guarantees organic irregular headlands (never square cells).
+    // True analytical 7-hex-prism SDF (fixes PG-009: exact Lipschitz = 1.0, zero floor() height jump!).
     let is_basalt_zone = (arch == 4u) || (wetness > 0.35 && ground_alt > -1.0 && ground_alt < 18.0 && sea_alt > -1.0 && sea_alt < 26.0 && body.biome_params.z < 0.45);
-    if (is_basalt_zone && voxel_spacing < 4.5 && base_sdf > -0.6 && base_sdf < 6.5) {
-        let w_stack = nyquist_weight(2.8, voxel_spacing);
+    if (is_basalt_zone && voxel_spacing < 4.5 && base_sdf > -0.6 && base_sdf < 6.8) {
+        let w_stack = nyquist_weight(2.6, voxel_spacing);
         if (w_stack > 0.005) {
             let b_prov = value_noise_pow2_ge1(body.cam_cell_1m.xyz, body.cam_frac_1m.xyz + p_proj, 6u, 1.0 / 64.0, seed + 4099u);
             if (b_prov > 0.14) {
@@ -866,29 +863,41 @@ fn evaluate_body_props_ex(
                     let b_jx = (hash2(bpc.id.x, bpc.id.y, seed + 4139u) - 0.5) * 3.0;
                     let b_jy = (hash2(bpc.id.x, bpc.id.y, seed + 4153u) - 0.5) * 3.0;
                     let bl = bpc.duv - vec2<f32>(b_jx, b_jy);
-                    let br = length(bl);
-                    let b_rad = 3.4 + (bh - 0.62) * 5.2;
-                    let outcrop_fade = smoothstep(b_rad, b_rad * 0.42, br);
-                    if (outcrop_fade > 0.005) {
-                        let w_hex = nyquist_weight(0.85, voxel_spacing);
-                        let stack_h = (2.6 + (bh - 0.62) * 5.8) * w_stack;
-                        let h_env = stack_h * outcrop_fade;
-                        var col_h = h_env;
+                    if (length(bl) < 5.8) {
+                        let w_hex = nyquist_weight(0.75, voxel_spacing);
+                        let stack_h = (2.8 + (bh - 0.62) * 5.5) * w_stack;
+                        let yaw = bh * 6.2831853;
+                        let cy = cos(yaw);
+                        let sy = sin(yaw);
+                        let r_bl = vec2<f32>(bl.x * cy - bl.y * sy, bl.x * sy + bl.y * cy);
+                        let bp = vec3<f32>(r_bl.x, base_sdf, r_bl.y);
+
+                        // Tier 1 Volume-Preserving Pedestal Envelope matching the 7-column cluster footprint
+                        let d_env = sd_hex_prism_y(bp, 2.55 * w_stack, stack_h * 0.76);
+                        var d_basalt = d_env;
+
                         if (w_hex > 0.01) {
-                            let hc = hex_basalt_column(bl.x, bl.y, 1.15, seed + 4177u + u32(bpc.id.x * 13 + bpc.id.y * 37));
-                            let q_steps = (floor(hc.x * 5.0) + 1.0) / 5.0;
-                            // Wider bevel + conservative 0.42 Lipschitz factor eliminates red MODE_10_BRICK_ERROR on hex grooves (PG-009)
-                            let bevel = smoothstep(0.0, 0.14, hc.y);
-                            let h_hex = stack_h * (0.45 + 0.55 * q_steps) * bevel * outcrop_fade;
-                            col_h = mix(h_env, h_hex, w_hex);
-                        }
-                        let d_col = (base_sdf - col_h) * 0.42;
-                        if (d_col < d) {
-                            d = d_col;
-                            if (col_h > 0.06) {
-                                prop_id = 22.0; // Columnar volcanic basalt
-                                prop_var = bh;
+                            let col_r = 0.76 * w_stack;
+                            let pack_d = col_r * 2.08; // crisp ~0.06 m fracture seam between packed columns
+                            // Center hero column (tallest organ pipe)
+                            var d_cols = sd_hex_prism_y(bp, col_r * 1.04, stack_h);
+                            // 6 Packed surrounding hexagonal columns at stepped heights
+                            for (var ci: u32 = 0u; ci < 6u; ci = ci + 1u) {
+                                let fc = f32(ci);
+                                let ang = fc * 1.04719755 + 0.52359878;
+                                let c_off = vec2<f32>(cos(ang) * pack_d, sin(ang) * pack_d);
+                                let ch_hash = hash2(bpc.id.x + i32(ci) * 7, bpc.id.y + i32(ci) * 13, seed + 4177u);
+                                let ch_h = stack_h * (0.34 + 0.58 * ch_hash);
+                                let dc = sd_hex_prism_y(bp - vec3<f32>(c_off.x, 0.0, c_off.y), col_r * 0.96, ch_h);
+                                d_cols = min(d_cols, dc);
                             }
+                            d_basalt = mix(d_env, d_cols, w_hex);
+                        }
+
+                        if (d_basalt < d) {
+                            d = d_basalt;
+                            prop_id = 22.0; // Columnar volcanic basalt
+                            prop_var = bh;
                         }
                     }
                 }
