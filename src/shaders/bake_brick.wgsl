@@ -12,7 +12,7 @@ struct BrickJobGpu {
 
 struct SubPageJobGpu {
     page_local_sub: vec4<u32>, // xyz = local macro-page coords (0..63), w = sub_idx
-    meta: vec4<u32>,           // x = level, y = proactive_bake (0 or 1), z = unused, w = unused
+    sub_meta: vec4<u32>,       // x = level, y = proactive_bake (0 or 1), z = unused, w = unused
 };
 
 struct ReclaimTaskGpu {
@@ -488,14 +488,14 @@ fn alloc_demand_bricks(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    let meta = sub_page_meta[sub_idx];
-    if (meta == 0xFFFFFFFFu) {
+    let page_meta = sub_page_meta[sub_idx];
+    if (page_meta == 0xFFFFFFFFu) {
         return;
     }
-    let l = (meta >> 18u) & 63u;
-    let tpx = (meta >> 12u) & 63u;
-    let tpy = (meta >> 6u) & 63u;
-    let tpz = meta & 63u;
+    let l = (page_meta >> 18u) & 63u;
+    let tpx = (page_meta >> 12u) & 63u;
+    let tpy = (page_meta >> 6u) & 63u;
+    let tpz = page_meta & 63u;
     if (l >= CLIPMAP_LEVELS) {
         return;
     }
@@ -572,8 +572,8 @@ fn classify_sub_pages(
     let lpy = job.page_local_sub.y;
     let lpz = job.page_local_sub.z;
     let sub_idx = job.page_local_sub.w;
-    let l = job.meta.x;
-    let proactive_bake = job.meta.y != 0u;
+    let l = job.sub_meta.x;
+    let proactive_bake = job.sub_meta.y != 0u;
 
     if (sub_idx >= MAX_SUB_PAGES || l >= CLIPMAP_LEVELS) {
         return;
