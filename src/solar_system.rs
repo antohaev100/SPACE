@@ -344,6 +344,22 @@ pub struct BodyClimate {
     pub atmo_density: f32,
     /// Outer height of the atmospheric scattering shell above `radius` in meters.
     pub atmo_height_m: f64,
+    /// Planetary cloud cover fraction [0.0..1.0] (swirling orbital decks & sky dome clouds).
+    pub cloud_cover: f32,
+    /// Impact crater density [0.0..1.0] (high on airless/ancient worlds, erased by erosion on wet worlds).
+    pub crater_density: f32,
+    /// Active tectonic/tidal volcanism [0.0..1.0] (calderas, basalt flows, magma fissures, sulfur vents).
+    pub volcanism: f32,
+    /// Planetary ring inner radius in units of body radius (0.0 = no rings).
+    pub ring_inner_r: f32,
+    /// Planetary ring outer radius in units of body radius.
+    pub ring_outer_r: f32,
+    /// Planetary ring optical density [0.0..1.0].
+    pub ring_density: f32,
+    /// Unit normal axis of the planetary ring plane.
+    pub ring_axis: [f32; 3],
+    /// Ring composition tint [0.0 = crystalline water ice, 1.0 = dusty silicate/amber].
+    pub ring_tint_warmth: f32,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -502,54 +518,118 @@ fn compute_conserved_far_tint(palette: &BodyPalette, climate: &BodyClimate) -> R
     lerp_rgb(surf, palette.atmo_color, atmo_tint)
 }
 
-fn roll_planet_archetype(rng: &mut SplitMix64) -> BodyArchetype {
+/// Hierarchical Star -> Planet archetype roll weighted by orbital insolation relative to frost line,
+/// while preserving strong stochastic variety so rare surprise worlds still occur.
+fn roll_planet_archetype_from_star(
+    insolation: f64,
+    rng: &mut SplitMix64,
+) -> BodyArchetype {
     let r = rng.next_f64();
-    if r < 0.48 {
-        BodyArchetype::Habitable // ~48% habitable planets
-    } else if r < 0.62 {
-        BodyArchetype::GasGiant // ~14% banded gas giants
-    } else if r < 0.76 {
-        BodyArchetype::AridDesert
-    } else if r < 0.84 {
-        BodyArchetype::Oceanic
-    } else if r < 0.93 {
-        BodyArchetype::Glacial
+    if insolation > 2.6 {
+        // Hot inner zone: volcanic & scorched deserts dominate, rare hot gas giant or arid-habitable
+        if r < 0.44 {
+            BodyArchetype::RockyVolcanic
+        } else if r < 0.80 {
+            BodyArchetype::AridDesert
+        } else if r < 0.92 {
+            BodyArchetype::GasGiant
+        } else {
+            BodyArchetype::Habitable
+        }
+    } else if insolation >= 0.42 {
+        // Temperate habitable zone: lush terrestrial, oceanic, and steppe/desert worlds thrive
+        if r < 0.46 {
+            BodyArchetype::Habitable
+        } else if r < 0.68 {
+            BodyArchetype::Oceanic
+        } else if r < 0.84 {
+            BodyArchetype::AridDesert
+        } else if r < 0.92 {
+            BodyArchetype::RockyVolcanic
+        } else if r < 0.97 {
+            BodyArchetype::Glacial
+        } else {
+            BodyArchetype::GasGiant
+        }
     } else {
-        BodyArchetype::RockyVolcanic
+        // Outer cold zone beyond frost line: ringed gas giants & glacial ice worlds dominate
+        if r < 0.44 {
+            BodyArchetype::GasGiant
+        } else if r < 0.78 {
+            BodyArchetype::Glacial
+        } else if r < 0.90 {
+            BodyArchetype::RockyVolcanic
+        } else if r < 0.96 {
+            BodyArchetype::AridDesert
+        } else {
+            BodyArchetype::Habitable
+        }
     }
 }
 
-fn roll_moon_archetype(rng: &mut SplitMix64) -> BodyArchetype {
+/// Hierarchical Planet -> Moon archetype roll: gas giants breed tidally heated volcanic & icy moons.
+fn roll_moon_archetype_from_parent(
+    parent_arch: BodyArchetype,
+    insolation: f64,
+    rng: &mut SplitMix64,
+) -> BodyArchetype {
     let r = rng.next_f64();
-    if r < 0.15 {
-        BodyArchetype::Habitable // ~15% rare habitable moons
-    } else if r < 0.52 {
+    if parent_arch == BodyArchetype::GasGiant {
+        if r < 0.42 {
+            BodyArchetype::Glacial // Europa / Enceladus fractured ice moon
+        } else if r < 0.76 {
+            BodyArchetype::RockyVolcanic // Io-like tidally heated volcanic moon
+        } else if r < 0.90 {
+            BodyArchetype::Habitable // Rare lush exomoon warmed by tidal + star flux
+        } else {
+            BodyArchetype::AridDesert
+        }
+    } else if insolation < 0.45 {
+        if r < 0.56 {
+            BodyArchetype::Glacial
+        } else if r < 0.88 {
+            BodyArchetype::RockyVolcanic
+        } else {
+            BodyArchetype::AridDesert
+        }
+    } else if r < 0.16 {
+        BodyArchetype::Habitable
+    } else if r < 0.60 {
         BodyArchetype::RockyVolcanic
     } else if r < 0.78 {
-        BodyArchetype::Glacial
-    } else if r < 0.92 {
         BodyArchetype::AridDesert
+    } else if r < 0.92 {
+        BodyArchetype::Glacial
     } else {
         BodyArchetype::Oceanic
     }
 }
 
-/// Generates probabilistic climate + parent-consistent palette for a planet or moon archetype.
+/// Generates probabilistic climate + physically grounded, non-cartoony linear palette inherited from
+/// parent star insolation/color, body archetype, and moon/planet scale.
+#[allow(clippy::too_many_arguments)]
 fn generate_climate_and_palette(
     archetype: BodyArchetype,
     radius: f64,
     is_moon: bool,
+    insolation: f64,
+    star_color: Rgb,
+    parent_is_gas_giant: bool,
+    force_rings: bool,
     rng: &mut SplitMix64,
 ) -> (BodyClimate, BodyPalette, f32, f32, f64) {
     let height_ratio = match archetype {
         BodyArchetype::Habitable => rng.range(0.0034, 0.0046),
-        BodyArchetype::AridDesert => rng.range(0.0040, 0.0054),
+        BodyArchetype::AridDesert => rng.range(0.0042, 0.0056),
         BodyArchetype::Oceanic => rng.range(0.0028, 0.0040),
         BodyArchetype::Glacial => rng.range(0.0028, 0.0042),
-        BodyArchetype::RockyVolcanic => rng.range(0.0046, 0.0064),
-        BodyArchetype::GasGiant => rng.range(0.0005, 0.0009), // billowing atmospheric cloud deck
+        BodyArchetype::RockyVolcanic => rng.range(0.0048, 0.0066),
+        BodyArchetype::GasGiant => rng.range(0.0005, 0.0009),
     } * if is_moon { 1.25 } else { 1.0 };
     let max_h = radius * height_ratio;
+
+    let cold_bias = (1.0 - insolation.clamp(0.1, 2.5) / 1.4).clamp(-0.35, 0.45) as f32;
+    let heat_bias = ((insolation - 1.0) * 0.25).clamp(-0.30, 0.45) as f32;
 
     let (
         ocean_frac,
@@ -562,79 +642,135 @@ fn generate_climate_and_palette(
         roughness,
         atmo_density,
         atmo_height_ratio,
+        cloud_cover,
+        crater_density,
+        volcanism,
     ) = match archetype {
         BodyArchetype::Habitable => (
-            rng.range(0.36, 0.62) as f32,
+            rng.range(0.38, 0.62) as f32,
             1.0_f32,
-            rng.range(0.12, 0.24) as f32,
-            rng.range(0.75, 1.0) as f32,
-            rng.range(0.68, 0.96) as f32,
-            rng.range(0.18, 0.38) as f32,
-            rng.range(0.34, 0.44) as f32,
-            rng.range(0.58, 0.70) as f32,
-            rng.range(0.85, 1.15) as f32,
-            rng.range(0.040, 0.062),
+            (rng.range(0.12, 0.24) as f32 + cold_bias * 0.20).clamp(0.06, 0.42),
+            rng.range(0.78, 1.0) as f32,
+            rng.range(0.70, 0.96) as f32,
+            (rng.range(0.18, 0.36) as f32 + heat_bias * 0.18).clamp(0.10, 0.50),
+            rng.range(0.32, 0.42) as f32,
+            rng.range(0.62, 0.74) as f32,
+            rng.range(0.88, 1.15) as f32,
+            rng.range(0.040, 0.060),
+            rng.range(0.32, 0.56) as f32,
+            rng.range(0.0, 0.05) as f32,
+            rng.range(0.04, 0.16) as f32,
         ),
-        BodyArchetype::AridDesert => (
-            rng.range(0.14, 0.32) as f32,
-            0.0_f32,
-            rng.range(0.02, 0.10) as f32,
-            rng.range(0.04, 0.14) as f32,
-            rng.range(0.04, 0.14) as f32,
-            rng.range(0.68, 0.96) as f32,
-            rng.range(0.28, 0.38) as f32,
-            rng.range(0.54, 0.68) as f32,
-            if is_moon && rng.next_f64() < 0.55 {
-                0.0_f32
-            } else {
-                rng.range(0.45, 0.80) as f32
-            },
-            rng.range(0.032, 0.052),
-        ),
+        BodyArchetype::AridDesert => {
+            let thin_atmo = is_moon && rng.next_f64() < 0.45;
+            (
+                rng.range(0.14, 0.30) as f32,
+                0.0_f32,
+                (rng.range(0.02, 0.10) as f32 + cold_bias * 0.12).clamp(0.0, 0.24),
+                rng.range(0.04, 0.15) as f32,
+                rng.range(0.04, 0.14) as f32,
+                rng.range(0.70, 0.96) as f32,
+                rng.range(0.28, 0.38) as f32,
+                rng.range(0.60, 0.74) as f32,
+                if thin_atmo {
+                    0.0_f32
+                } else {
+                    rng.range(0.42, 0.76) as f32
+                },
+                rng.range(0.030, 0.050),
+                if thin_atmo {
+                    0.0_f32
+                } else {
+                    rng.range(0.06, 0.18) as f32
+                },
+                if thin_atmo {
+                    rng.range(0.45, 0.75) as f32
+                } else {
+                    rng.range(0.18, 0.42) as f32
+                },
+                rng.range(0.05, 0.22) as f32,
+            )
+        }
         BodyArchetype::Oceanic => (
-            rng.range(0.70, 0.86) as f32,
+            rng.range(0.68, 0.84) as f32,
             1.0_f32,
-            rng.range(0.10, 0.28) as f32,
-            rng.range(0.45, 0.80) as f32,
-            rng.range(0.45, 0.82) as f32,
-            rng.range(0.25, 0.48) as f32,
-            rng.range(0.38, 0.48) as f32,
-            rng.range(0.46, 0.60) as f32,
+            (rng.range(0.10, 0.26) as f32 + cold_bias * 0.18).clamp(0.06, 0.40),
+            rng.range(0.50, 0.85) as f32,
+            rng.range(0.50, 0.84) as f32,
+            rng.range(0.24, 0.44) as f32,
+            rng.range(0.36, 0.46) as f32,
+            rng.range(0.50, 0.64) as f32,
             rng.range(0.95, 1.25) as f32,
-            rng.range(0.045, 0.068),
+            rng.range(0.044, 0.065),
+            rng.range(0.42, 0.66) as f32,
+            rng.range(0.0, 0.03) as f32,
+            rng.range(0.08, 0.24) as f32,
         ),
         BodyArchetype::Glacial => (
-            rng.range(0.38, 0.72) as f32,
+            rng.range(0.38, 0.70) as f32,
             0.35_f32,
-            rng.range(0.72, 0.95) as f32,
-            rng.range(0.0, 0.08) as f32,
+            rng.range(0.74, 0.96) as f32,
             rng.range(0.0, 0.06) as f32,
-            rng.range(0.12, 0.30) as f32,
-            rng.range(0.54, 0.68) as f32,
-            rng.range(0.42, 0.58) as f32,
+            rng.range(0.0, 0.05) as f32,
+            rng.range(0.12, 0.28) as f32,
+            rng.range(0.52, 0.66) as f32,
+            rng.range(0.44, 0.60) as f32,
             if is_moon {
-                rng.range(0.15, 0.38) as f32
+                rng.range(0.14, 0.36) as f32
             } else {
                 rng.range(0.45, 0.78) as f32
             },
             rng.range(0.030, 0.050),
-        ),
-        BodyArchetype::RockyVolcanic => (
-            rng.range(0.08, 0.28) as f32,
-            0.0_f32,
-            rng.range(0.0, 0.08) as f32,
-            0.0_f32,
-            0.0_f32,
-            rng.range(0.10, 0.28) as f32,
-            rng.range(0.22, 0.36) as f32,
-            rng.range(0.70, 0.86) as f32,
-            if is_moon || rng.next_f64() < 0.65 {
-                0.0_f32 // crisp airless vacuum
+            if is_moon {
+                rng.range(0.04, 0.16) as f32
             } else {
-                rng.range(0.25, 0.52) as f32 // thin volcanic haze
+                rng.range(0.18, 0.38) as f32
             },
-            rng.range(0.022, 0.038),
+            if parent_is_gas_giant {
+                rng.range(0.25, 0.50) as f32 // resurfaced icy crust like Europa
+            } else {
+                rng.range(0.40, 0.72) as f32
+            },
+            if parent_is_gas_giant {
+                rng.range(0.25, 0.55) as f32 // cryovolcanic plumes/ridges
+            } else {
+                rng.range(0.02, 0.12) as f32
+            },
         ),
+        BodyArchetype::RockyVolcanic => {
+            let hot_volc = parent_is_gas_giant || (!is_moon && (insolation > 1.8 || rng.next_f64() < 0.55));
+            (
+                rng.range(0.08, 0.26) as f32,
+                0.0_f32,
+                rng.range(0.0, 0.06) as f32,
+                0.0_f32,
+                0.0_f32,
+                rng.range(0.10, 0.25) as f32,
+                rng.range(0.18, 0.32) as f32,
+                rng.range(0.74, 0.90) as f32,
+                if !hot_volc && (is_moon || rng.next_f64() < 0.70) {
+                    0.0_f32 // crisp airless lunar/mercurian vacuum
+                } else {
+                    rng.range(0.24, 0.52) as f32 // volcanic sulfur/ash haze
+                },
+                rng.range(0.022, 0.038),
+                if hot_volc {
+                    rng.range(0.06, 0.20) as f32
+                } else {
+                    0.0_f32
+                },
+                if hot_volc {
+                    rng.range(0.25, 0.55) as f32
+                } else {
+                    rng.range(0.75, 0.98) as f32 // heavily cratered lunar regolith
+                },
+                if hot_volc {
+                    rng.range(0.68, 0.98) as f32 // active calderas, magma & sulfur
+                } else {
+                    rng.range(0.02, 0.16) as f32 // ancient mare basalt only
+                },
+            )
+        }
         BodyArchetype::GasGiant => (
             0.0_f32,
             0.0_f32,
@@ -643,138 +779,197 @@ fn generate_climate_and_palette(
             0.0_f32,
             0.0_f32,
             rng.range(0.42, 0.56) as f32,
-            rng.range(0.68, 0.84) as f32,
-            rng.range(0.75, 1.05) as f32,
+            rng.range(0.72, 0.86) as f32,
+            rng.range(0.78, 1.08) as f32,
             rng.range(0.055, 0.080),
+            1.0_f32,
+            0.0_f32,
+            0.0_f32,
         ),
     };
 
-    // Rich linear-space regional flora palettes (calibrated for 1.75x sun + ACES + sRGB 2.2 so lush greens never wash out!)
+    // Planetary Ring System inheritance: Gas Giants almost always form majestic rings; rare icy/rocky worlds too.
+    let has_rings = force_rings
+        || (!is_moon
+            && ((archetype == BodyArchetype::GasGiant && rng.next_f64() < 0.82)
+                || (archetype == BodyArchetype::Glacial && rng.next_f64() < 0.24)
+                || (archetype == BodyArchetype::AridDesert && rng.next_f64() < 0.08)));
+    let (ring_inner_r, ring_outer_r, ring_density, ring_axis, ring_tint_warmth) = if has_rings {
+        let inner = if force_rings {
+            1.36_f32
+        } else {
+            rng.range(1.30, 1.52) as f32
+        };
+        let outer = if force_rings {
+            2.42_f32
+        } else {
+            inner + rng.range(0.65, 1.25) as f32
+        };
+        let dens = if force_rings {
+            0.88_f32
+        } else {
+            rng.range(0.48, 0.92) as f32
+        };
+        let tilt = if force_rings {
+            0.38_f64 // ~22 deg dramatic Saturn obliquity
+        } else {
+            rng.range(0.14, 0.58)
+        };
+        let az = if force_rings {
+            0.55_f64
+        } else {
+            rng.range(0.0, std::f64::consts::TAU)
+        };
+        let ax = [
+            (tilt.sin() * az.cos()) as f32,
+            tilt.cos() as f32,
+            (tilt.sin() * az.sin()) as f32,
+        ];
+        let warmth = if archetype == BodyArchetype::Glacial {
+            rng.range(0.05, 0.25) as f32
+        } else if archetype == BodyArchetype::AridDesert {
+            rng.range(0.65, 0.95) as f32
+        } else {
+            rng.range(0.28, 0.68) as f32
+        };
+        (inner, outer, dens, ax, warmth)
+    } else {
+        (0.0, 0.0, 0.0, [0.0, 1.0, 0.0], 0.5)
+    };
+
+    // Realistic physically-based linear flora reflectance (real chlorophyll/olive/pine reflectance is 0.025..0.095 linear!)
+    // Subtle spectral inheritance from parent star color keeps worlds connected to their sun.
+    let star_warm = ((star_color[0] - star_color[2]) * 0.5).clamp(-0.15, 0.35);
     let flora_themes: [Rgb; 4] = [
-        [0.045, 0.135, 0.024], // temperate lush meadow green
-        [0.028, 0.098, 0.036], // boreal deep pine emerald
-        [0.095, 0.132, 0.024], // warm olive / golden savanna
-        [0.032, 0.118, 0.072], // alien jade-emerald forest
+        [0.042 + star_warm * 0.03, 0.088, 0.024], // natural temperate olive-emerald meadow/oak
+        [0.026 + star_warm * 0.02, 0.068, 0.030], // deep boreal spruce/pine
+        [0.072 + star_warm * 0.04, 0.084, 0.026], // warm Mediterranean olive / dry steppe
+        [0.030 + star_warm * 0.02, 0.076, 0.042], // misty coastal cedar / cypress
     ];
     let flora_base = flora_themes[(rng.next_u32() as usize) % flora_themes.len()];
 
     let mut palette = match archetype {
         BodyArchetype::Habitable => BodyPalette {
-            ocean: jitter_rgb([0.008, 0.048, 0.145], rng, 0.012),
-            basin: jitter_rgb([0.055, 0.105, 0.095], rng, 0.018),
-            plain: jitter_rgb([0.125, 0.108, 0.068], rng, 0.022),
-            ridge: jitter_rgb([0.165, 0.142, 0.122], rng, 0.022),
-            peak: jitter_rgb([0.46, 0.49, 0.53], rng, 0.025),
-            flora: jitter_rgb(flora_base, rng, 0.014),
-            ice: jitter_rgb([0.52, 0.60, 0.68], rng, 0.025),
-            dune: jitter_rgb([0.31, 0.22, 0.12], rng, 0.025),
-            atmo_color: jitter_rgb([0.22, 0.52, 0.96], rng, 0.05),
+            ocean: jitter_rgb([0.005, 0.028, 0.082], rng, 0.008),
+            basin: jitter_rgb([0.052, 0.062, 0.048], rng, 0.012),
+            plain: jitter_rgb([0.115, 0.096, 0.064], rng, 0.018),
+            ridge: jitter_rgb([0.155, 0.148, 0.138], rng, 0.018), // authentic weathered granite/slate
+            peak: jitter_rgb([0.42, 0.44, 0.47], rng, 0.022),
+            flora: jitter_rgb(flora_base, rng, 0.010),
+            ice: jitter_rgb([0.58, 0.64, 0.70], rng, 0.022),
+            dune: jitter_rgb([0.30, 0.225, 0.135], rng, 0.022), // natural quartz sand
+            atmo_color: jitter_rgb([0.20, 0.48, 0.92], rng, 0.04),
             far_tint: [0.0; 3],
         },
         BodyArchetype::AridDesert => BodyPalette {
-            ocean: jitter_rgb([0.22, 0.14, 0.09], rng, 0.02),
-            basin: jitter_rgb([0.16, 0.08, 0.045], rng, 0.02),
-            plain: jitter_rgb([0.32, 0.16, 0.075], rng, 0.03),
-            ridge: jitter_rgb([0.24, 0.105, 0.055], rng, 0.025),
-            peak: jitter_rgb([0.46, 0.30, 0.19], rng, 0.03),
-            flora: jitter_rgb([0.10, 0.11, 0.045], rng, 0.015),
-            ice: jitter_rgb([0.48, 0.46, 0.44], rng, 0.025),
-            dune: jitter_rgb([0.42, 0.24, 0.11], rng, 0.035),
-            atmo_color: jitter_rgb([0.82, 0.48, 0.26], rng, 0.05),
+            ocean: jitter_rgb([0.18, 0.125, 0.082], rng, 0.018),
+            basin: jitter_rgb([0.14, 0.078, 0.046], rng, 0.018),
+            plain: jitter_rgb([0.27, 0.155, 0.082], rng, 0.025), // Navajo sandstone / terracotta
+            ridge: jitter_rgb([0.20, 0.098, 0.056], rng, 0.022), // iron-oxide canyon cliff
+            peak: jitter_rgb([0.38, 0.26, 0.175], rng, 0.025),
+            flora: jitter_rgb([0.075, 0.082, 0.036], rng, 0.012), // sagebrush / scrub
+            ice: jitter_rgb([0.48, 0.46, 0.44], rng, 0.022),
+            dune: jitter_rgb([0.38, 0.245, 0.125], rng, 0.030), // golden-ochre erg sand
+            atmo_color: jitter_rgb([0.78, 0.50, 0.30], rng, 0.05),
             far_tint: [0.0; 3],
         },
         BodyArchetype::Oceanic => BodyPalette {
-            ocean: jitter_rgb([0.006, 0.062, 0.168], rng, 0.015),
-            basin: jitter_rgb([0.022, 0.135, 0.165], rng, 0.02),
-            plain: jitter_rgb([0.15, 0.14, 0.085], rng, 0.022),
-            ridge: jitter_rgb([0.13, 0.12, 0.115], rng, 0.02),
-            peak: jitter_rgb([0.44, 0.46, 0.49], rng, 0.025),
-            flora: jitter_rgb([0.035, 0.128, 0.038], rng, 0.015),
-            ice: jitter_rgb([0.52, 0.60, 0.68], rng, 0.02),
-            dune: jitter_rgb([0.36, 0.29, 0.18], rng, 0.025),
-            atmo_color: jitter_rgb([0.18, 0.58, 0.96], rng, 0.05),
+            ocean: jitter_rgb([0.004, 0.036, 0.105], rng, 0.010),
+            basin: jitter_rgb([0.018, 0.112, 0.135], rng, 0.016), // coral reef lagoon turquoise
+            plain: jitter_rgb([0.135, 0.122, 0.078], rng, 0.018),
+            ridge: jitter_rgb([0.125, 0.122, 0.118], rng, 0.018), // volcanic basalt islands
+            peak: jitter_rgb([0.40, 0.42, 0.45], rng, 0.022),
+            flora: jitter_rgb([0.032, 0.086, 0.030], rng, 0.012), // tropical island canopy
+            ice: jitter_rgb([0.56, 0.63, 0.70], rng, 0.020),
+            dune: jitter_rgb([0.35, 0.295, 0.205], rng, 0.022), // warm coral beach sand
+            atmo_color: jitter_rgb([0.18, 0.54, 0.94], rng, 0.04),
             far_tint: [0.0; 3],
         },
         BodyArchetype::Glacial => BodyPalette {
-            ocean: jitter_rgb([0.045, 0.115, 0.21], rng, 0.02),
-            basin: jitter_rgb([0.085, 0.165, 0.26], rng, 0.02),
-            plain: jitter_rgb([0.26, 0.36, 0.46], rng, 0.03),
-            ridge: jitter_rgb([0.13, 0.18, 0.24], rng, 0.025),
-            peak: jitter_rgb([0.54, 0.62, 0.70], rng, 0.025),
-            flora: jitter_rgb([0.06, 0.11, 0.09], rng, 0.015),
-            ice: jitter_rgb([0.46, 0.56, 0.66], rng, 0.025),
-            dune: jitter_rgb([0.36, 0.46, 0.56], rng, 0.03),
-            atmo_color: jitter_rgb([0.44, 0.68, 0.94], rng, 0.05),
+            ocean: jitter_rgb([0.028, 0.085, 0.165], rng, 0.016),
+            basin: jitter_rgb([0.065, 0.145, 0.235], rng, 0.018),
+            plain: jitter_rgb([0.32, 0.40, 0.48], rng, 0.025),
+            ridge: jitter_rgb([0.125, 0.155, 0.195], rng, 0.022), // dark exposed glacial slate
+            peak: jitter_rgb([0.58, 0.64, 0.70], rng, 0.025),
+            flora: jitter_rgb([0.055, 0.082, 0.060], rng, 0.012),
+            ice: jitter_rgb([0.48, 0.58, 0.68], rng, 0.025),
+            dune: jitter_rgb([0.40, 0.48, 0.56], rng, 0.025), // wind-scoured snow sastrugi
+            atmo_color: jitter_rgb([0.40, 0.64, 0.92], rng, 0.05),
             far_tint: [0.0; 3],
         },
         BodyArchetype::RockyVolcanic => {
-            let warm_tint = rng.next_f64() < 0.45 && !is_moon;
-            if warm_tint {
+            if volcanism > 0.45 {
+                // Active volcanic basalt + ochre sulfur/tuff world (Io / Mustafar / Iceland-on-steroids)
                 BodyPalette {
-                    ocean: jitter_rgb([0.055, 0.042, 0.040], rng, 0.015),
-                    basin: jitter_rgb([0.085, 0.060, 0.052], rng, 0.018),
-                    plain: jitter_rgb([0.14, 0.10, 0.08], rng, 0.022),
-                    ridge: jitter_rgb([0.23, 0.12, 0.08], rng, 0.025),
-                    peak: jitter_rgb([0.38, 0.20, 0.10], rng, 0.03),
-                    flora: [0.10, 0.09, 0.08],
-                    ice: jitter_rgb([0.38, 0.40, 0.44], rng, 0.025),
-                    dune: jitter_rgb([0.17, 0.12, 0.09], rng, 0.02),
-                    atmo_color: jitter_rgb([0.70, 0.38, 0.22], rng, 0.05),
+                    ocean: jitter_rgb([0.038, 0.034, 0.034], rng, 0.010),
+                    basin: jitter_rgb([0.062, 0.052, 0.048], rng, 0.014),
+                    plain: jitter_rgb([0.105, 0.085, 0.072], rng, 0.018),
+                    ridge: jitter_rgb([0.175, 0.110, 0.075], rng, 0.022),
+                    peak: jitter_rgb([0.30, 0.19, 0.11], rng, 0.025),
+                    flora: [0.09, 0.08, 0.07],
+                    ice: jitter_rgb([0.38, 0.36, 0.24], rng, 0.022), // sulfur/silica vents
+                    dune: jitter_rgb([0.125, 0.102, 0.088], rng, 0.018), // volcanic ash
+                    atmo_color: jitter_rgb([0.66, 0.36, 0.20], rng, 0.05),
                     far_tint: [0.0; 3],
                 }
             } else {
+                // Authentic lunar / Mercury anorthosite highland & dark mare basalt palette
                 BodyPalette {
-                    ocean: jitter_rgb([0.065, 0.070, 0.080], rng, 0.015),
-                    basin: jitter_rgb([0.095, 0.100, 0.110], rng, 0.018),
-                    plain: jitter_rgb([0.18, 0.185, 0.195], rng, 0.025),
-                    ridge: jitter_rgb([0.27, 0.27, 0.29], rng, 0.025),
-                    peak: jitter_rgb([0.42, 0.44, 0.46], rng, 0.025),
-                    flora: [0.14, 0.145, 0.15],
-                    ice: jitter_rgb([0.42, 0.46, 0.52], rng, 0.025),
-                    dune: jitter_rgb([0.20, 0.20, 0.21], rng, 0.025),
-                    atmo_color: jitter_rgb([0.42, 0.48, 0.56], rng, 0.04),
+                    ocean: jitter_rgb([0.062, 0.064, 0.068], rng, 0.012), // dark lunar maria
+                    basin: jitter_rgb([0.088, 0.090, 0.095], rng, 0.014),
+                    plain: jitter_rgb([0.165, 0.166, 0.170], rng, 0.020), // lunar regolith
+                    ridge: jitter_rgb([0.235, 0.234, 0.238], rng, 0.022), // bright crater rims
+                    peak: jitter_rgb([0.34, 0.345, 0.355], rng, 0.022),
+                    flora: [0.14, 0.14, 0.145],
+                    ice: jitter_rgb([0.40, 0.44, 0.50], rng, 0.022),
+                    dune: jitter_rgb([0.185, 0.184, 0.186], rng, 0.020),
+                    atmo_color: jitter_rgb([0.40, 0.46, 0.54], rng, 0.04),
                     far_tint: [0.0; 3],
                 }
             }
         }
         BodyArchetype::GasGiant => {
-            // 3 distinct gas-giant color families: Jovian amber/rust, Neptunian sapphire-teal, Saturnian gold
-            let theme = (rng.next_u32() as usize) % 3;
+            // Realistic Jovian cream/ochre/rust, Saturnian pale gold/amber, or Ice Giant sapphire-cyan
+            let theme = if force_rings {
+                0usize // Iconic warm Saturn/Jupiter amber-cream bands paired with dramatic icy rings
+            } else {
+                (rng.next_u32() as usize) % 3
+            };
             match theme {
                 0 => BodyPalette {
-                    ocean: jitter_rgb([0.22, 0.11, 0.06], rng, 0.025),
-                    basin: jitter_rgb([0.36, 0.14, 0.06], rng, 0.025),
-                    plain: jitter_rgb([0.44, 0.30, 0.18], rng, 0.03),
-                    ridge: jitter_rgb([0.20, 0.12, 0.075], rng, 0.025),
-                    peak: jitter_rgb([0.58, 0.50, 0.36], rng, 0.03),
-                    flora: [0.32, 0.22, 0.14],
-                    ice: jitter_rgb([0.52, 0.50, 0.46], rng, 0.025),
-                    dune: jitter_rgb([0.48, 0.34, 0.20], rng, 0.03),
-                    atmo_color: jitter_rgb([0.74, 0.56, 0.38], rng, 0.05),
+                    ocean: jitter_rgb([0.22, 0.125, 0.072], rng, 0.020),
+                    basin: jitter_rgb([0.34, 0.155, 0.072], rng, 0.022), // Great Red Spot rust
+                    plain: jitter_rgb([0.46, 0.35, 0.22], rng, 0.025),   // Saturnian gold/cream
+                    ridge: jitter_rgb([0.22, 0.145, 0.092], rng, 0.020), // equatorial brown belt
+                    peak: jitter_rgb([0.60, 0.54, 0.42], rng, 0.025),    // high ammonia cloud tops
+                    flora: [0.34, 0.25, 0.16],
+                    ice: jitter_rgb([0.52, 0.50, 0.46], rng, 0.022),
+                    dune: jitter_rgb([0.48, 0.36, 0.22], rng, 0.025),
+                    atmo_color: jitter_rgb([0.74, 0.58, 0.40], rng, 0.04),
                     far_tint: [0.0; 3],
                 },
                 1 => BodyPalette {
-                    ocean: jitter_rgb([0.035, 0.095, 0.28], rng, 0.025),
-                    basin: jitter_rgb([0.06, 0.18, 0.42], rng, 0.025),
-                    plain: jitter_rgb([0.11, 0.28, 0.54], rng, 0.03),
-                    ridge: jitter_rgb([0.045, 0.13, 0.34], rng, 0.025),
-                    peak: jitter_rgb([0.36, 0.56, 0.72], rng, 0.03),
-                    flora: [0.10, 0.24, 0.46],
-                    ice: jitter_rgb([0.36, 0.48, 0.62], rng, 0.025),
-                    dune: jitter_rgb([0.16, 0.34, 0.58], rng, 0.03),
-                    atmo_color: jitter_rgb([0.22, 0.52, 0.94], rng, 0.05),
+                    ocean: jitter_rgb([0.032, 0.088, 0.24], rng, 0.020),
+                    basin: jitter_rgb([0.055, 0.165, 0.38], rng, 0.022),
+                    plain: jitter_rgb([0.115, 0.275, 0.50], rng, 0.025),
+                    ridge: jitter_rgb([0.048, 0.125, 0.30], rng, 0.020),
+                    peak: jitter_rgb([0.38, 0.56, 0.72], rng, 0.025),
+                    flora: [0.10, 0.24, 0.44],
+                    ice: jitter_rgb([0.36, 0.48, 0.62], rng, 0.022),
+                    dune: jitter_rgb([0.16, 0.33, 0.55], rng, 0.025),
+                    atmo_color: jitter_rgb([0.22, 0.50, 0.90], rng, 0.04),
                     far_tint: [0.0; 3],
                 },
                 _ => BodyPalette {
-                    ocean: jitter_rgb([0.12, 0.07, 0.24], rng, 0.025),
-                    basin: jitter_rgb([0.22, 0.11, 0.34], rng, 0.025),
-                    plain: jitter_rgb([0.32, 0.20, 0.42], rng, 0.03),
-                    ridge: jitter_rgb([0.16, 0.09, 0.28], rng, 0.025),
-                    peak: jitter_rgb([0.52, 0.44, 0.62], rng, 0.03),
-                    flora: [0.26, 0.18, 0.36],
-                    ice: jitter_rgb([0.50, 0.48, 0.62], rng, 0.025),
-                    dune: jitter_rgb([0.40, 0.28, 0.50], rng, 0.03),
-                    atmo_color: jitter_rgb([0.46, 0.36, 0.82], rng, 0.05),
+                    ocean: jitter_rgb([0.14, 0.16, 0.22], rng, 0.020),
+                    basin: jitter_rgb([0.28, 0.22, 0.18], rng, 0.022),
+                    plain: jitter_rgb([0.42, 0.37, 0.29], rng, 0.025),
+                    ridge: jitter_rgb([0.20, 0.17, 0.14], rng, 0.020),
+                    peak: jitter_rgb([0.56, 0.52, 0.45], rng, 0.025),
+                    flora: [0.28, 0.24, 0.19],
+                    ice: jitter_rgb([0.50, 0.52, 0.56], rng, 0.022),
+                    dune: jitter_rgb([0.44, 0.36, 0.26], rng, 0.025),
+                    atmo_color: jitter_rgb([0.58, 0.54, 0.46], rng, 0.04),
                     far_tint: [0.0; 3],
                 },
             }
@@ -793,6 +988,14 @@ fn generate_climate_and_palette(
         ocean_level_m,
         atmo_density,
         atmo_height_m: radius * atmo_height_ratio,
+        cloud_cover,
+        crater_density,
+        volcanism,
+        ring_inner_r,
+        ring_outer_r,
+        ring_density,
+        ring_axis,
+        ring_tint_warmth,
     };
     palette.far_tint = compute_conserved_far_tint(&palette, &climate);
 
@@ -884,15 +1087,18 @@ fn generate_sector_system(
     let mut moon_counter = base_moon_id;
 
     for i in 0..planet_count {
-        let archetype = if is_home {
-            home_archetypes[i]
-        } else {
-            roll_planet_archetype(&mut rng)
-        };
         let orbit_dist = if is_home {
             home_orbital_au[i] * rng.range(0.92, 1.08) * AU_METERS
         } else {
             (0.45 * 2.15_f64.powi(i as i32)) * rng.range(0.82, 1.22) * AU_METERS
+        };
+        let orbit_au = (orbit_dist / AU_METERS).max(0.15);
+        // Star -> Planet insolation inheritance (normalized so 1.0 AU around a 1.0 lum sun = 1.0)
+        let insolation = (star.luminosity as f64) / (orbit_au * orbit_au);
+        let archetype = if is_home {
+            home_archetypes[i]
+        } else {
+            roll_planet_archetype_from_star(insolation, &mut rng)
         };
         let angle = (i as f64) * 1.12 + rng.range(-0.28, 0.28);
         let inc = rng.range(-0.045, 0.045);
@@ -912,8 +1118,17 @@ fn generate_sector_system(
         ];
         let position = v3_add(star.position, local_offset);
         let name = PLANET_NAMES[((base_planet_id as usize) + i) % PLANET_NAMES.len()];
-        let (climate, palette, albedo, roughness, max_h) =
-            generate_climate_and_palette(archetype, radius, false, &mut rng);
+        let force_rings = is_home && i == 5;
+        let (climate, palette, albedo, roughness, max_h) = generate_climate_and_palette(
+            archetype,
+            radius,
+            false,
+            insolation,
+            star.color,
+            false,
+            force_rings,
+            &mut rng,
+        );
 
         let pid = base_planet_id + i as u32;
         let planet = PlanetBody {
@@ -934,11 +1149,14 @@ fn generate_sector_system(
 
         let moon_count = if is_home {
             match i {
-                1 => 1, // Rocky moon orbiting flagship habitable planet
+                1 => 1, // Cratered lunar moon orbiting flagship habitable planet
                 3 => 2, // 1 Rocky + 1 Habitable moon orbiting oceanic planet
                 4 => 1, // Glacial moon orbiting glacial planet
+                5 => 2, // Tidally heated volcanic Io-moon + Europa icy moon orbiting ringed gas giant
                 _ => 0,
             }
+        } else if archetype == BodyArchetype::GasGiant {
+            1 + (rng.next_u32() as usize % 3)
         } else {
             let r = rng.next_f64();
             if r < 0.35 {
@@ -955,26 +1173,38 @@ fn generate_sector_system(
                 match (i, m) {
                     (1, 0) => BodyArchetype::RockyVolcanic,
                     (3, 0) => BodyArchetype::RockyVolcanic,
-                    (3, 1) => BodyArchetype::Habitable, // Rare habitable moon for benchmarks & fun
+                    (3, 1) => BodyArchetype::Habitable,
                     (4, 0) => BodyArchetype::Glacial,
-                    _ => roll_moon_archetype(&mut rng),
+                    (5, 0) => BodyArchetype::Glacial,
+                    (5, 1) => BodyArchetype::RockyVolcanic,
+                    _ => roll_moon_archetype_from_parent(archetype, insolation, &mut rng),
                 }
             } else {
-                roll_moon_archetype(&mut rng)
+                roll_moon_archetype_from_parent(archetype, insolation, &mut rng)
             };
             let m_radius = if is_home && i == 1 {
                 rng.range(1350.0, 1750.0) * 1000.0
+            } else if archetype == BodyArchetype::GasGiant {
+                rng.range(1400.0, 2600.0) * 1000.0
             } else {
                 rng.range(850.0, 2300.0) * 1000.0
             };
-            let m_orbit = radius * if is_home && i == 1 { 6.5 } else { 3.6 + m as f64 * 2.4 };
+            let m_orbit = if archetype == BodyArchetype::GasGiant {
+                radius * (3.2 + m as f64 * 1.9) // orbits cleanly outside the planetary ring system!
+            } else {
+                radius * if is_home && i == 1 { 6.5 } else { 3.6 + m as f64 * 2.4 }
+            };
             let m_angle = if is_home && i == 1 {
                 angle + std::f64::consts::PI + 0.52
+            } else if is_home && i == 5 {
+                angle + 0.75 + m as f64 * 1.85
             } else {
                 rng.range(0.0, std::f64::consts::TAU)
             };
             let m_elev = if is_home && i == 1 {
                 0.24
+            } else if archetype == BodyArchetype::GasGiant {
+                0.08 * (m as f64 - 0.5)
             } else {
                 rng.range(-0.18, 0.18)
             };
@@ -983,8 +1213,16 @@ fn generate_sector_system(
                 m_elev.sin() * m_orbit,
                 m_angle.sin() * m_elev.cos() * m_orbit,
             ];
-            let (m_climate, m_palette, m_albedo, m_rough, m_max_h) =
-                generate_climate_and_palette(m_arch, m_radius, true, &mut rng);
+            let (m_climate, m_palette, m_albedo, m_rough, m_max_h) = generate_climate_and_palette(
+                m_arch,
+                m_radius,
+                true,
+                insolation,
+                star.color,
+                archetype == BodyArchetype::GasGiant,
+                false,
+                &mut rng,
+            );
 
             let moon = MoonBody {
                 id: moon_counter,
@@ -1457,7 +1695,9 @@ pub fn evaluate_terrain_displacement(
         total += u_valley * max_terrain_height * 0.036 * rough_boost * w_val;
     }
 
-    // Layer 10: Individual Mountains (~5 km span, 1024 m & 256 m wavelengths — physical slope caps prevent 65-deg cliffs on plains!)
+    // Layer 10: Individual Mountains & Stratified Canyon Mesas (~5 km span, 1024 m & 256 m wavelengths)
+    let is_arid = climate.archetype == BodyArchetype::AridDesert;
+    let is_glacial = climate.archetype == BodyArchetype::Glacial;
     let w_peak = pixel_layer_weight(5_000.0, voxel_spacing);
     if w_peak > 0.0001 {
         let inv1024 = 1.0 / 1024.0;
@@ -1468,7 +1708,15 @@ pub fn evaluate_terrain_displacement(
             body_seed.wrapping_add(582),
         );
         let amp1024 = (max_terrain_height * 0.0065).min(155.0) * rough_boost;
-        total += smooth_ridge(n_p0) * amp1024 * w_peak;
+        let mut h1024 = smooth_ridge(n_p0);
+        if is_arid {
+            // Stratified stepped canyon mesas & horizontal sedimentary benches
+            let steps = 4.0;
+            let s = h1024 * steps;
+            let terraced = (s.floor() + smoothstep(0.18, 0.82, s - s.floor())) / steps;
+            h1024 = h1024 * 0.35 + terraced * 0.65;
+        }
+        total += h1024 * amp1024 * w_peak;
 
         let w_p1 = pixel_layer_weight(1_200.0, voxel_spacing);
         if w_p1 > 0.0001 {
@@ -1480,11 +1728,69 @@ pub fn evaluate_terrain_displacement(
                 body_seed.wrapping_add(679),
             );
             let amp256 = (max_terrain_height * 0.0014).min(26.0) * rough_boost;
-            total += smooth_ridge(n_p1) * amp256 * w_p1;
+            let mut h256 = smooth_ridge(n_p1);
+            if is_arid {
+                let s = h256 * 3.0;
+                let terraced = (s.floor() + smoothstep(0.20, 0.80, s - s.floor())) / 3.0;
+                h256 = h256 * 0.40 + terraced * 0.60;
+            } else if is_glacial {
+                // Sharp glacial crevasse cracks
+                let crev = (-smoothstep(0.08, 0.0, n_p1.abs())) * 0.85;
+                h256 = h256 * 0.55 + crev;
+            }
+            total += h256 * amp256 * w_p1;
         }
     }
 
-    // Layer 11: Sand Dunes & Rolling Hills (~100 m span, 64 m rolling hills + 16 m directional wind dunes)
+    // Multi-Scale Realistic Impact Craters (4096 m basins + 512 m complex craters + 64 m bowl craters)
+    let crater_dens = climate.crater_density as f64;
+    if crater_dens > 0.02 {
+        let c_cells = [4096.0_f64, 512.0, 64.0];
+        let c_spans = [10_000.0_f64, 1_400.0, 180.0];
+        let c_depths = [
+            (max_terrain_height * 0.065).min(380.0),
+            (max_terrain_height * 0.012).min(52.0),
+            6.5,
+        ];
+        for ci in 0..3 {
+            let wc = pixel_layer_weight(c_spans[ci], voxel_spacing);
+            if wc <= 0.0001 {
+                continue;
+            }
+            let cell = c_cells[ci];
+            let inv_c = 1.0 / cell;
+            let cx = (local_pos[0] * inv_c).floor();
+            let cy = (local_pos[1] * inv_c).floor();
+            let cz = (local_pos[2] * inv_c).floor();
+            let cseed = body_seed.wrapping_add(3100 + ci as u32 * 211);
+            let h = hash3(cx as i64 as i32, cy as i64 as i32, cz as i64 as i32, cseed);
+            let thresh = 1.0 - (0.52 * crater_dens).min(0.68);
+            if h > thresh {
+                let jx = (hash3(cx as i64 as i32, cy as i64 as i32, cz as i64 as i32, cseed + 13) - 0.5) * 0.36;
+                let jy = (hash3(cx as i64 as i32, cy as i64 as i32, cz as i64 as i32, cseed + 29) - 0.5) * 0.36;
+                let jz = (hash3(cx as i64 as i32, cy as i64 as i32, cz as i64 as i32, cseed + 47) - 0.5) * 0.36;
+                let dx = local_pos[0] * inv_c - (cx + 0.5 + jx);
+                let dy = local_pos[1] * inv_c - (cy + 0.5 + jy);
+                let dz = local_pos[2] * inv_c - (cz + 0.5 + jz);
+                let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+                let rad = 0.22 + 0.15 * ((h - thresh) / (1.0 - thresh).max(0.01));
+                let u = dist / rad;
+                if u < 1.35 {
+                    let bowl = if u < 1.0 { (u * u - 1.0) * 0.92 } else { 0.0 };
+                    let rim = (-((u - 1.0) * 4.8).powi(2)).exp() * 0.28;
+                    let peak = if ci < 2 && u < 0.35 {
+                        (1.0 - u / 0.35).powi(2) * 0.30
+                    } else {
+                        0.0
+                    };
+                    let fade_edge = smoothstep(1.35, 1.08, u);
+                    total += (bowl + rim + peak) * fade_edge * c_depths[ci] * wc;
+                }
+            }
+        }
+    }
+
+    // Layer 11: Sharp Wind-Sculpted Sand Dunes & Rolling Hills (~100 m span, 64 m + 16 m)
     let w_dune = pixel_layer_weight(120.0, voxel_spacing);
     if w_dune > 0.0001 {
         let inv64 = 1.0 / 64.0;
@@ -1507,16 +1813,17 @@ pub fn evaluate_terrain_displacement(
                 body_seed.wrapping_add(873),
             );
             let dune_strength = (climate.dune_frac as f64).clamp(0.05, 1.0);
-            // Exact integer-periodic 16m phase matches GPU bit-masked `(cam_cell & 15) + cam_frac` with zero seams
-            let phase = (local_pos[0] + local_pos[2]) * (std::f64::consts::TAU / 16.0) + n_w * 2.2;
-            let dune_wave = phase.sin() + 0.32 * (2.0 * phase - 0.6).sin();
-            total += (n_w * 0.45 + dune_wave * 0.55 * dune_strength)
-                * (max_terrain_height * 0.00012).clamp(0.30, 1.35)
+            // Sharp asymmetric knife-edge barchan/star dune crests (matches GPU bit-masked `(cam_cell & 15)`)
+            let phase = (local_pos[0] + local_pos[2]) * (std::f64::consts::TAU / 16.0) + n_w * 2.4;
+            let s_p = (phase + 0.38 * phase.sin()).sin();
+            let knife_dune = (1.0 - (s_p * s_p + 0.03).sqrt()) * 1.65 - 0.65;
+            total += (n_w * 0.38 + knife_dune * 0.62 * dune_strength)
+                * (max_terrain_height * 0.00014).clamp(0.35, 1.85)
                 * w_d16;
         }
     }
 
-    // Fine rocky/soil micro-octaves + Layer 21: Coarse Sand Grains (4m down to 2mm)
+    // Fine rocky/soil micro-octaves + 25cm Wind Sand Ripples + Layer 21: Coarse Sand Grains (4m down to 2mm)
     let fine_wls = [4.0_f64, 1.0, 0.25, 0.0625, 0.015625, 0.00390625];
     let fine_amps = [0.22_f64, 0.065, 0.018, 0.0048, 0.0014, 0.00045];
     for (idx, (&wl, &base_amp)) in fine_wls.iter().zip(fine_amps.iter()).enumerate() {
@@ -1532,11 +1839,18 @@ pub fn evaluate_terrain_displacement(
             body_seed.wrapping_add(970 + (idx as u32) * 97),
         );
         let grain_boost = if idx >= 4 {
-            0.7 + 0.8 * (climate.dune_frac as f64)
+            0.7 + 0.9 * (climate.dune_frac as f64)
         } else {
             rough_boost
         };
-        total += n * base_amp * grain_boost * w;
+        let mut shaped = n;
+        if idx == 2 && climate.dune_frac > 0.25 {
+            // 25 cm wind-blown sand ripples
+            let r_phase = (local_pos[0] * 0.8 + local_pos[2] * 0.6) * (std::f64::consts::TAU * 4.0) + n * 1.4;
+            let ripple = r_phase.sin();
+            shaped = n * 0.60 + ripple * 0.40 * (climate.dune_frac as f64);
+        }
+        total += shaped * base_amp * grain_boost * w;
     }
 
     total.clamp(-max_terrain_height, max_terrain_height)

@@ -9,17 +9,15 @@ A real-time, pure-**WebGPU** procedural solar system engine written in **Rust (`
 ## Highlights
 
 - **Pure Rust + WebGPU (`wgpu` 31.0.1 + WGSL):** Zero WebGL fallbacks, zero JavaScript UI frameworks, and static deployment into `dist/`.
-- **54-Level Toroidal Clipmap Hierarchy:** Dynamic voxel spacing $s(L) = 0.001 \cdot 2^L\text{ m}$ (`L00 = 1 mm` up to `L53 ≈ 9×10¹² m`), `32³` toroidal pointer grids per level, a 64-bit occupancy bitmask (`vec2<u32>`) for $O(1)$ empty-level skipping, and a `256³` `r8snorm` 3D brick atlas (`32,768` bricks of `8³` texels).
-- **Precision-Safe Procedural SDF:**
-  - Camera-relative `f64` → `f32` coordinates on CPU with exact `1 m` integer cell splitting (`cam_cell_1m` + `cam_frac_1m`) so millimeter-scale terrain and scattered boulders/cobbles/pebbles stay jitter-free anywhere in the solar system.
-  - 15-octave fBm terrain with analytical octave clamping (`min_wl = 2.8·s(L)`) and Lipschitz early-out.
-- **Fullscreen Raymarch + HDR Pipeline:**
-  - Multi-body broadphase (no foreground moon cutouts), resolution-matched clipmap traversal, hardware trilinear brick lookup, inner DDA empty-cell skipping, grazing silhouette recovery, NaN-proof cross-brick 4-tap normals, clipmap-accelerated soft shadows & SDF AO, sub-pixel HDR dot pass for distant stars/planets/moons, half-res separable bloom, and ACES filmic tonemapping.
+- **54-Level 2-Level Sparse Toroidal Clipmap Hierarchy & True `≤ 1 px/sample` Vision:** Dynamic voxel spacing $s(L) = 0.001 \cdot 2^L\text{ m}$ (`L00 = 1 mm` up to `L53 ≈ 9×10¹² m`), frustum-shifted `64³` macro-page tables (`54 MB`) pointing into a sparse pool of `32,768` `8³` brick sub-pages (`64 MB`, `512³` virtual bricks = `4096³` voxels/level), hybrid proactive-coarse + lock-free GPU ray-guided demand streaming (`32,768` bricks/frame) with automatic off-frustum eviction, a 64-bit occupancy bitmask (`vec2<u32>`), and a `512×512×1536` `rgba8snorm` 3D brick atlas (`786,432` bricks of `8³` texels storing `.r` signed distance + `.g` hard baked `material_id`). Inside the 54-level clipmap hierarchy, baked bricks are the unified source of geometry and materials for all rays (see [Specification.md](Specification.md) v0.3).
+- **Hierarchical, Scale-Gated Procedural Generation:** Precision-safe `f64`→`f32` coordinates (`cam_cell_1m` + `cam_frac_1m`), parent→child inheritance with strong nested grouped randomness (Stars → Planets → Moons → Biomes → Groves/Clusters → Multi-Species Flora & Geology → Ant-Scale Grit), and strict Nyquist `s(L)` LOD gating to prevent thin-geometry aliasing and keep baking fast (see [ProcGen_spec.md](ProcGen_spec.md)).
+- **Unified Clipmap Lighting & Fullscreen HDR Pipeline:**
+  - Quarter-resolution conservative depth pre-pass, dual-level empty-page / empty-brick DDA + inner-brick raymarching, cross-brick 4-tap normals, and per-body PBR material LUT (`base_color`, `metallic`, `specular`, `roughness`, `anisotropy`, `emissive`, `opacity`, `subsurface`) driving direct anisotropic GGX lighting, clipmap soft/hard shadows with canopy opacity, pure-clipmap SDF AO, clipmap specular reflections, and 1-bounce clipmap GI—plus atmospheric scattering, swirling clouds, planetary rings, sub-pixel HDR dots, separable bloom, and ACES tonemapping.
 - **Dual-Frame Navigation, Telemetry & Dynamic Scale:**
   - **Planet Mode:** Orientation gravity aligned to the nearest body's radial up (`WASD` moves along great-circle arcs at constant altitude, `Space`/`C` moves vertically, pitch clamped to `[-89°, +89°]`, `Q`/`E` roll disabled), with live **`Altitude`** readout in the HUD.
   - **Space Mode (6-DOF):** Automatic hysteresis transition (`22%` / `28%` of body radius) into free 6-DOF flight with `Q`/`E` roll, switching the HUD readout to **`Closest Body`** distance.
-  - **Scale & Speed:** Continuous player scaling (`Z`/`X`) from ant-scale (`1 mm`) to cosmic scale, `Shift`/`Ctrl` doubles (`2×`) or halves (`0.5×`) speed on each press up to `10¹³×`, and `FOV (POV)` (`30°–120°`) coupled with viewport width and resolution scale for LOD tuning.
-- **Zero-Overhead Production Strip:** All debug visualizations, GPU/CPU profilers, `TIMESTAMP_QUERY` requests, and benchmark demos are gated behind `#[cfg(feature = "debug_vis")]` (`default = []`) and completely stripped from production builds.
+  - **Scale & Speed:** Continuous player scaling (`Z`/`X`) from ant-scale (`1 mm`) to cosmic scale, `Shift`/`Ctrl` doubles (`2×`) or halves (`0.5×`) speed on each press up to `10¹³×`, and `FOV (POV)` (`30°–120°`) coupled with viewport width and resolution scale for exact `0.50–1.00 px/sample` LOD selection.
+- **Zero-Overhead Production Strip:** All debug visualizations, GPU/CPU/VRAM/RAM profilers, `TIMESTAMP_QUERY` requests, and benchmark demos are gated behind `#[cfg(feature = "debug_vis")]` (`default = []`) and completely stripped from production builds.
 
 ---
 
@@ -27,44 +25,47 @@ A real-time, pure-**WebGPU** procedural solar system engine written in **Rust (`
 
 ```text
 .
-├── Specification.md              # Full engine specification
-├── debug_spec.md                 # Debug visualization & probe specification
-├── Test_spec.md                  # 3-pass headless perf/visual/debug test specification
-├── COLAB_DRIVE_SETUP.md          # Google Colab runner guide (Google Drive tunnel)
-├── COLAB_GITHUB_SETUP.md         # Google Colab runner guide (GitHub Issues & Releases)
-├── Cargo.toml                    # Crate config (default = production; debug_vis; native_bench)
-├── build.ps1                     # Static WASM builder (production or -DebugVis)
-├── bench.ps1                     # Local headless native GPU benchmark wrapper
-├── colab_drive_run.ps1           # Remote Colab GPU runner wrapper (Google Drive tunnel)
-├── colab_github_run.ps1          # Remote Colab GPU runner wrapper (GitHub Issues & Releases)
-├── .github/workflows/static.yml  # GitHub Actions: build stripped WASM & deploy Pages
+├── Specification.md                            # Core engine, 2-level sparse 1 px/sample & brick-only spec (v0.3)
+├── ProcGen_spec.md                             # Hierarchical procgen, Nyquist LOD & realism spec
+├── PROCGEN_AGENT_GUIDE.md                      # ProcGen agent playbook, WGSL/Rust examples & Colab visual loop
+├── Natural_Objects_Nested_List_Cosmic_to_Ant.md # Cosmic-to-ant natural objects taxonomy reference
+├── debug_spec.md                               # Debug visualization & probe specification
+├── Test_spec.md                                # 3-pass headless perf/visual/debug test spec
+├── COLAB_DRIVE_SETUP.md                        # Google Colab runner guide (Google Drive tunnel)
+├── COLAB_GITHUB_SETUP.md                       # Google Colab runner guide (GitHub Issues & Releases)
+├── Cargo.toml                                  # Crate config (default = production; debug_vis; native_bench)
+├── build.ps1                                   # Static WASM builder (production or -DebugVis)
+├── bench.ps1                                   # Local headless native GPU benchmark wrapper
+├── colab_drive_run.ps1                         # Remote Colab GPU runner wrapper (Google Drive tunnel)
+├── colab_github_run.ps1                        # Remote Colab GPU runner wrapper (GitHub Issues & Releases)
+├── .github/workflows/static.yml                # GitHub Actions: build stripped WASM & deploy Pages
 ├── web/
-│   ├── index.html                # Minimal static shell & HUD
-│   └── style.css                 # Minimal dark HUD styling
+│   ├── index.html                              # Minimal static shell & HUD
+│   └── style.css                               # Minimal dark HUD styling
 ├── tools/
-│   ├── colab_drive_worker.py     # Colab Google Drive (+ optional HTTP tunnel) worker
-│   ├── colab_drive_client.py     # Local CLI client for Google Drive Colab execution
-│   ├── colab_github_worker.py    # Colab GitHub Issues + Releases benchmark worker
-│   └── colab_github_client.py    # CLI client for GitHub-queued Colab execution (AI Studio / local)
+│   ├── colab_drive_worker.py                   # Colab Google Drive (+ optional HTTP tunnel) worker
+│   ├── colab_drive_client.py                   # Local CLI client for Google Drive Colab execution
+│   ├── colab_github_worker.py                  # Colab GitHub Issues + Releases benchmark worker
+│   └── colab_github_client.py                  # CLI client for GitHub-queued Colab execution (AI Studio / local)
 ├── src/
-│   ├── lib.rs                    # WASM entrypoint, main loop, input, HUD, ?bench=1 hook
-│   ├── solar_system.rs           # Deterministic seeded system generator, f64 SDF & collision
-│   ├── state.rs                  # Camera/nav state, Planet/Space gravity frame, persistence
-│   ├── clipmap.rs                # 54-level toroidal clipmap, LRU brick atlas, bitmask
-│   ├── renderer.rs               # WebGPU (wasm32) & headless native (native_bench) renderer
-│   ├── debug.rs                  # [debug_vis] Debug state, GPU structs, streaming metrics
-│   ├── debug_ui.rs               # [debug_vis] Debug Drawer, stacked perf charts, 2D overlays
-│   ├── profiler.rs               # [debug_vis] Per-stage CPU/GPU profiler & 9-scenario suite
+│   ├── lib.rs                                  # WASM entrypoint, main loop, input, HUD, ?bench=1 hook
+│   ├── state.rs                                # Camera/nav state, Planet/Space gravity frame, persistence
+│   ├── solar_system.rs                         # Hierarchical seeded system generator, f64 SDF & collision
+│   ├── clipmap.rs                              # 54-level frustum-shifted 2-level sparse clipmap & bitmask
+│   ├── renderer.rs                             # WebGPU/native renderer, PBR material LUT, compute dispatch
+│   ├── debug.rs                                # [debug_vis] Debug state, GPU structs, streaming metrics
+│   ├── debug_ui.rs                             # [debug_vis] Debug Drawer, stacked perf charts, 2D overlays
+│   ├── profiler.rs                             # [debug_vis] CPU/GPU/VRAM/RAM profiler & scenario suite
 │   ├── bin/
-│   │   └── perf_bench.rs         # [native_bench] 3-pass headless Perf/Visual/Debug CLI
+│   │   └── perf_bench.rs                       # [native_bench] 3-pass headless Perf/Visual/Debug CLI
 │   └── shaders/
-│       ├── sdf.wgsl              # Shared structs, hash/noise, 15-octave SDF, props, albedo
-│       ├── bake_brick.wgsl       # Compute shaders: pointer scatter & 8x8x8 brick baking
-│       ├── raymarch.wgsl         # Production fullscreen raymarcher, shadows, AO, corona
-│       ├── subpixel.wgsl         # Sub-pixel HDR dot pass, bloom H/V, ACES composite
-│       ├── raymarch_debug.wgsl   # [debug_vis] 18 debug view modes, 3D overlays, pixel probe
-│       └── subpixel_debug.wgsl   # [debug_vis] Debug sub-pixel & composite overrides
-└── perf_results/                 # Saved JSON benchmark baselines & comparisons
+│       ├── sdf.wgsl                            # Shared hierarchical SDF, Nyquist scale-gated layers & material IDs
+│       ├── bake_brick.wgsl                     # Compute shaders: 2-stage reclaim, page/sub-page classify, demand alloc & 8x8x8 bake
+│       ├── raymarch.wgsl                       # Depth pre-pass, dual-level DDA, ray-guided demand, unified clipmap lighting
+│       ├── subpixel.wgsl                       # Sub-pixel HDR dot pass, bloom H/V, ACES composite
+│       ├── raymarch_debug.wgsl                 # [debug_vis] 27 debug view modes, 3D overlays, pixel probe
+│       └── subpixel_debug.wgsl                 # [debug_vis] Debug sub-pixel & composite overrides
+└── perf_results/                               # Saved JSON benchmark baselines & comparisons
 ```
 
 ---
@@ -133,21 +134,9 @@ See [debug_spec.md](debug_spec.md) for the full specification. Highlights includ
 
 ---
 
-## Automated 9-Scenario Perf, Visual & Debug Suite (`Test_spec.md`)
+## Automated Perf, Visual & Debug Suite (`Test_spec.md`)
 
-Both the in-browser `?bench=1` runner and the headless native `perf_bench` harness share the same **9 deterministic scenarios**:
-
-| ID | Scenario | Focus |
-| --- | --- | --- |
-| `01_space_look` | Space: Look Around | Starfield, multi-body broadphase, sub-pixel dots, bloom, corona |
-| `02_planet_look_ant` | Planet Look: Ant (`+5 cm`) | `4 mm` scale, `L00–L01`, `cam_cell_1m` precision split, pebbles |
-| `03_planet_look_surface` | Planet Look: Surface (`+32 m`) | `L08–L10` steady-state bricks, normals, soft shadows, SDF AO |
-| `04_planet_look_high` | Planet Look: High (`0.03 R`) | Coarse clipmap levels, shadow/AO altitude fade, horizon rays |
-| `05_planet_look_orbit` | Planet Look: Orbit (`0.35 R`) | `Space`↔`Planet` limb, analytical SDF handoff |
-| `06_planet_fly_low_slow` | Planet Fly: Low & Slow (`4×`) | Fine brick streaming, smooth toroidal scrolling |
-| `07_planet_fly_low_fast` | Planet Fly: Low & Fast (`32×`) | Aggressive `clipmap_scroll`, LRU eviction, `p99` stutter |
-| `08_planet_fly_high_fast` | Planet Fly: High & Fast (`256×`) | High-speed coarse streaming (`~256–577 km/s`) |
-| `09_space_to_ant_descent` | Descent: Space to Ant (`2.8 R` → `4 mm`) | Full `L24`→`L00` cascade, `Space`→`Planet` switch, 12-frame sheet |
+Both the in-browser `?bench=1` runner and the headless native `perf_bench` harness share a deterministic multi-scale scenario suite (`01`–`16`, expandable with targeted realism showcases) measuring CPU/GPU pass timings, VRAM/RAM/CPU/GPU hardware utilization, contact sheets, and debug matrices—see [Test_spec.md](Test_spec.md) for the full scenario catalog and acceptance gates.
 
 ### Local Headless GPU Runner (`bench.ps1`)
 Runs Pass 1 (CPU + GPU `TIMESTAMP_QUERY`), Pass 2 (`contact_sheet.png`, flicker/solid-color gates, golden diffs), and Pass 3 (`debug_matrix.png` freeze-and-sweep) locally:

@@ -187,6 +187,7 @@ mod wasm_app {
             #[cfg(feature = "debug_vis")]
             let t2_clip = perf_now_ms();
 
+            let cam_fwd = solar_system::quat_basis(self.state.orientation).forward;
             #[cfg(feature = "debug_vis")]
             let update = {
                 self.debug.frame_index = self.debug.frame_index.wrapping_add(1);
@@ -195,6 +196,7 @@ mod wasm_app {
                 } else {
                     self.clipmap.update_with_forced_level(
                         self.state.position,
+                        cam_fwd,
                         self.state.horizontal_fov,
                         vw,
                         self.state.resolution_scale,
@@ -207,6 +209,7 @@ mod wasm_app {
             #[cfg(not(feature = "debug_vis"))]
             let update = self.clipmap.update(
                 self.state.position,
+                cam_fwd,
                 self.state.horizontal_fov,
                 vw,
                 self.state.resolution_scale,

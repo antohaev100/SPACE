@@ -12,6 +12,10 @@ use std::fs::{self, File};
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use solar_sdf_engine::clipmap::{ClipmapManager, ClipmapUpdateOutput};
@@ -323,6 +327,28 @@ fn parse_args() -> Result<CliArgs, String> {
 
 // --- Report JSON Schema (Test_spec.md §4) ---
 
+#[derive(Clone, Debug, Default, Serialize)]
+struct SystemMetrics {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ram_rss_mb: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ram_peak_mb: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cpu_util_pct: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vram_used_mb: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vram_peak_mb: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vram_total_mb: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gpu_util_avg_pct: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gpu_util_peak_pct: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gpu_power_avg_w: Option<f32>,
+}
+
 #[derive(Serialize)]
 struct UnifiedMeta {
     commit: String,
@@ -333,6 +359,8 @@ struct UnifiedMeta {
     seed: u64,
     gpu_timestamps_supported: bool,
     debug_profile: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    system_metrics: Option<SystemMetrics>,
 }
 
 #[derive(Serialize)]
@@ -377,6 +405,8 @@ struct UnifiedPerfBlock {
     bricks_freed_total: u32,
     atlas_used_end: u32,
     active_levels_end: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    system_metrics: Option<SystemMetrics>,
 }
 
 #[derive(Serialize)]
@@ -428,6 +458,223 @@ struct UnifiedReport {
 }
 
 // --- Git Fingerprinting & Auto-Profile Routing ---
+
+fn read_proc_ram_mb() -> (Option<f32>, Option<f32>) {
+    let Ok(txt) = fs::read_to_string("/proc/self/status") else {
+        return (None, None);
+    };
+    let mut rss = None;
+    let mut hwm = None;
+    for line in txt.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            if let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<f32>().ok()) {
+                rss = Some(kb / 1024.0);
+            }
+        } else if let Some(rest) = line.strip_prefix("VmHWM:") {
+            if let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<f32>().ok()) {
+                hwm = Some(kb / 1024.0);
+            }
+        }
+    }
+    (rss, hwm)
+}
+
+fn read_proc_cpu_ticks() -> Option<u64> {
+    let txt = fs::read_to_string("/proc/self/stat").ok()?;
+    let after = txt.rsplit_once(')')?.1;
+    let fields: Vec<&str> = after.split_whitespace().collect();
+    // After ')': field 0 = state, ..., field 11 = utime, field 12 = stime (Linux ticks, 100 Hz)
+    let utime = fields.get(11)?.parse::<u64>().ok()?;
+    let stime = fields.get(12)?.parse::<u64>().ok()?;
+    Some(utime + stime)
+}
+
+fn poll_nvidia_smi() -> Option<(f32, f32, f32, f32)> {
+    let out = Command::new("nvidia-smi")
+        .args([
+            "--query-gpu=utilization.gpu,memory.used,memory.total,power.draw",
+            "--format=csv,noheader,nounits",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8(out.stdout).ok()?;
+    let line = s.lines().next()?.trim();
+    let parts: Vec<&str> = line.split(',').map(str::trim).collect();
+    if parts.len() < 4 {
+        return None;
+    }
+    let gpu_util = parts[0].parse::<f32>().ok()?;
+    let vram_used = parts[1].parse::<f32>().ok()?;
+    let vram_total = parts[2].parse::<f32>().ok()?;
+    let power_w = parts[3].parse::<f32>().unwrap_or(0.0);
+    Some((gpu_util, vram_used, vram_total, power_w))
+}
+
+#[derive(Default)]
+struct GpuWindowAccum {
+    samples: u32,
+    gpu_util_sum: f64,
+    gpu_util_peak: f32,
+    vram_last: f32,
+    vram_peak: f32,
+    vram_total: f32,
+    power_sum: f64,
+}
+
+impl GpuWindowAccum {
+    fn record(&mut self, gpu_util: f32, vram_used: f32, vram_total: f32, power_w: f32) {
+        self.samples += 1;
+        self.gpu_util_sum += gpu_util as f64;
+        if gpu_util > self.gpu_util_peak {
+            self.gpu_util_peak = gpu_util;
+        }
+        self.vram_last = vram_used;
+        if vram_used > self.vram_peak {
+            self.vram_peak = vram_used;
+        }
+        self.vram_total = vram_total;
+        self.power_sum += power_w as f64;
+    }
+
+    fn to_metrics(&self, cpu_pct: Option<f32>) -> SystemMetrics {
+        let (rss, hwm) = read_proc_ram_mb();
+        let has_gpu = self.samples > 0;
+        SystemMetrics {
+            ram_rss_mb: rss,
+            ram_peak_mb: hwm,
+            cpu_util_pct: cpu_pct,
+            vram_used_mb: has_gpu.then_some(self.vram_last),
+            vram_peak_mb: has_gpu.then_some(self.vram_peak),
+            vram_total_mb: has_gpu.then_some(self.vram_total),
+            gpu_util_avg_pct: has_gpu.then_some((self.gpu_util_sum / self.samples as f64) as f32),
+            gpu_util_peak_pct: has_gpu.then_some(self.gpu_util_peak),
+            gpu_power_avg_w: has_gpu.then_some((self.power_sum / self.samples as f64) as f32),
+        }
+    }
+}
+
+struct HardwareMonitor {
+    stop: Arc<AtomicBool>,
+    state: Arc<Mutex<(GpuWindowAccum, GpuWindowAccum)>>, // (suite, current_scenario)
+    handle: Option<thread::JoinHandle<()>>,
+    suite_t0: Instant,
+    suite_ticks0: Option<u64>,
+    sc_t0: Instant,
+    sc_ticks0: Option<u64>,
+}
+
+impl HardwareMonitor {
+    fn start() -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let state = Arc::new(Mutex::new((GpuWindowAccum::default(), GpuWindowAccum::default())));
+        // Capture one synchronous baseline sample so even ultra-fast runs report VRAM/GPU stats
+        if let Some((u, vu, vt, pw)) = poll_nvidia_smi() {
+            if let Ok(mut g) = state.lock() {
+                g.0.record(u, vu, vt, pw);
+                g.1.record(u, vu, vt, pw);
+            }
+        }
+        let stop_bg = Arc::clone(&stop);
+        let state_bg = Arc::clone(&state);
+        let handle = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(250));
+                if stop_bg.load(Ordering::Relaxed) {
+                    break;
+                }
+                if let Some((u, vu, vt, pw)) = poll_nvidia_smi() {
+                    if let Ok(mut g) = state_bg.lock() {
+                        g.0.record(u, vu, vt, pw);
+                        g.1.record(u, vu, vt, pw);
+                    }
+                }
+            }
+        });
+        let now = Instant::now();
+        let ticks = read_proc_cpu_ticks();
+        Self {
+            stop,
+            state,
+            handle: Some(handle),
+            suite_t0: now,
+            suite_ticks0: ticks,
+            sc_t0: now,
+            sc_ticks0: ticks,
+        }
+    }
+
+    fn compute_cpu_pct(t0: Instant, ticks0: Option<u64>) -> Option<f32> {
+        let ticks1 = read_proc_cpu_ticks()?;
+        let t0_ticks = ticks0?;
+        let elapsed = t0.elapsed().as_secs_f64();
+        if elapsed < 0.01 {
+            return None;
+        }
+        let cpu_secs = (ticks1.saturating_sub(t0_ticks) as f64) / 100.0;
+        Some(((cpu_secs / elapsed) * 100.0) as f32)
+    }
+
+    fn finish_scenario_window(&mut self) -> SystemMetrics {
+        let cpu_pct = Self::compute_cpu_pct(self.sc_t0, self.sc_ticks0);
+        let metrics = if let Ok(mut g) = self.state.lock() {
+            // If scenario finished faster than 250ms poll, borrow latest suite VRAM/GPU snapshot
+            let m = if g.1.samples > 0 {
+                g.1.to_metrics(cpu_pct)
+            } else {
+                g.0.to_metrics(cpu_pct)
+            };
+            g.1 = GpuWindowAccum::default();
+            m
+        } else {
+            SystemMetrics::default()
+        };
+        self.sc_t0 = Instant::now();
+        self.sc_ticks0 = read_proc_cpu_ticks();
+        metrics
+    }
+
+    fn finish_suite(mut self) -> SystemMetrics {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+        let cpu_pct = Self::compute_cpu_pct(self.suite_t0, self.suite_ticks0);
+        if let Ok(g) = self.state.lock() {
+            g.0.to_metrics(cpu_pct)
+        } else {
+            SystemMetrics::default()
+        }
+    }
+}
+
+fn format_hw_summary(m: &SystemMetrics) -> String {
+    let vram = match (m.vram_peak_mb, m.vram_total_mb) {
+        (Some(p), Some(t)) => format!("VRAM={:.0}/{:.0}MB", p, t),
+        (Some(p), None) => format!("VRAM={:.0}MB", p),
+        _ => "VRAM=n/a".to_string(),
+    };
+    let gpu = match (m.gpu_util_avg_pct, m.gpu_util_peak_pct) {
+        (Some(a), Some(p)) => format!("GPU={:.0}% (pk {:.0}%)", a, p),
+        _ => "GPU=n/a".to_string(),
+    };
+    let pwr = m
+        .gpu_power_avg_w
+        .map(|w| format!(" {:.1}W", w))
+        .unwrap_or_default();
+    let ram = match (m.ram_rss_mb, m.ram_peak_mb) {
+        (Some(r), Some(p)) => format!("RAM={:.0}MB (pk {:.0}MB)", r, p),
+        (Some(r), None) => format!("RAM={:.0}MB", r),
+        _ => "RAM=n/a".to_string(),
+    };
+    let cpu = m
+        .cpu_util_pct
+        .map(|c| format!("CPU={:.0}%", c))
+        .unwrap_or_else(|| "CPU=n/a".to_string());
+    format!("{vram} | {gpu}{pwr} | {ram} | {cpu}")
+}
 
 fn git_short_sha() -> String {
     Command::new("git")
@@ -1094,6 +1341,7 @@ fn scenario_to_perf_block(s: &ScenarioReport) -> UnifiedPerfBlock {
         bricks_freed_total: s.bricks_freed_total,
         atlas_used_end: s.atlas_used_end,
         active_levels_end: s.active_levels_end.clone(),
+        system_metrics: None,
     }
 }
 
@@ -1146,6 +1394,7 @@ fn run_visual_pass(
         debug_state.frame_index = debug_state.frame_index.wrapping_add(1);
         let update = clipmap.update_with_forced_level(
             state.position,
+            solar_sdf_engine::solar_system::quat_basis(state.orientation).forward,
             state.horizontal_fov,
             viewport_width,
             state.resolution_scale,
@@ -1345,6 +1594,7 @@ fn run_debug_pass(
         sim_dbg.frame_index = sim_dbg.frame_index.wrapping_add(1);
         let update = clipmap.update_with_forced_level(
             state.position,
+            solar_sdf_engine::solar_system::quat_basis(state.orientation).forward,
             state.horizontal_fov,
             viewport_width,
             state.resolution_scale,
@@ -1494,16 +1744,15 @@ fn main() {
             id: String,
             passes: Vec<AblationPassResult>,
             atmo_ms: f32,
+            gi_ms: f32,
+            reflections_ms: f32,
             ao_ms: f32,
             shadows_ms: f32,
             material_ms: f32,
             normals_ms: f32,
             primary_total_ms: f32,
-            grass_primary_ms: f32,
-            pure_brick_primary_ms: f32,
-            grass_full_delta_ms: f32,
+            prepass_savings_ms: f32,
             cost_over_240_ms: f32,
-            empty_promote_delta_ms: f32,
         }
         #[derive(Serialize)]
         struct AblationReport {
@@ -1517,13 +1766,13 @@ fn main() {
         let configs: &[(&str, u32)] = &[
             ("full", 0),
             ("no_atmo", 1),
-            ("no_atmo_ao", 3),
-            ("no_atmo_ao_shd", 7),
-            ("no_mat", 15),
-            ("pure_primary", 31),
-            ("primary_no_grass", 63),
-            ("full_no_grass", 32),
-            ("full_no_promote", 64),
+            ("no_atmo_gi", 1025),
+            ("no_atmo_gi_refl", 1537),
+            ("no_gi_refl_ao", 1539),
+            ("no_lighting", 1543),
+            ("no_mat", 1551),
+            ("pure_primary", 1567),
+            ("full_no_prepass", 256),
             ("full_cost240", 128),
         ];
 
@@ -1555,6 +1804,7 @@ fn main() {
                     debug_state.frame_index = debug_state.frame_index.wrapping_add(1);
                     let update = clipmap.update_with_forced_level(
                         state.position,
+                        solar_sdf_engine::solar_system::quat_basis(state.orientation).forward,
                         state.horizontal_fov,
                         viewport_width,
                         state.resolution_scale,
@@ -1627,15 +1877,14 @@ fn main() {
             let res = AblationScenarioResult {
                 id: sc.slug().to_string(),
                 atmo_ms: rm(0) - rm(1),
-                ao_ms: rm(1) - rm(2),
-                shadows_ms: rm(2) - rm(3),
-                material_ms: rm(3) - rm(4),
-                normals_ms: rm(4) - rm(5),
-                primary_total_ms: rm(5),
-                grass_primary_ms: rm(5) - rm(6),
-                pure_brick_primary_ms: rm(6),
-                grass_full_delta_ms: rm(0) - rm(7),
-                empty_promote_delta_ms: rm(8) - rm(0),
+                gi_ms: rm(1) - rm(2),
+                reflections_ms: rm(2) - rm(3),
+                ao_ms: rm(3) - rm(4),
+                shadows_ms: rm(4) - rm(5),
+                material_ms: rm(5) - rm(6),
+                normals_ms: rm(6) - rm(7),
+                primary_total_ms: rm(7),
+                prepass_savings_ms: rm(8) - rm(0),
                 cost_over_240_ms: rm(0) - rm(9),
                 passes,
             };
@@ -1653,36 +1902,36 @@ fn main() {
 
         println!("\n=== RAYMARCH STAGE ABLATION BREAKDOWN (ms, GPU timestamps) ===");
         println!(
-            "{:<24} {:>6} | {:>6} {:>6} {:>6} {:>6} {:>6} | {:>6} {:>6} {:>6} | {:>6} {:>6}",
+            "{:<24} {:>6} | {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} | {:>6} {:>6}",
             "Scenario",
             "Full",
-            "Brick",
-            "GrassP",
+            "Prim",
             "Norm",
             "Mat",
             "Shd",
             "AO",
+            "Refl",
+            "GI",
             "Atmo",
-            "GrFull",
-            ">240c",
-            "NoPrm"
+            "PreSav",
+            ">240c"
         );
-        println!("{}", "-".repeat(112));
+        println!("{}", "-".repeat(114));
         for r in &results {
             println!(
-                "{:<24} {:>6.2} | {:>6.2} {:>6.2} {:>6.2} {:>6.2} {:>6.2} | {:>6.2} {:>6.2} {:>6.2} | {:>6.2} {:>+6.2}",
+                "{:<24} {:>6.2} | {:>6.2} {:>6.2} {:>6.2} {:>6.2} {:>6.2} {:>6.2} {:>6.2} {:>6.2} | {:>+6.2} {:>6.2}",
                 r.id,
                 r.passes[0].raymarch_ms,
-                r.pure_brick_primary_ms,
-                r.grass_primary_ms,
+                r.primary_total_ms,
                 r.normals_ms,
                 r.material_ms,
                 r.shadows_ms,
                 r.ao_ms,
+                r.reflections_ms,
+                r.gi_ms,
                 r.atmo_ms,
-                r.grass_full_delta_ms,
+                r.prepass_savings_ms,
                 r.cost_over_240_ms,
-                r.empty_promote_delta_ms,
             );
         }
 
@@ -1706,6 +1955,7 @@ fn main() {
                 seed: args.seed,
                 gpu_timestamps_supported: renderer.gpu_timestamps_supported(),
                 debug_profile: "ablate".to_string(),
+                system_metrics: None,
             },
             scenarios: unified_scenarios,
         };
@@ -1715,7 +1965,10 @@ fn main() {
     }
 
     // --- PASS 1: Performance Benchmark (zero texture readbacks during timing) ---
+    let mut suite_hw_metrics: Option<SystemMetrics> = None;
+    let mut scenario_hw_metrics: Vec<SystemMetrics> = Vec::new();
     let perf_report: Option<BenchmarkSuiteReport> = if args.mode.run_perf() {
+        let mut hw_mon = HardwareMonitor::start();
         let mut state = EngineState::from_system_surface(&system);
         state.set_resolution_scale(args.scale);
         let mut clipmap = ClipmapManager::new();
@@ -1727,6 +1980,7 @@ fn main() {
         let mut sim_time_sec = 0.0f32;
         let mut last_gpu = GpuPassTimings::default();
         let mut last_status = String::new();
+        let mut prev_scenario_idx: usize = 0;
 
         bench.start(args.scenarios.clone(), &mut state, &mut system, &mut clipmap);
         while bench.active {
@@ -1738,6 +1992,7 @@ fn main() {
             debug_state.frame_index = debug_state.frame_index.wrapping_add(1);
             let update = clipmap.update_with_forced_level(
                 state.position,
+                solar_sdf_engine::solar_system::quat_basis(state.orientation).forward,
                 state.horizontal_fov,
                 viewport_width,
                 state.resolution_scale,
@@ -1782,7 +2037,15 @@ fn main() {
                 last_status = status;
             }
             bench.record_frame(sample, &mut state, &mut system, &mut clipmap, args.width, args.height);
+            let completed = bench.completed_reports.len();
+            if completed > prev_scenario_idx {
+                scenario_hw_metrics.push(hw_mon.finish_scenario_window());
+                prev_scenario_idx = completed;
+            }
         }
+        let suite_hw = hw_mon.finish_suite();
+        println!("Hardware Usage (Pass 1 Suite): {}", format_hw_summary(&suite_hw));
+        suite_hw_metrics = Some(suite_hw);
 
         let json = bench.final_json.expect("Perf benchmark JSON missing");
         let suite: BenchmarkSuiteReport =
@@ -1822,7 +2085,11 @@ fn main() {
         let perf_block = perf_report
             .as_ref()
             .and_then(|r| r.scenarios.get(idx))
-            .map(scenario_to_perf_block);
+            .map(|s| {
+                let mut pb = scenario_to_perf_block(s);
+                pb.system_metrics = scenario_hw_metrics.get(idx).cloned();
+                pb
+            });
 
         let visual_block = if args.mode.run_visual() {
             eprintln!("  [visual] {}/{} {}", idx + 1, args.scenarios.len(), sc.slug());
@@ -1877,6 +2144,7 @@ fn main() {
             seed: args.seed,
             gpu_timestamps_supported: renderer.gpu_timestamps_supported(),
             debug_profile: resolved_profile,
+            system_metrics: suite_hw_metrics,
         },
         scenarios: unified_scenarios,
     };
