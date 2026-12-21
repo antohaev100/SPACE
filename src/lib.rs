@@ -187,7 +187,7 @@ mod wasm_app {
             #[cfg(feature = "debug_vis")]
             let t2_clip = perf_now_ms();
 
-            let cam_fwd = solar_system::quat_basis(self.state.orientation).forward;
+            let cam_fwd = crate::solar_system::quat_basis(self.state.orientation).forward;
             #[cfg(feature = "debug_vis")]
             let update = {
                 self.debug.frame_index = self.debug.frame_index.wrapping_add(1);

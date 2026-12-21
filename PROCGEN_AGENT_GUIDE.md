@@ -4,6 +4,7 @@
 > **Design & Realism Spec:** [ProcGen_spec.md](ProcGen_spec.md)
 > **Core Clipmap & Brick-Only Architecture:** [Specification.md](Specification.md)
 > **Remote GPU Runner Instructions:** [AGENTS.md](AGENTS.md)
+> **Known Bugs, Artifacts & Tooling Log:** [PROCGEN_BUGS.md](PROCGEN_BUGS.md)
 
 This playbook is the **operational manual** for AI agents building new procedural worlds, biomes, geological landforms, flora, and ant-scale micro-ecosystems in **SPACE**. Every new object or biome MUST obey the engine's Brick-Only + True `≤ 1 px/sample` invariants and MUST be **visually verified across multiple viewing distances on a real Google Colab GPU** before considering a feature complete.
 
@@ -196,7 +197,8 @@ Insert a new block inside `evaluate_body_props_ex` (gated to warm wet coastal al
                         }
 
                         // Tier 3: Multi-lobe porous mangrove canopy refined inside exact Tier 1 envelope
-                        var d_canopy = 1e9;
+                        // Initialize from lobe 0 directly (NEVER 1e9!) to avoid L4/Vulkan fast-math box artifacts (PG-001).
+                        var d_canopy: f32 = d_env;
                         for (var li: u32 = 0u; li < 4u; li = li + 1u) {
                             let fl = f32(li);
                             let lang = base_ang + fl * 1.57 + 0.4;
@@ -206,7 +208,11 @@ Insert a new block inside `evaluate_body_props_ex` (gated to warm wet coastal al
                             // Attenuate carving cleanly with w_carve so bricks never Swiss-cheese
                             let carve = select(0.0, leaf_cluster_carve(lr * 1.2, mh + fl * 1.9) * (0.30 * l_rad) * w_carve, w_carve > 0.01);
                             let d_lobe = (length(vec3<f32>(lr.x, lr.y * 1.45, lr.z)) - l_rad + carve) * 0.64;
-                            d_canopy = smin_poly(d_canopy, d_lobe, 0.24 * w_stand);
+                            if (li == 0u) {
+                                d_canopy = d_lobe;
+                            } else {
+                                d_canopy = smin_poly(d_canopy, d_lobe, max(0.24 * w_stand, 0.02));
+                            }
                         }
                         d_canopy = mix(d_env, d_canopy, w_roots);
 
@@ -532,16 +538,18 @@ fn apply_procgen_mangrove_ladder_pose(
      python3 tools/colab_github_client.py --health
 
      # Fast multi-distance visual + debug capture on targeted ProcGen scenarios
+     # Note: put client flags (--ref, --cleanup, --out-dir) BEFORE `--`, and pass exact commit SHA for --ref (see PG-005, PG-007).
      python3 tools/colab_github_client.py \
-       --ref bench/dda-bricks-v1 \
+       --ref <exact_short_sha> \
        --cleanup \
+       --out-dir /tmp/colab_inspect \
+       -- \
        --scenarios 13,14,15,16 \
        --mode full \
        --debug-views auto \
        --debug-moments 3 \
        --resolution 1920x1080 \
-       --scale 1.00 \
-       --out-dir /tmp/colab_inspect
+       --scale 1.00
      ```
    - **Google Drive Transport (Local Windows PowerShell):**
      ```powershell
@@ -549,8 +557,8 @@ fn apply_procgen_mangrove_ladder_pose(
      .\colab_drive_run.ps1 --transport drive --scenarios '13,14,15,16' --mode full --debug-views auto --debug-moments 3 --resolution 1920x1080 --scale 1.00 --out-dir colab_artifacts
      ```
 
-   > **Tip — Custom Debug Views for ProcGen Inspection:** You can pass explicit debug view IDs to inspect normal smoothness, brick error, and prop segmentation directly:
-   > `--debug-views 2,8,10,21,23`
+   > **Tip — Custom Debug Views for ProcGen Inspection:** You can pass explicit debug view IDs to inspect normal smoothness, brick error, and prop segmentation directly (use **full string IDs**, not bare numbers — see `PG-007` in [PROCGEN_BUGS.md](PROCGEN_BUGS.md)):
+   > `--debug-views mode_2_pixel_ratio,mode_8_normals,mode_10_brick_error,mode_21_prop_ids,mode_23_layer_lod`
    > - `2` (`MODE_2_PIXEL_RATIO`): verifies True `≤ 1 px/sample` (target **green** across the frame)
    > - `8` (`MODE_8_NORMALS`): reveals SDF gradient tearing, blocky voxel stairs, or Lipschitz violations instantly
    > - `10` (`MODE_10_BRICK_ERROR`): verifies baked brick SDF matches true analytical SDF (target **dark blue**)
@@ -577,17 +585,22 @@ Open `/tmp/colab_inspect/<scenario>/contact_sheet.png`, `debug_matrix.png`, and 
 
 ## 7. Common Pitfalls & Pre-Push Verification Checklist
 
-### Top 7 Pitfalls to Avoid
+### Top 8 Pitfalls to Avoid
 1. **WGSL Reserved Keywords:** NEVER name WGSL variables, parameters, or struct fields `meta`, `ref`, `self`, `type`, `mod`, `filter`, `input`, `output`, `target`, `sample`, or `partition` (`naga` rejects them—use `lmeta`, `p_ref`, `mat_kind`, etc.).
 2. **Forgetting the `prop_id` Clamp in `classify_brick_material_id`:** `prop_id` is clamped at `18.0` until you update it—new `prop_id >= 19.0` will silently render as mushrooms (`18.0`) if you forget!
 3. **Unscaled Warped/Carved SDFs:** Returning `length(q) - r + noise` without `* 0.62..0.78` breaks Lipschitz continuity, causing ray overshoot, black holes, and red `MODE_10_BRICK_ERROR`.
 4. **Raw `f32` World Positions for Fine Noise:** Causes swimming/blocky jitter on planetary surfaces. Always use `value_noise_pow2_ge1`, `value_noise_pow2_lt1`, and `prop_cell_2d_ge1`.
 5. **Baking Sub-Nyquist Thin Geometry:** Baking `5 mm` grass blades or `3 cm` twigs at `s = 0.25 m` produces floating static noise. Gate strictly with `nyquist_weight(width_m, voxel_spacing)`.
 6. **Tall Props Clipped by Empty-Space Classification:** Props taller than `11.5 m` above `base_sdf` require raising the early-out ceiling in `evaluate_body_props_ex` and `extra_prop` in `bake_brick.wgsl`.
-7. **Workspace Clutter & Secrets:** Always delete temporary `colab_artifacts*` directories after inspecting (or write to `/tmp/colab_inspect`). NEVER commit `.github_token`, `.env`, `.gdrive_credentials.json`, `.gdrive_token.json`, `colab_artifacts*`, or `run_artifacts*`.
+7. **Passing `1e9` into `smin_poly(...)` or 3D-slicing cluster masks:** On NVIDIA L4 / Vulkan SPIR-V, `smin_poly(1e9, d_lobe, k)` can trigger fast-math box artifacts (`PG-001`)—always initialize from the first lobe directly (`if (li == 0u)`). Always evaluate cluster masks at `p_proj` (`PG-003`) and gate vertical bounds cleanly using `ground_alt` (`PG-002`).
+8. **Workspace Clutter & Secrets:** Always delete temporary `colab_artifacts*` directories after inspecting (or write to `/tmp/colab_inspect`). NEVER commit `.github_token`, `.env`, `.gdrive_credentials.json`, `.gdrive_token.json`, `colab_artifacts*`, or `run_artifacts*`.
+
+### Bug Documentation Rule (Required for Future Work)
+Whenever you discover a rendering artifact, SDF/LOD bug, golden-reference mismatch, or Colab tooling failure—whether fixed immediately or deferred—**document it in [PROCGEN_BUGS.md](PROCGEN_BUGS.md)** with its status, symptom, root cause, affected files/commits, and applied or potential fix.
 
 ### Pre-Push Checklist (Every Iteration)
 - [ ] `cargo test --quiet` passes (`naga` validates production WGSL).
 - [ ] `cargo test --features debug_vis --quiet` passes (`naga` validates debug WGSL + scenario suite).
 - [ ] Multi-distance Google Colab GPU images inspected (`contact_sheet.png` + `debug_matrix.png` + `report.json`) with `bad_normal_frac == 0.0000` and clean Tier 1 → Tier 4 visual progression.
+- [ ] Any newly discovered bugs or tooling issues logged in [PROCGEN_BUGS.md](PROCGEN_BUGS.md).
 - [ ] Temporary artifacts cleaned up (`git status` shows ONLY intended source/doc files).
