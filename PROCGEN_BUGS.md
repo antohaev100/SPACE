@@ -26,6 +26,7 @@ This document tracks **bugs, artifacts, and tooling issues** discovered during p
 | PG-011 | Suggestion | Scenarios / Biomes | Add dedicated Volcanic (`arch == 4u`) and Arid Canyon (`arch == 1u`) inspection scenarios | `src/profiler.rs` |
 | PG-012 | Suggestion | Materials | Only 6 free slots (`58..63`) remain in `MATERIALS_PER_BODY = 64`; expand to `128` (0 brick VRAM cost) | `src/renderer.rs`, `src/shaders/` |
 | PG-013 | Suggestion | Hygiene | Minor compiler warnings: dead `system_material_key` and unused deps (`png`, `pollster`, `wgpu`) | `src/renderer.rs`, `Cargo.toml` |
+| PG-014 | Suggestion | Realism / SDF | Driftwood logs read too straight/cylindrical and coral boulders too smooth/domed | `src/shaders/sdf.wgsl` |
 
 ---
 
@@ -123,3 +124,11 @@ This document tracks **bugs, artifacts, and tooling issues** discovered during p
 - **Status:** **Suggestion**
 - **Finding:** `cargo test` emits a dead-code warning for `system_material_key` (`src/renderer.rs:1310`) and unused-dependency warnings for `png`, `pollster`, and `wgpu` in `Cargo.toml` (only used by optional binaries/features).
 - **Suggestion:** Gate `system_material_key` or remove if obsolete; suppress/feature-gate unused dep warnings if desired.
+
+### PG-014 — Driftwood & coral boulders need organic silhouette breakup
+- **Status:** **Suggestion**
+- **Finding:** Visually inspected in `job #73` (`a11c054`, `18_procgen_basalt` & `17_procgen_mangrove`):
+  - **Driftwood (`prop_id = 23.0`, slot `56`)** reads as a straight smooth pale cylinder resting on the lagoon surface.
+  - **Coral/limestone boulders (`prop_id = 24.0`, slot `57`)** read as smooth pale domes.
+- **Suggestion:** Add a slight elbow bend / broken side branch stub to driftwood (plus `nyquist_weight`-gated grain flutes) and low-frequency angular/porous carving (`* 0.68` Lipschitz-safe) to coral boulders, and lower spawn density slightly so they cluster organically in shallow coves near mangroves and basalt stacks rather than open water.
+- **Files:** `src/shaders/sdf.wgsl`
