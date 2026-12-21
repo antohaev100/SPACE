@@ -44,13 +44,13 @@ The engine defines **54 discrete LOD levels (`L = 0` to `53`)**, where each leve
 * **Virtual Clipmap Span (`512³` bricks = `4096³` voxels per level) via 2-Level Sparse Page Table:**
   * **L1 Macro Page Grid (Resident):** `64 × 64 × 64` toroidal `u32` page slots per level (`54` levels = `54.0 MB` total VRAM, well below WebGPU's `128 MB` single-buffer limit). Each macro page spans `8 × 8 × 8` bricks (`64 × 64 × 64` voxels).
     * L1 page states: `UNINIT (0)`, `EMPTY (1)` (skips `64` voxels in one macro-DDA step!), `SOLID (2)`, `SURFACE_UNALLOC (3)`, or `SUB_OFFSET (4) + sub_page_idx`.
-  * **L2 Sparse Sub-Page Pool (On-Demand):** Pool of `16,384` sub-pages (`32.0 MB` total VRAM), each holding `8 × 8 × 8 = 512` brick pointer `u32`s. Sub-pages are allocated **only** for macro pages that cross a surface and are touched by rays (or coarse proactive anchor pages)—a **`>100×` VRAM reduction** versus a dense `512³` grid (`~27.6 GB`).
-    * L2 cell states: `UNINIT (0)`, `EMPTY (1)` (skips `8` voxels in one brick-DDA step), `SOLID (2)`, `SURFACE_UNBAKED (3)`, or `BRICK_OFFSET (4) + brick_idx`.
+  * **L2 Sparse Sub-Page Pool (On-Demand):** Pool of `32,768` sub-pages (`64.0 MB` total VRAM), each holding `8 × 8 × 8 = 512` brick pointer `u32`s. Sub-pages are allocated **only** for macro pages that cross a surface and are touched by rays (or coarse proactive anchor pages)—a **`>100×` VRAM reduction** versus a dense `512³` grid (`~27.6 GB`).
+    * L2 cell states: `UNINIT (0)`, `EMPTY (1)` (skips `8` voxels in one brick-DDA step), `SOLID (2)`, `BRICK_OFFSET (3) + brick_idx`, or `UNBAKED_FLAG (0x8000_0000 | body_tag)`.
 * **Frustum-Shifted Clipmap Origins:**
-  * Instead of wasting half of every clipmap box behind the camera, each level's toroidal grid center is shifted forward along `cam_fwd` by `+18` macro pages (`+144` bricks = `+1,152` voxels), snapped to integer macro-page coordinates (zero thrashing on small look rotations):
-    * **Forward reach:** `32 + 18 = 50` macro pages = **`400` bricks = `3,200` voxels** (`3,200 × s(L)`).
+  * Instead of wasting half of every clipmap box behind the camera, each level's toroidal grid center is shifted forward along `cam_fwd` by `+14` macro pages (`+112` bricks = `+896` voxels), snapped to integer macro-page coordinates with a `2.5`-page hysteresis deadzone (zero thrashing on small look rotations):
+    * **Forward reach:** `32 + 14 = 46` macro pages = **`368` bricks = `2,944` voxels** (`2,944 × s(L)`).
     * **Lateral reach:** `±32` macro pages = **`±256` bricks = `±2,048` voxels** (covers full `75°` horizontal FOV even at the handover distance!).
-    * **Backward surround:** `32 - 18 = 14` macro pages = **`112` bricks = `896` voxels** (keeps close surround warm for shadows, reflections, GI, and fast camera spins).
+    * **Backward surround:** `32 - 14 = 18` macro pages = **`144` bricks = `1,152` voxels** (keeps close surround warm for shadows, reflections, GI, and fast camera spins).
 * **Voxel Spacing at Level `L`:** `s(L) = 0.001 × 2^L` meters (`brick_size = 8 × s(L)`, `page_size = 64 × s(L)`).
   * `L = 0`: `1 mm` voxel spacing (`8 mm` brick, `6.4 cm` macro page) — ant-scale sand grains, twigs, grit.
   * `L = 4`: `1.6 cm` voxel spacing (`12.8 cm` brick, `1.02 m` macro page) — pebbles, mushrooms, bark furrows, leaf edges.
@@ -68,8 +68,8 @@ All **54 L1 macro page grids** (`L = 0` to `53`) remain resident in VRAM simulta
 * **Hybrid Proactive-Coarse + Ray-Guided Fine Streaming (Solves Perspective/Grazing Brick Explosion):**
   * A naive proactive frustum fill of a `512³` virtual grid would allocate hundreds of thousands of occluded and grazing-angle horizon bricks. Instead:
   * **Coarse Proactive Anchor:** The coarsest active levels proactively classify and bake surface bricks immediately on startup/scroll so **every visible surface has a solid baked coarse brick on Frame 0** (zero holes on teleport or 180° spin).
-  * **Lock-Free GPU Ray-Guided Demand (`fs_main` → Compute):** When any primary ray encounters a `PAGE_SURFACE_UNALLOC` macro page or `CELL_SURFACE_UNBAKED` brick cell at its exact pixel-matched level `k`, it writes a deduplicated request into a compact `184 KB` GPU demand buffer and **immediately renders from the next coarser already-baked brick (`k + 1`, `k + 2`, …)** for that frame.
-  * On the very next compute pass, the GPU allocates ONLY the visible, unoccluded sub-pages and bakes ONLY the exact bricks rays actually hit—achieving **automatic 100% occlusion culling and grazing-horizon conservation** (`~15k–45k` total bricks across the entire `1920×1080 @ 1.0×` screen, well inside the `131,072`-brick atlas!).
+  * **Lock-Free GPU Ray-Guided Demand (`fs_main` → Compute):** When any primary ray encounters a `PAGE_SURFACE_UNALLOC` macro page or `CELL_UNBAKED` brick cell at its exact pixel-matched level `k`, it writes a deduplicated request into a compact `737 KB` GPU demand buffer and **immediately renders from the next coarser already-baked brick (`k + 1`, `k + 2`, …)** for that frame.
+  * On the very next compute pass, the GPU allocates ONLY the visible, unoccluded sub-pages and bakes ONLY the exact bricks rays actually hit—achieving **automatic 100% occlusion culling and grazing-horizon conservation** (typically `~250k–650k` resident bricks across full `1920×1080 @ 1.0×` scenes inside the `786,432`-brick atlas, with automatic GPU off-frustum & over-detailed sub-page eviction preventing saturation during infinite rotation or flight).
 * **Brick-Only Inside Clipmaps (No Analytical Raymarch Fallback):**
   * Inside active clipmap coverage, rays **only** access world geometry and material IDs through the 2-level sparse clipmap and baked `8 × 8 × 8` brick atlas.
   * Eliminating analytical per-pixel SDF evaluation inside the clipmap volume decouples procedural complexity from raymarch runtime: procedural generation can become arbitrarily rich while the raymarcher remains uniformly fast once bricks are baked.
@@ -88,8 +88,8 @@ Graphics and framing settings are `resolution_scale` (`0.25` to `1.0`) and `fov_
     * `desired_l(t) = clamp(floor(log2(target_s(t) * 1000.0)), 0, 53)`
   * **Exact Pixel-Size Invariant:** Because `floor` rounds down within a `2×` ladder, every single baked texel step in `desired_l(t)` spans **`0.50` to `1.00` screen pixels**—never larger than `1.0` pixel, never finer than `0.5` pixel!
   * **Handover & Reach Verification:** Level `L` hands off seamlessly to `L + 1` at `t_handover(L) = 2 × s(L) / (0.875 × pixel_angle)`:
-    * At `1280×720 @ 0.5×, 75° FOV`: `t_handover = 953 × s(L) << 3,200 × s(L)`.
-    * At `1920×1080 @ 1.0×, 75° FOV`: `t_handover = 2,860 × s(L) < 3,200 × s(L)` (and lateral screen edge `2,194 × s(L)` is covered cleanly!).
+    * At `1280×720 @ 0.5×, 75° FOV`: `t_handover = 953 × s(L) << 2,944 × s(L)`.
+    * At `1920×1080 @ 1.0×, 75° FOV`: `t_handover = 2,860 × s(L) < 2,944 × s(L)` (covering the full horizontal FOV!).
     * When a low resolution scale (e.g. `0.25×`) or wide FOV is selected, `target_s(d_near)` rises proportionally and unused fine clipmap levels are **automatically deactivated and reclaimed**—never baked.
 * **Sub-Pixel Handoff:** Celestial bodies whose angular diameter (`2 * radius / d`) falls below `~0.75 * pixel_angle` exit primary raymarching and render via the HDR sub-pixel dot pass.
 
@@ -143,20 +143,20 @@ Every body uploads a per-body table of **`MaterialPbr`** entries (64 slots per b
 | **Stars / Planets / Moons Buffers** | `Buffer` (Storage) | Separate camera-relative `StarGpu` and `BodyGpu` storage buffers (including `cam_cell_1m`/`cam_frac_1m`, climate, palette, and ring parameters). |
 | **Material LUT Buffer** | `Buffer` (Storage) | Per-body `MaterialPbr` array (`MATERIALS_PER_BODY` slots per planet and moon), indexed by baked brick `material_id`. |
 | **L1 Macro Page Grids** | `Buffer` (Storage) | `54` nested frustum-shifted `64 × 64 × 64` toroidal `u32` macro-page grids (`54.0 MB` total). Each page spans `8 × 8 × 8` bricks (`64³` voxels). States: `UNINIT (0)`, `EMPTY (1)`, `SOLID (2)`, `SURFACE_UNALLOC (3)`, `SUB_OFFSET (4) + sub_idx`. |
-| **L2 Sparse Sub-Page Pool** | `Buffer` (Storage) | `16,384` sparse `8 × 8 × 8` brick-pointer sub-pages (`32.0 MB` total) + `sub_page_meta` (`64 KB`) + lock-free `sub_page_free_stack` (`64 KB`). States: `UNINIT (0)`, `EMPTY (1)`, `SOLID (2)`, `SURFACE_UNBAKED (3)`, `BRICK_OFFSET (4) + brick_idx`. |
-| **Ray-Demand Feedback Buffer** | `Buffer` (Storage `read_write`) | Compact `184 KB` lock-free GPU request buffer (`page_req_dedup` + `1,024` page requests + `brick_req_dedup` + `8,192` brick requests) written by `fs_main` and consumed/cleared every frame by compute. |
-| **3D Brick Atlas** | `Texture3d` (`rgba8snorm`) | Sparsely allocated pool of `8 × 8 × 8` bricks (`256 × 256 × 1024` texels = `131,072` bricks, `256 MB` VRAM), written directly via `textureStore` with lock-free `brick_free_stack`. `.r` = normalized SDF (trilinear), `.g` = hard `material_id` (nearest `textureLoad`), `.b/.a` unused. |
+| **L2 Sparse Sub-Page Pool** | `Buffer` (Storage) | `32,768` sparse `8 × 8 × 8` brick-pointer sub-pages (`64.0 MB` total) + `sub_page_meta` (`128 KB`) + lock-free `sub_page_free_stack` (`128 KB`). States: `UNINIT (0)`, `EMPTY (1)`, `SOLID (2)`, `BRICK_OFFSET (3) + brick_idx`, `UNBAKED_FLAG (0x8000_0000 | body_tag)`. |
+| **Ray-Demand Feedback Buffer** | `Buffer` (Storage `read_write`) | Compact `737 KB` lock-free GPU request buffer (`page_req_dedup` + `4,096` page requests + `brick_req_dedup` + `32,768` brick requests) written by `fs_main` and consumed/cleared every frame by compute. |
+| **3D Brick Atlas** | `Texture3d` (`rgba8snorm`) | Sparsely allocated pool of `8 × 8 × 8` bricks (`512 × 512 × 1536` texels = `786,432` bricks, `1.5 GB` VRAM, total runtime VRAM `~2.0 GB`), written directly via `textureStore` with lock-free `brick_free_stack`. `.r` = normalized SDF (trilinear), `.g` = hard `material_id` (nearest `textureLoad`), `.b/.a` unused. |
 | **Quarter-Res Depth Pre-Pass** | `Texture2d` (`r32float`) | Conservative 1/4-res cone-marched starting distance (`t_safe`) to accelerate primary ray entry. |
 | **Linear HDR Target** | `Texture2d` (`rgba16float`) | Offscreen HDR lighting target feeding sub-pixel dots, separable bloom, and ACES filmic tonemapping. |
 
 ### Brick Streaming & Generation Pass (100% GPU-Driven Compute Pipeline)
 
 Each frame:
-1. **CPU Active-Level & Frustum-Shift Update:** CPU selects up to `24` active levels matching `pixel_angle` (automatically deactivating unused fine levels at low resolution/wide FOV), shifts toroidal macro-page origins forward by `+18` macro pages along `cam_fwd`, and emits 64-bit toroidal slice reclaim masks only when a level scrolls by a full `64`-voxel macro page.
-2. **Two-Stage Reclamation (`reclaim_pages` → `reclaim_sub_pages_indirect`):** Resets scrolled-out L1 page slots, returns freed sub-pages to `sub_page_free_stack`, and clears all `512` brick slots of each reclaimed sub-page in parallel while returning freed bricks to `brick_free_stack`.
-3. **L1 Macro-Page Classification (`classify_pages`):** Classifies newly scrolled-in `UNINIT` macro pages into `EMPTY`, `SOLID`, or `SURFACE_UNALLOC` (and queues coarse anchor pages for immediate proactive allocation so Frame 0 has zero holes).
-4. **Demand-Driven L2 Sub-Page Allocation & Classification (`alloc_demand_pages` → `classify_sub_pages_indirect`):** Allocates sub-pages for ray-requested (and proactive coarse) macro pages and classifies their `8 × 8 × 8` brick cells into `EMPTY`, `SOLID`, or `SURFACE_UNBAKED` (proactive coarse sub-pages immediately allocate bricks in the same frame).
-5. **Demand-Driven Brick Allocation & Baking (`alloc_demand_bricks` → `bake_bricks_indirect`):** Pops brick atlas slots for ray-requested `SURFACE_UNBAKED` cells (up to `8,192` bricks/frame) and evaluates the **scale-gated** procedural SDF + material classifier directly into the `rgba8snorm` 3D brick atlas via `textureStore`.
+1. **CPU Active-Level & Frustum-Shift Update:** CPU selects up to `24` active levels matching `pixel_angle` (automatically deactivating unused fine levels at low resolution/wide FOV), shifts toroidal macro-page origins forward by `+14` macro pages along `cam_fwd` (with a `2.5`-page hysteresis deadzone), and emits 64-bit toroidal slice reclaim masks only when a level scrolls by a full `64`-voxel macro page.
+2. **Two-Stage Reclamation & Off-Frustum Eviction (`reclaim_pages` → `evict_offscreen_sub_pages` → `reclaim_sub_pages_indirect`):** Resets scrolled-out L1 page slots and—whenever free bricks drop below `229,376` (`~29%`) or free sub-pages below `6,144`—evicts off-frustum and overly-fine (`ideal_s > 2.5 × s(L)`) L2 sub-pages back to `SURFACE_UNALLOC`, then clears all `512` brick slots of each reclaimed sub-page in parallel while returning freed bricks to `brick_free_stack`.
+3. **L1 Macro-Page Classification (`classify_pages`):** Classifies newly scrolled-in `UNINIT` macro pages into `EMPTY`, `SOLID`, or `SURFACE_UNALLOC` (and queues coarse anchor pages + the immediate camera core bubble for proactive allocation so Frame 0 has zero holes).
+4. **Demand-Driven L2 Sub-Page Allocation & Classification (`alloc_demand_pages` → `classify_sub_pages_indirect`):** Allocates sub-pages (up to `4,096`/frame) for ray-requested and proactive macro pages and classifies their `8 × 8 × 8` brick cells into `EMPTY`, `SOLID`, or `UNBAKED` (proactive coarse anchor sub-pages immediately allocate bricks in the same frame).
+5. **Demand-Driven Brick Allocation & Baking (`alloc_demand_bricks` → `bake_bricks_indirect`):** Pops brick atlas slots for ray-requested `UNBAKED` cells (up to `32,768` bricks/frame) and evaluates the **scale-gated** procedural SDF + material classifier directly into the `rgba8snorm` 3D brick atlas via `textureStore`.
 
 ---
 
