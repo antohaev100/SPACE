@@ -536,7 +536,13 @@ fn trace_shadow_dbg(
                         d = 1e30;
                         break;
                     } else if (page_val == GPU_PAGE_SOLID) {
-                        return vec4<f32>(mix(1.0, 0.04, shadow_fade), f32(steps_done), f32(brick_samples), f32(analytic_sdf_evals));
+                        if (t >= max(p_l * 0.65, s_l * 3.5)) {
+                            return vec4<f32>(mix(1.0, 0.04, shadow_fade), f32(steps_done), f32(brick_samples), f32(analytic_sdf_evals));
+                        }
+                        t = t + max(p_l * 0.25, base_eps * 4.0);
+                        handled = true;
+                        d = 1e30;
+                        break;
                     } else if (page_val >= GPU_PAGE_SUB_OFFSET) {
                         let sub_idx = page_val - GPU_PAGE_SUB_OFFSET;
                         let page_min = lmeta.rel_origin_voxel.xyz + vec3<f32>(page_c) * p_l;
@@ -550,10 +556,17 @@ fn trace_shadow_dbg(
                             d = 1e30;
                             break;
                         } else if (cell_val == GPU_CELL_SOLID) {
-                            return vec4<f32>(mix(1.0, 0.04, shadow_fade), f32(steps_done), f32(brick_samples), f32(analytic_sdf_evals));
+                            if (t >= max(b_l * 0.80, s_l * 3.5)) {
+                                return vec4<f32>(mix(1.0, 0.04, shadow_fade), f32(steps_done), f32(brick_samples), f32(analytic_sdf_evals));
+                            }
+                            t = t + max(b_l * 0.50, base_eps * 4.0);
+                            handled = true;
+                            d = 1e30;
+                            break;
                         } else if (cell_val >= GPU_CELL_BRICK_OFFSET && cell_val < GPU_CELL_UNBAKED_FLAG) {
                             let local_frac = clamp((in_page - vec3<f32>(cell_c) * b_l) / b_l, vec3<f32>(0.0), vec3<f32>(1.0));
-                            d = sample_brick_sdf(cell_val - GPU_CELL_BRICK_OFFSET, local_frac, s_l);
+                            let raw_d = sample_brick_sdf(cell_val - GPU_CELL_BRICK_OFFSET, local_frac, s_l);
+                            d = select(max(raw_d, s_l * 0.75), raw_d, t >= s_l * 3.5);
                             brick_samples = brick_samples + 1u;
                             handled = true;
                             break;

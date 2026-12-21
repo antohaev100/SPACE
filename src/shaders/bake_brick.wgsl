@@ -242,16 +242,16 @@ fn reclaim_pages(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 /// GPU Off-Frustum & Over-Detailed Sub-Page Eviction:
-/// Activates automatically whenever free bricks < 163,840 (~31%) or free sub-pages < 6,144 (~19%),
+/// Activates automatically whenever free bricks < 229,376 (~29%) or free sub-pages < 6,144 (~19%),
 /// reclaiming off-frustum and overly-fine L2 sub-pages back to GPU_PAGE_SURFACE_UNALLOC so infinite
-/// 360-degree rotation or continuous low-altitude flight never saturates the 524,288-brick atlas.
+/// 360-degree rotation or continuous low-altitude flight never saturates the 786,432-brick atlas.
 @compute @workgroup_size(64, 1, 1)
 fn evict_offscreen_sub_pages(@builtin(global_invocation_id) gid: vec3<u32>) {
     let sub_idx = gid.x;
     if (sub_idx >= MAX_SUB_PAGES) {
         return;
     }
-    if (atomicLoad(&alloc_state[0]) >= 163840u && atomicLoad(&alloc_state[113]) >= 6144u) {
+    if (atomicLoad(&alloc_state[0]) >= 229376u && atomicLoad(&alloc_state[113]) >= 6144u) {
         return;
     }
     let page_meta = sub_page_meta[sub_idx];

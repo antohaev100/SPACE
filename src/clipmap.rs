@@ -16,13 +16,13 @@ pub const SUB_PAGE_SLOTS: usize = PAGE_SUB_DIM * PAGE_SUB_DIM * PAGE_SUB_DIM; //
 pub const MAX_SUB_PAGES: u32 = 32_768; // 64 MB sparse L2 pool
 pub const FRUSTUM_SHIFT_PAGES: f64 = 14.0; // +14 pages forward -> 46 pages (2,944 voxels) forward reach
 
-// 3D Brick Atlas: 512 x 512 x 1024 rgba8snorm texels = 64 x 64 x 128 = 524,288 bricks (1.0 GB VRAM)
+// 3D Brick Atlas: 512 x 512 x 1536 rgba8snorm texels = 64 x 64 x 192 = 786,432 bricks (1.5 GB VRAM)
 pub const ATLAS_BRICKS_PER_AXIS: u32 = 64;
-pub const ATLAS_BRICKS_Z: u32 = 128;
+pub const ATLAS_BRICKS_Z: u32 = 192;
 pub const ATLAS_TEXEL_DIM: u32 = ATLAS_BRICKS_PER_AXIS * BRICK_RES; // 512 (X and Y)
-pub const ATLAS_TEXEL_DIM_Z: u32 = ATLAS_BRICKS_Z * BRICK_RES; // 1024 (Z)
+pub const ATLAS_TEXEL_DIM_Z: u32 = ATLAS_BRICKS_Z * BRICK_RES; // 1536 (Z)
 pub const ATLAS_MAX_BRICKS: u32 =
-    ATLAS_BRICKS_PER_AXIS * ATLAS_BRICKS_PER_AXIS * ATLAS_BRICKS_Z; // 524,288
+    ATLAS_BRICKS_PER_AXIS * ATLAS_BRICKS_PER_AXIS * ATLAS_BRICKS_Z; // 786,432
 
 // L1 Macro Page Table states (0 = UNINIT so clear_buffer resets instantly)
 pub const GPU_PAGE_UNINIT: u32 = 0;
@@ -39,9 +39,9 @@ pub const GPU_CELL_BRICK_OFFSET: u32 = 3; // 3..0x7FFF_FFFF -> brick_idx = val -
 pub const GPU_CELL_UNBAKED_FLAG: u32 = 0x8000_0000; // high bit set -> unbaked surface cell (low bits store body kind/idx)
 
 pub const MAX_ACTIVE_LEVELS: usize = 24;
-pub const MAX_BRICKS_PER_FRAME: usize = 16_384;
-pub const MAX_DEMAND_PAGES: usize = 2_048;
-pub const DEMAND_BUF_U32S: usize = 92_168; // ~368 KB lock-free ray-guided demand buffer
+pub const MAX_BRICKS_PER_FRAME: usize = 32_768;
+pub const MAX_DEMAND_PAGES: usize = 4_096;
+pub const DEMAND_BUF_U32S: usize = 184_328; // ~737 KB lock-free ray-guided demand buffer
 
 /// Voxel spacing s(L) = 0.001 * 2^L meters (Spec §2.2).
 #[inline]

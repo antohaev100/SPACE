@@ -1794,7 +1794,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                         handled_by_clipmap = true;
                         break;
                     } else if (page_val == GPU_PAGE_SURFACE_UNALLOC) {
-                        if (!demanded_this_step && demands_emitted < 4u) {
+                        if (!demanded_this_step && demands_emitted < 6u) {
                             emit_page_demand(k, tp);
                             demanded_this_step = true;
                             demands_emitted = demands_emitted + 1u;
@@ -1847,7 +1847,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                             handled_by_clipmap = true;
                             break;
                         } else if ((cell_val & GPU_CELL_UNBAKED_FLAG) != 0u) {
-                            if (!demanded_this_step && demands_emitted < 4u) {
+                            if (!demanded_this_step && demands_emitted < 6u) {
                                 emit_brick_demand(sub_idx, cell_idx);
                                 demanded_this_step = true;
                                 demands_emitted = demands_emitted + 1u;
