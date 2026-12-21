@@ -25,7 +25,7 @@ use crate::profiler::{GpuPassTimings, now_ms};
 pub const MAX_STARS_GPU: usize = 32;
 pub const MAX_PLANETS_GPU: usize = 32;
 pub const MAX_MOONS_GPU: usize = 32;
-pub const MATERIALS_PER_BODY: usize = 64;
+pub const MATERIALS_PER_BODY: usize = 128;
 pub const TOTAL_MATERIALS_GPU: usize = (MAX_PLANETS_GPU + MAX_MOONS_GPU) * MATERIALS_PER_BODY;
 
 pub const SDF_WGSL: &str = include_str!("shaders/sdf.wgsl");
@@ -1775,7 +1775,6 @@ mod gpu {
     struct BenchAnalyzeParamsGpu {
         width: u32,
         height: u32,
-        adapter_max_buffer_size: u64,
         has_prev: u32,
         check_normals: u32,
     }

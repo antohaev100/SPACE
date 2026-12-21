@@ -24,7 +24,7 @@ This document tracks **bugs, artifacts, and tooling issues** discovered during p
 | PG-009 | Fixed | SDF / Lipschitz | Hex basalt `floor()` step seams showed red `MODE_10_BRICK_ERROR` | `01af5a7` (`src/shaders/sdf.wgsl`) |
 | PG-010 | Fixed | Lighting / Material | Added zero-ray vertical cleavage striation & mineral speckle for basalt `mat_id == 55u` | `src/shaders/raymarch.wgsl` |
 | PG-011 | Suggestion | Scenarios / Biomes | Add dedicated Volcanic (`arch == 4u`) and Arid Canyon (`arch == 1u`) inspection scenarios | `src/profiler.rs` |
-| PG-012 | Suggestion | Materials | Only 6 free slots (`58..63`) remain in `MATERIALS_PER_BODY = 64`; expand to `128` (0 brick VRAM cost) | `src/renderer.rs`, `src/shaders/` |
+| PG-012 | Fixed | Materials | Expanded `MATERIALS_PER_BODY` from `64` to `128` (0 brick VRAM cost; slots `58..127` free) | `src/renderer.rs`, `src/shaders/` |
 | PG-013 | Suggestion | Hygiene | Minor compiler warnings: dead `system_material_key` and unused deps (`png`, `pollster`, `wgpu`) | `src/renderer.rs`, `Cargo.toml` |
 | PG-014 | Fixed | Realism / SDF | Added elbow bend, side stub & flutes to driftwood and angular/porous carving to coral | `src/shaders/sdf.wgsl` |
 
@@ -116,8 +116,9 @@ This document tracks **bugs, artifacts, and tooling issues** discovered during p
 - **Suggestion:** Add `19_procgen_volcanic` (inspecting basalt organ pipes, pahoehoe lava, and sulfur crust on `arch == 4u`) and `20_procgen_canyon` (stratified red sandstone mesas & columnar cacti on `arch == 1u`).
 
 ### PG-012 — Expand `MATERIALS_PER_BODY` from `64` to `128`
-- **Status:** **Suggestion**
-- **Finding:** After adding Mangroves (`52–54`), Columnar Basalt (`55`), Driftwood (`56`), and Coral Boulders (`57`), only **6 material slots (`58..63`)** remain free. The `rgba8snorm` brick atlas already encodes `mat_id` as `f32(mat_id) / 127.0`, so expanding `MATERIALS_PER_BODY` to `128` costs **zero** brick atlas VRAM.
+- **Status:** **Fixed**
+- **Finding:** After adding Mangroves (`52–54`), Columnar Basalt (`55`), Driftwood (`56`), and Coral Boulders (`57`), only 6 slots remained free in `MATERIALS_PER_BODY = 64`. The `rgba8snorm` brick atlas already encodes `mat_id` as `f32(mat_id) / 127.0`.
+- **Fix Applied:** Raised `MATERIALS_PER_BODY` to `128` in `src/renderer.rs` and `src/shaders/sdf.wgsl`, and raised the `fetch_baked_mat_id` clamp from `63u` to `127u` in `src/shaders/raymarch.wgsl`. Zero brick atlas VRAM increase; slots `58..127` (70 slots) are now free.
 - **Files:** `src/renderer.rs`, `src/shaders/sdf.wgsl`, `src/shaders/raymarch.wgsl`
 
 ### PG-013 — Minor compiler & Cargo warnings

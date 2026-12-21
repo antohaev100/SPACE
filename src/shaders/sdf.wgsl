@@ -60,7 +60,7 @@ struct MaterialPbr {
 };
 
 const MAX_PLANETS_GPU: u32 = 32u;
-const MATERIALS_PER_BODY: u32 = 64u;
+const MATERIALS_PER_BODY: u32 = 128u;
 
 fn body_material_base(kind: u32, idx: u32) -> u32 {
     return select(MAX_PLANETS_GPU + idx, idx, kind == 1u) * MATERIALS_PER_BODY;
