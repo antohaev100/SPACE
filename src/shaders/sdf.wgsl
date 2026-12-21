@@ -655,13 +655,31 @@ fn leaf_cluster_carve(p: vec3<f32>, phase: f32) -> f32 {
     return g1 * 0.22 + g2 * 0.09;
 }
 
+/// Precision-safe 2D hexagonal column height & edge distance (returns vec2(stepped_height_0_1, edge_dist_m))
+fn hex_basalt_column(u: f32, v: f32, cell_m: f32, seed: u32) -> vec2<f32> {
+    let hp = vec2<f32>(u, v) / cell_m;
+    let s = vec2<f32>(1.0, 1.7320508);
+    let h = s * 0.5;
+    let a = hp - s * floor(hp / s + 0.5);
+    let b = (hp - h) - s * floor((hp - h) / s + 0.5);
+    let use_a = dot(a, a) < dot(b, b);
+    let gv = select(b, a, use_a);
+    let id_f = floor((hp - gv) * 2.0 + 0.5);
+    let col_h = hash2(i32(id_f.x), i32(id_f.y), seed);
+    let ax = abs(gv.x);
+    let ay = abs(gv.y);
+    let hex_d = max(dot(vec2<f32>(ax, ay), normalize(s)), ax);
+    return vec2<f32>(col_h, (0.5 - hex_d) * cell_m);
+}
+
 /// Evaluates all 100% procedural hierarchical SDF prop layers (Layers 12..20 + multi-species realistic trees):
 ///   1.0 = Oak Trunk, 2.0 = Oak Branch, 3.0 = Oak Porous Canopy, 4.0 = Angular Boulder, 5.0 = Fern/Shrub,
 ///   6.0 = Angular Cobble, 7.0 = Fallen Leaf/Pinecone, 8.0 = Pebble/Acorn, 9.0 = Forest Humus Pellet,
 ///   10.0 = Grass Tussock, 11.0 = Gravel/Grit, 12.0 = Conifer Bark, 13.0 = Conifer Tiered Needles,
 ///   14.0 = Acacia Bark, 15.0 = Acacia Umbrella Canopy, 16.0 = Desert Columnar Cactus,
 ///   17.0 = Fallen Mossy Nurse Log, 18.0 = Wild Forest Mushroom,
-///   19.0 = Mangrove Prop-Root Bark, 20.0 = Mangrove Waxy Canopy, 21.0 = Tide-Line Oyster/Barnacle Shell.
+///   19.0 = Mangrove Prop-Root Bark, 20.0 = Mangrove Waxy Canopy, 21.0 = Tide-Line Oyster/Barnacle Shell,
+///   22.0 = Columnar Volcanic Basalt Outcrop.
 fn evaluate_body_props_ex(
     body: BodyGpu,
     p: vec3<f32>,
@@ -826,6 +844,51 @@ fn evaluate_body_props_ex(
                             d = d_canopy;
                             prop_id = 20.0;
                             prop_var = size_m;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // --- Layer 12e: Columnar Basalt Sea Cliffs & Hexagonal Organ-Pipe Outcrops ---
+    // Nested hierarchy: 4 km volcanic province -> 64 m outcrop cluster (at p_proj!) -> 16 m basalt stack -> 1.15 m hex columns.
+    // Smooth radial outcrop mask guarantees organic irregular headlands (never square cells).
+    let is_basalt_zone = (arch == 4u) || (wetness > 0.35 && ground_alt > -1.0 && ground_alt < 18.0 && sea_alt > -1.0 && sea_alt < 26.0 && body.biome_params.z < 0.45);
+    if (is_basalt_zone && voxel_spacing < 4.5 && base_sdf > -0.6 && base_sdf < 6.5) {
+        let w_stack = nyquist_weight(2.8, voxel_spacing);
+        if (w_stack > 0.005) {
+            let b_prov = value_noise_pow2_ge1(body.cam_cell_1m.xyz, body.cam_frac_1m.xyz + p_proj, 6u, 1.0 / 64.0, seed + 4099u);
+            if (b_prov > 0.14) {
+                let bpc = prop_cell_2d_ge1(cam_uv, frac_uv, 4u, 16.0, 0.0625);
+                let bh = hash2(bpc.id.x, bpc.id.y, seed + 4127u);
+                if (bh > 0.62) {
+                    let b_jx = (hash2(bpc.id.x, bpc.id.y, seed + 4139u) - 0.5) * 3.0;
+                    let b_jy = (hash2(bpc.id.x, bpc.id.y, seed + 4153u) - 0.5) * 3.0;
+                    let bl = bpc.duv - vec2<f32>(b_jx, b_jy);
+                    let br = length(bl);
+                    let b_rad = 3.4 + (bh - 0.62) * 5.2;
+                    let outcrop_fade = smoothstep(b_rad, b_rad * 0.42, br);
+                    if (outcrop_fade > 0.005) {
+                        let w_hex = nyquist_weight(0.85, voxel_spacing);
+                        let stack_h = (2.6 + (bh - 0.62) * 5.8) * w_stack;
+                        let h_env = stack_h * outcrop_fade;
+                        var col_h = h_env;
+                        if (w_hex > 0.01) {
+                            let hc = hex_basalt_column(bl.x, bl.y, 1.15, seed + 4177u + u32(bpc.id.x * 13 + bpc.id.y * 37));
+                            let q_steps = (floor(hc.x * 5.0) + 1.0) / 5.0;
+                            let bevel = smoothstep(0.0, 0.075, hc.y);
+                            let h_hex = stack_h * (0.45 + 0.55 * q_steps) * bevel * outcrop_fade;
+                            col_h = mix(h_env, h_hex, w_hex);
+                        }
+                        // Lipschitz-safe 0.72 scale factor for stepped vertical organ-pipe columns
+                        let d_col = (base_sdf - col_h) * 0.72;
+                        if (d_col < d) {
+                            d = d_col;
+                            if (col_h > 0.06) {
+                                prop_id = 22.0; // Columnar volcanic basalt
+                                prop_var = bh;
+                            }
                         }
                     }
                 }
