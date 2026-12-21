@@ -714,17 +714,20 @@ fn evaluate_body_props_ex(
     var prop_var: f32 = 0.0;
 
     // --- Layer 12d: Coastal Mangrove Stand (Tier 1 Dome -> Tier 2 Prop-Root Arches -> Tier 3 Carved Crown -> Tier 4 Root Shells) ---
-    // Inherits planet wetness, flora density, low coastal elevation (-0.6 .. 6.0 m above sea level),
-    // and warm tropical latitude from higher-order body/biome layers.
+    // Inherits planet wetness, flora density, low coastal elevation, and warm tropical latitude.
+    // Compute ground_alt directly beneath the point so canopies are NEVER sliced flat at y = 6.0 m!
     let sea_alt = d_sphere - ocean_lvl;
+    let ground_alt = (d_sphere - base_sdf) - ocean_lvl;
     let is_coastal_marsh = wetness > 0.50
         && body.ocean_params.y > 0.05
         && body.biome_params.y > 0.25
-        && sea_alt > -0.30
-        && sea_alt < 6.0
+        && ground_alt > -0.45
+        && ground_alt < 4.5
+        && sea_alt > -0.60
+        && sea_alt < 11.2
         && lat < 0.48;
 
-    if (is_coastal_marsh && voxel_spacing < 6.5 && base_sdf > -0.6 && base_sdf < 10.0) {
+    if (is_coastal_marsh && voxel_spacing < 6.5 && base_sdf > -0.6 && base_sdf < 10.5) {
         // Grouped randomness: 64 m coastal cove cluster projected to ground plane (zero horizontal slicing!)
         let cove_n = value_noise_pow2_ge1(body.cam_cell_1m.xyz, body.cam_frac_1m.xyz + p_proj, 6u, 1.0 / 64.0, seed + 3109u);
         if (cove_n > -0.35) {
@@ -743,43 +746,82 @@ fn evaluate_body_props_ex(
                     let mp = vec3<f32>(lx, base_sdf, lz);
 
                     let w_stand = nyquist_weight(3.2, voxel_spacing);
-                    let w_roots = nyquist_weight(0.32, voxel_spacing);
-                    let trunk_h = (3.4 + size_m * 1.9) * w_stand;
-                    let crown_r = (2.1 + size_m * 1.1) * w_stand;
+                    let w_roots = nyquist_weight(0.32, voxel_spacing);   // Tier 2: arched prop-root legs
+                    let w_carve = nyquist_weight(0.36, voxel_spacing);   // Tier 3: porous sunlit crown cutouts
+                    let w_shell = nyquist_weight(0.055, voxel_spacing);  // Tier 4: ant-scale tide-line shells on roots
+
+                    let trunk_h = (3.1 + size_m * 1.6) * w_stand;
+                    let crown_r = (1.85 + size_m * 0.95) * w_stand;
                     let lean = vec2<f32>(
                         (hash2(mpc.id.x, mpc.id.y, seed + 3191u) - 0.5) * 1.15,
                         (hash2(mpc.id.x, mpc.id.y, seed + 3203u) - 0.5) * 1.15,
                     );
-                    let root_hub = vec3<f32>(lean.x * 0.18, 1.40 * w_stand, lean.y * 0.18);
-                    let trunk_top = vec3<f32>(lean.x * 0.55, trunk_h, lean.y * 0.55);
                     let env_c = vec3<f32>(lean.x * 0.5, trunk_h + crown_r * 0.35, lean.y * 0.5);
                     let eq = mp - env_c;
-                    let d_env = (length(vec3<f32>(eq.x, eq.y * 1.45, eq.z)) - crown_r * 1.25) * 0.78;
-                    var d_wood = sd_taper_capsule(mp, root_hub, trunk_top, 0.26 * w_stand, 0.14 * w_stand) * 0.80;
-                    if (w_roots > 0.01) {
+                    // Tier 1 Volume-Preserving Coarse Envelope (fast dome for distant bricks)
+                    let d_env = (length(vec3<f32>(eq.x, eq.y * 1.45, eq.z)) - crown_r * 1.32) * 0.78;
+
+                    if (w_roots <= 0.005) {
+                        if (d_env < d) {
+                            d = d_env;
+                            prop_id = 20.0;
+                            prop_var = size_m;
+                        }
+                    } else {
+                        // Tier 2+: Elevated central trunk starting at prop-root junction (y = 1.45 m)
+                        let root_hub = vec3<f32>(lean.x * 0.18, 1.45 * w_stand, lean.y * 0.18);
+                        let trunk_top = vec3<f32>(lean.x * 0.55, trunk_h, lean.y * 0.55);
+                        var d_wood = sd_taper_capsule(mp, root_hub, trunk_top, 0.25 * w_stand, 0.13 * w_stand) * 0.80;
+
+                        // 5 Arched Prop-Root Legs fanning out from trunk hub into tidal mud & shallow water
                         let base_ang = mh * 6.2831853;
                         for (var ri: u32 = 0u; ri < 5u; ri = ri + 1u) {
                             let fr = f32(ri);
                             let ang = base_ang + fr * 1.2566 + 0.26 * sin(fr * 3.1 + mh * 9.0);
                             let r_dir = vec2<f32>(cos(ang), sin(ang));
-                            let r_span = (1.55 + 0.75 * size_m) * (0.85 + 0.22 * (fr % 2.0)) * w_stand;
+                            let r_span = (1.50 + 0.70 * size_m) * (0.85 + 0.22 * (fr % 2.0)) * w_stand;
                             let knee = root_hub + vec3<f32>(r_dir.x * r_span * 0.55, 0.28 * w_stand, r_dir.y * r_span * 0.55);
                             let foot = vec3<f32>(r_dir.x * r_span, -0.55, r_dir.y * r_span);
-                            let r_rad = (0.13 + 0.05 * size_m) * w_roots;
+                            let r_rad = (0.12 + 0.05 * size_m) * w_roots;
                             let d_leg1 = sd_taper_capsule(mp, root_hub, knee, r_rad * 1.15, r_rad * 0.88) * 0.80;
                             let d_leg2 = sd_taper_capsule(mp, knee, foot, r_rad * 0.88, r_rad * 0.62) * 0.80;
-                            d_wood = min(d_wood, min(d_leg1, d_leg2));
+                            d_wood = smin_poly(d_wood, min(d_leg1, d_leg2), 0.08 * w_roots);
                         }
-                    }
-                    if (d_wood < d) {
-                        d = d_wood;
-                        prop_id = 19.0;
-                        prop_var = size_m;
-                    }
-                    if (d_env < d) {
-                        d = d_env;
-                        prop_id = 20.0;
-                        prop_var = size_m;
+
+                        // Tier 3: Multi-lobe porous mangrove canopy refined inside exact Tier 1 envelope
+                        var d_canopy = 1e9;
+                        for (var li: u32 = 0u; li < 4u; li = li + 1u) {
+                            let fl = f32(li);
+                            let lang = base_ang + fl * 1.57 + 0.4;
+                            let l_off = vec3<f32>(cos(lang) * crown_r * 0.55, 0.30 + 0.28 * (fl % 2.0), sin(lang) * crown_r * 0.55);
+                            let l_rad = crown_r * (0.72 + 0.14 * (fl % 2.0));
+                            let lr = mp - (trunk_top + l_off);
+                            let carve = select(0.0, leaf_cluster_carve(lr * 1.2, mh + fl * 1.9) * (0.28 * l_rad) * w_carve, w_carve > 0.01);
+                            let d_lobe = (length(vec3<f32>(lr.x, lr.y * 1.45, lr.z)) - l_rad + carve) * 0.64;
+                            d_canopy = smin_poly(d_canopy, d_lobe, 0.22 * w_stand);
+                        }
+                        d_canopy = mix(d_env, d_canopy, w_roots);
+
+                        // Tier 4: Ant-scale tide-line oyster/barnacle nodules clustered on lower prop roots (y < 0.75 m)
+                        var is_shell = false;
+                        if (w_shell > 0.01 && base_sdf < 0.75 && d_wood < 0.12) {
+                            let sh_n = value_noise_pow2_lt1(body.cam_cell_1m.xyz, body.cam_frac_1m.xyz + p, 32i, 32.0, seed + 3251u);
+                            if (sh_n > 0.42) {
+                                d_wood = d_wood - (sh_n - 0.42) * 0.045 * w_shell;
+                                is_shell = true;
+                            }
+                        }
+
+                        if (d_wood < d) {
+                            d = d_wood;
+                            prop_id = select(19.0, 21.0, is_shell);
+                            prop_var = size_m;
+                        }
+                        if (d_canopy < d) {
+                            d = d_canopy;
+                            prop_id = 20.0;
+                            prop_var = size_m;
+                        }
                     }
                 }
             }
