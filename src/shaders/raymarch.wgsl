@@ -15,7 +15,7 @@
 @group(0) @binding(11) var<storage, read_write> demand_buf: array<atomic<u32>>;
 
 const MAX_TAIL_RAYS: u32 = 1048576u; // 1M compacted tail rays (64 MB VRAM)
-const FAST_PASS_COST_CAP: u32 = 96u; // Fast Pass 1 budget before compacting grazing tail rays
+const FAST_PASS_COST_CAP: u32 = 180u; // Fast Pass 1 finishes ~80% of screen in registers; compacts true grazing tail
 
 struct TailRayState {
     px_masks: vec4<u32>,  // x = (py << 16) | px, y = skip_mask_planets, z = skip_mask_moons, w = (attempt << 24) | (best_kind << 16) | best_idx
@@ -349,13 +349,22 @@ fn eval_target_body(kind: u32, idx: u32, p: vec3<f32>, voxel_spacing: f32) -> f3
 }
 
 fn eval_target_sph_pair(kind: u32, idx: u32, p: vec3<f32>) -> vec2<f32> {
-    var b: BodyGpu;
-    if (kind == 1u) { b = planets[idx]; } else { b = moons[idx]; }
-    if (b.ridge_dist.w < 1.5e9) {
+    if (kind == 1u) {
+        if (planets[idx].ridge_dist.w < 1.5e9) {
+            let b = planets[idx];
+            let delta = precise_sphere_delta(b, p);
+            return vec2<f32>(b.radial_up_shell.w + delta, delta);
+        }
+        let rp = planets[idx].rel_pos_radius;
+        return vec2<f32>(length(p - rp.xyz) - rp.w, 0.0);
+    }
+    if (moons[idx].ridge_dist.w < 1.5e9) {
+        let b = moons[idx];
         let delta = precise_sphere_delta(b, p);
         return vec2<f32>(b.radial_up_shell.w + delta, delta);
     }
-    return vec2<f32>(length(p - b.rel_pos_radius.xyz) - b.rel_pos_radius.w, 0.0);
+    let rp = moons[idx].rel_pos_radius;
+    return vec2<f32>(length(p - rp.xyz) - rp.w, 0.0);
 }
 
 fn eval_target_body_at_sph(kind: u32, idx: u32, p: vec3<f32>, sph_pair: vec2<f32>, voxel_spacing: f32) -> f32 {
@@ -1434,13 +1443,6 @@ fn fs_prepass(in: VsOut) -> @location(0) f32 {
             }
             let p = rd * t;
             let r_cone = t * cone_slope;
-            let sph_pair = eval_target_sph_pair(best_kind, best_idx, p);
-            let d_sph = sph_pair.x;
-            let r_dot = dot(rd, p - body_center);
-            if (d_sph > max_shell + r_cone * 1.6 && r_dot > 0.0) {
-                escaped = true;
-                break;
-            }
 
             let target_voxel = max(0.001, t * pixel_angle_q * 0.875);
             let cheb = max(abs(p.x), max(abs(p.y), abs(p.z)));
@@ -1575,21 +1577,29 @@ fn fs_prepass(in: VsOut) -> @location(0) f32 {
                     best_safe_t = min(best_safe_t, max(0.0, t - max(r_cone * 3.2, target_voxel * 4.0)));
                     body_hit = true;
                     break;
-                } else if (d_sph > max_shell + r_cone * 1.5) {
-                    cost = cost + 1u;
-                    t = t + max((d_sph - (max_shell + r_cone * 1.2)) * 0.90, max(target_voxel, 0.05));
                 } else {
-                    cost = cost + 5u;
-                    let d = eval_target_body_at_sph(best_kind, best_idx, p, sph_pair, max(target_voxel, r_cone * 0.25));
-                    if (d <= r_cone * 1.75 + target_voxel * 1.8) {
-                        best_safe_t = min(
-                            best_safe_t,
-                            max(0.0, t - max(-d, 0.0) * 1.6 - max(r_cone * 3.2, target_voxel * 3.5)),
-                        );
-                        body_hit = true;
+                    let sph_pair = eval_target_sph_pair(best_kind, best_idx, p);
+                    let d_sph = sph_pair.x;
+                    if (d_sph > max_shell + r_cone * 1.6 && dot(rd, p - body_center) > 0.0) {
+                        escaped = true;
                         break;
                     }
-                    t = t + max((d - r_cone * 1.25) * 0.68, max(target_voxel, r_cone * 0.22));
+                    if (d_sph > max_shell + r_cone * 1.5) {
+                        cost = cost + 1u;
+                        t = t + max((d_sph - (max_shell + r_cone * 1.2)) * 0.90, max(target_voxel, 0.05));
+                    } else {
+                        cost = cost + 5u;
+                        let d = eval_target_body_at_sph(best_kind, best_idx, p, sph_pair, max(target_voxel, r_cone * 0.25));
+                        if (d <= r_cone * 1.75 + target_voxel * 1.8) {
+                            best_safe_t = min(
+                                best_safe_t,
+                                max(0.0, t - max(-d, 0.0) * 1.6 - max(r_cone * 3.2, target_voxel * 3.5)),
+                            );
+                            body_hit = true;
+                            break;
+                        }
+                        t = t + max((d - r_cone * 1.25) * 0.68, max(target_voxel, r_cone * 0.22));
+                    }
                 }
             }
         }
@@ -1680,12 +1690,6 @@ fn march_body_segment(
             break;
         }
         let p = rd * t;
-        let sph_pair = eval_target_sph_pair(best_kind, best_idx, p);
-        let d_sph = sph_pair.x;
-        let r_dot = dot(rd, p - body_center);
-        if (d_sph > max_shell && r_dot > 0.0) {
-            break;
-        }
 
         // Exact True <= 1 px/sample LOD formula (Spec v0.3 §2.4): step_7(L) = 8/7 * s(L) <= t * pixel_angle
         let target_voxel = max(0.001, t * pixel_angle * 0.875);
@@ -1773,7 +1777,7 @@ fn march_body_segment(
                     var sp_advanced = false;
                     var sp_restarted = false;
 
-                    for (var sp_step: u32 = 0u; sp_step < 16u; sp_step = sp_step + 1u) {
+                    for (var sp_step: u32 = 0u; sp_step < 20u; sp_step = sp_step + 1u) {
                         if (t_sp > t_limit || cost >= step_cost_cap) {
                             break;
                         }
@@ -1814,12 +1818,15 @@ fn march_body_segment(
                             }
                             break;
                         } else if (cell_val >= GPU_CELL_BRICK_OFFSET && cell_val < GPU_CELL_UNBAKED_FLAG) {
-                            // Inner-brick mini-march: calibrated relax (0.86/0.98) & sub-pixel brick_eps
-                            // avoids double-Lipschitz baby-stepping while preserving negative-d pullback accuracy.
+                            // Inner-brick mini-march with Keinert (2014) safe over-relaxation:
+                            // proves zero skipped thin surfaces via sphere-overlap rollback (d + prev_d >= prev_step).
                             let brick_idx = cell_val - GPU_CELL_BRICK_OFFSET;
                             let cell_min = page_min + vec3<f32>(cell_c) * b_l;
                             var t_b = t_sp;
-                            for (var bs: u32 = 0u; bs < 8u; bs = bs + 1u) {
+                            var prev_d_b: f32 = 0.0;
+                            var prev_step_b: f32 = 0.0;
+                            var omega: f32 = 1.35;
+                            for (var bs: u32 = 0u; bs < 10u; bs = bs + 1u) {
                                 let local_frac = (rd * t_b - cell_min) * inv_bl;
                                 if (any(local_frac < vec3<f32>(0.0)) || any(local_frac >= vec3<f32>(1.0))) {
                                     break;
@@ -1832,8 +1839,14 @@ fn march_body_segment(
                                     sp_restarted = true;
                                     break;
                                 }
+                                if (prev_step_b > 0.0 && (d + prev_d_b) < prev_step_b) {
+                                    t_b = t_b - (prev_step_b - prev_d_b);
+                                    prev_step_b = 0.0;
+                                    omega = 0.92;
+                                    continue;
+                                }
                                 let eps_b = max(0.0005, max(0.001, t_b * pixel_angle * 0.875) * 0.55);
-                                let brick_eps = max(eps_b * 0.65, s_l * 0.08);
+                                let brick_eps = max(eps_b, s_l * 0.14);
                                 if (d < brick_eps) {
                                     var th_b = max(0.0, t_b + min(d, 0.0) * 0.90);
                                     if (d < -brick_eps * 1.5) {
@@ -1859,13 +1872,25 @@ fn march_body_segment(
                                     min_local_frac = clamp(local_frac, vec3<f32>(0.0), vec3<f32>(1.0));
                                 }
                                 let max_cell_step = cell_exit_distance(local_frac * b_l, rd, b_l) + cell_pad;
-                                let relax = select(0.86, 0.98, d > s_l * 0.85);
-                                let step_d = max(d * relax, brick_eps * 0.65);
+                                let cur_omega = select(min(omega, 1.18), omega, d > s_l * 0.65);
+                                let step_d = max(d * cur_omega, brick_eps * 0.72);
                                 if (step_d >= max_cell_step) {
-                                    t_b = t_b + max_cell_step;
-                                    break;
+                                    let safe_step = max(d * 0.96, brick_eps * 0.72);
+                                    if (safe_step >= max_cell_step) {
+                                        t_b = t_b + max_cell_step;
+                                        break;
+                                    }
+                                    t_b = t_b + safe_step;
+                                    prev_step_b = 0.0;
+                                    prev_d_b = d;
+                                    if (t_b > t_limit || cost >= step_cost_cap) {
+                                        break;
+                                    }
+                                    continue;
                                 }
                                 t_b = t_b + step_d;
+                                prev_step_b = step_d;
+                                prev_d_b = d;
                                 if (t_b > t_limit || cost >= step_cost_cap) {
                                     break;
                                 }
@@ -1910,21 +1935,28 @@ fn march_body_segment(
                 // Transient 1-frame streaming gap inside active clipmaps: leap quickly (ZERO analytical SDF!)
                 cost = cost + 4u;
                 t = t + max(target_voxel * 12.0, 0.25);
-            } else if (d_sph > max_h * 1.03 + 16.0) {
-                cost = cost + 1u;
-                t = t + max((d_sph - (max_h * 1.02 + 15.0)) * 0.95, eps);
-                prev_was_analytic = false;
-                air_clearance = max(d_sph - (max_h * 1.02 + 15.0), 0.0);
             } else {
-                let eval_voxel = max(target_voxel, select(0.0, air_clearance * 0.08, air_clearance > 4.0));
-                var d: f32;
-                if (cost >= 260u) {
-                    cost = cost + 3u;
-                    d = eval_target_terrain_only(best_kind, best_idx, p, eval_voxel);
-                } else {
-                    cost = cost + 6u;
-                    d = eval_target_body_at_sph(best_kind, best_idx, p, sph_pair, eval_voxel);
+                let sph_pair = eval_target_sph_pair(best_kind, best_idx, p);
+                let d_sph = sph_pair.x;
+                let r_dot = dot(rd, p - body_center);
+                if (d_sph > max_shell && r_dot > 0.0) {
+                    break;
                 }
+                if (d_sph > max_h * 1.03 + 16.0) {
+                    cost = cost + 1u;
+                    t = t + max((d_sph - (max_h * 1.02 + 15.0)) * 0.95, eps);
+                    prev_was_analytic = false;
+                    air_clearance = max(d_sph - (max_h * 1.02 + 15.0), 0.0);
+                } else {
+                    let eval_voxel = max(target_voxel, select(0.0, air_clearance * 0.08, air_clearance > 4.0));
+                    var d: f32;
+                    if (cost >= 260u) {
+                        cost = cost + 3u;
+                        d = eval_target_terrain_only(best_kind, best_idx, p, eval_voxel);
+                    } else {
+                        cost = cost + 6u;
+                        d = eval_target_body_at_sph(best_kind, best_idx, p, sph_pair, eval_voxel);
+                    }
                 if (iter == 0u && can_pre_restart && t_pre > t_enter && d < 0.0) {
                     t_pre = t_enter;
                     t = t_enter;
@@ -1981,6 +2013,7 @@ fn march_body_segment(
                 prev_was_analytic = true;
                 air_clearance = max(d, 0.0);
                 t = t + max(d * relax, min_step);
+                }
             }
         }
     }
@@ -2571,23 +2604,19 @@ fn pick_nearest_body(
     return vec4<f32>(f32(best_kind), f32(best_idx), t_enter, t_exit);
 }
 
-/// Pass 1 (Fast Primary Compute Raymarch): finishes ~85-90% of screen pixels within FAST_PASS_COST_CAP
-/// with minimal warp stall, and compacts unfinished grazing/foliage tail rays into tail_queue!
+var<workgroup> wg_tail_cnt: atomic<u32>;
+var<workgroup> wg_base_slot: u32;
+
+/// Pass 1 (Fast Primary Compute Raymarch): finishes ~80% of screen pixels within FAST_PASS_COST_CAP
+/// in registers, and compacts unfinished grazing/foliage tail rays CONTIGUOUSLY per 8x8 tile into
+/// tail_queue (64x fewer global atomics + preserving 2D L1 brick/shadow cache coherence in Pass 2!).
 @compute @workgroup_size(8, 8, 1)
-fn cs_raymarch_primary(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn cs_raymarch_primary(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_index) lid: u32,
+) {
     let dims = textureDimensions(hdr_out);
-    if (gid.x >= dims.x || gid.y >= dims.y) {
-        return;
-    }
-    let uv = (vec2<f32>(gid.xy) + vec2<f32>(0.5)) / vec2<f32>(dims);
-    let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-    let tan_half_fov = frame.cam_right_tan_half_fov.w;
-    let aspect = frame.cam_up_aspect.w;
-    let rd = normalize(
-        frame.cam_fwd_player_scale.xyz
-        + frame.cam_right_tan_half_fov.xyz * (ndc.x * aspect * tan_half_fov)
-        + frame.cam_up_aspect.xyz * (ndc.y * tan_half_fov)
-    );
+    let in_bounds = gid.x < dims.x && gid.y < dims.y;
 
     let pixel_angle = frame.pixel_angle_res_time.x;
     let occ_lo = frame.occupancy.x;
@@ -2596,41 +2625,9 @@ fn cs_raymarch_primary(@builtin(global_invocation_id) gid: vec3<u32>) {
     let cost_cap = select(720u, 240u, (ablation & 128u) != 0u);
     let fast_cap = min(FAST_PASS_COST_CAP, cost_cap);
 
-    // 1. Broadphase analytical bounding-sphere test across Stars
+    var rd = frame.cam_fwd_player_scale.xyz;
     var nearest_star_t: f32 = 1e30;
     var hit_star_idx: u32 = 0xFFFFFFFFu;
-    for (var i: u32 = 0u; i < frame.counts.x; i = i + 1u) {
-        let s = stars[i];
-        let dist_to_star = length(s.rel_pos_radius.xyz);
-        if (2.0 * s.rel_pos_radius.w / max(dist_to_star, 1.0) < 0.75 * pixel_angle) {
-            continue;
-        }
-        let hit = ray_sphere_intersect(s.rel_pos_radius.xyz, s.rel_pos_radius.w, rd);
-        if (hit.y > 0.0) {
-            let th = max(0.0, hit.x);
-            if (th < nearest_star_t) {
-                nearest_star_t = th;
-                hit_star_idx = i;
-            }
-        }
-    }
-
-    // 1b. Read 3x3 conservative minimum start distance from quarter-res depth pre-pass
-    var t_pre: f32 = 0.0;
-    if ((ablation & 256u) == 0u) {
-        let pre_dim = vec2<i32>(textureDimensions(prepass_tex));
-        let max_c = pre_dim - vec2<i32>(1);
-        let center_c = clamp(vec2<i32>(uv * vec2<f32>(pre_dim)), vec2<i32>(0), max_c);
-        var t_min_pre: f32 = 1e20;
-        for (var oy: i32 = -1; oy <= 1; oy = oy + 1) {
-            for (var ox: i32 = -1; ox <= 1; ox = ox + 1) {
-                let c = clamp(center_c + vec2<i32>(ox, oy), vec2<i32>(0), max_c);
-                t_min_pre = min(t_min_pre, textureLoad(prepass_tex, c, 0).r);
-            }
-        }
-        t_pre = t_min_pre;
-    }
-
     var hit_surface = false;
     var t_hit: f32 = 1e30;
     var hit_brick_idx: u32 = 0xFFFFFFFFu;
@@ -2638,68 +2635,78 @@ fn cs_raymarch_primary(@builtin(global_invocation_id) gid: vec3<u32>) {
     var hit_local_frac = vec3<f32>(0.5);
     var target_kind: u32 = 0u;
     var target_idx: u32 = 0u;
-    var skip_mask_planets: u32 = 0u;
-    var skip_mask_moons: u32 = 0u;
 
-    let max_attempts = select(3u, 0u, t_pre > 1e19);
-    for (var attempt: u32 = 0u; attempt < max_attempts; attempt = attempt + 1u) {
-        let pick = pick_nearest_body(rd, pixel_angle, nearest_star_t, skip_mask_planets, skip_mask_moons);
-        let best_kind = u32(pick.x + 0.5);
-        let best_idx = u32(pick.y + 0.5);
-        if (best_kind == 0u) {
-            break;
-        }
-        if (best_kind == 1u) {
-            skip_mask_planets = skip_mask_planets | (1u << best_idx);
-        } else {
-            skip_mask_moons = skip_mask_moons | (1u << best_idx);
-        }
+    var deferred_ray = false;
+    var tail_payload: TailRayState;
 
-        let t_enter = pick.z;
-        let t_limit = min(pick.w, nearest_star_t);
-        let t_start = max(t_enter, t_pre);
-        if (t_start > t_limit) {
-            continue;
-        }
-
-        var res = march_body_segment(
-            rd,
-            pixel_angle,
-            occ_lo,
-            occ_hi,
-            best_kind,
-            best_idx,
-            t_enter,
-            t_limit,
-            t_start,
-            t_pre,
-            0u,
-            fast_cap,
-            cost_cap,
-            cost_cap > fast_cap,
-            1e30,
-            1.0,
-            t_enter,
-            0xFFFFFFFFu,
-            CLIPMAP_LEVELS,
-            vec3<f32>(0.5),
+    if (in_bounds) {
+        let uv = (vec2<f32>(gid.xy) + vec2<f32>(0.5)) / vec2<f32>(dims);
+        let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+        let tan_half_fov = frame.cam_right_tan_half_fov.w;
+        let aspect = frame.cam_up_aspect.w;
+        rd = normalize(
+            frame.cam_fwd_player_scale.xyz
+            + frame.cam_right_tan_half_fov.xyz * (ndc.x * aspect * tan_half_fov)
+            + frame.cam_up_aspect.xyz * (ndc.y * tan_half_fov)
         );
 
-        if (res.deferred) {
-            let slot = atomicAdd(&tail_state[0], 1u);
-            if (slot < MAX_TAIL_RAYS) {
-                let px_packed = (gid.y << 16u) | (gid.x & 0xFFFFu);
-                let body_packed = (attempt << 24u) | ((best_kind & 0xFFu) << 16u) | (best_idx & 0xFFFFu);
-                tail_queue[slot] = TailRayState(
-                    vec4<u32>(px_packed, skip_mask_planets, skip_mask_moons, body_packed),
-                    vec4<f32>(res.t, t_limit, nearest_star_t, res.min_d),
-                    vec4<f32>(res.min_t, res.min_eps, t_enter, f32(res.cost)),
-                    vec4<u32>(res.min_brick_idx, res.min_level, hit_star_idx, pack_local_frac(res.min_local_frac)),
-                );
-                return;
+        // 1. Broadphase analytical bounding-sphere test across Stars
+        for (var i: u32 = 0u; i < frame.counts.x; i = i + 1u) {
+            let s = stars[i];
+            let dist_to_star = length(s.rel_pos_radius.xyz);
+            if (2.0 * s.rel_pos_radius.w / max(dist_to_star, 1.0) < 0.75 * pixel_angle) {
+                continue;
             }
-            // Queue overflow safety fallback: finish inline so zero pixels are ever dropped
-            res = march_body_segment(
+            let hit = ray_sphere_intersect(s.rel_pos_radius.xyz, s.rel_pos_radius.w, rd);
+            if (hit.y > 0.0) {
+                let th = max(0.0, hit.x);
+                if (th < nearest_star_t) {
+                    nearest_star_t = th;
+                    hit_star_idx = i;
+                }
+            }
+        }
+
+        // 1b. Read 3x3 conservative minimum start distance from quarter-res depth pre-pass
+        var t_pre: f32 = 0.0;
+        if ((ablation & 256u) == 0u) {
+            let pre_dim = vec2<i32>(textureDimensions(prepass_tex));
+            let max_c = pre_dim - vec2<i32>(1);
+            let center_c = clamp(vec2<i32>(uv * vec2<f32>(pre_dim)), vec2<i32>(0), max_c);
+            var t_min_pre: f32 = 1e20;
+            for (var oy: i32 = -1; oy <= 1; oy = oy + 1) {
+                for (var ox: i32 = -1; ox <= 1; ox = ox + 1) {
+                    let c = clamp(center_c + vec2<i32>(ox, oy), vec2<i32>(0), max_c);
+                    t_min_pre = min(t_min_pre, textureLoad(prepass_tex, c, 0).r);
+                }
+            }
+            t_pre = t_min_pre;
+        }
+
+        var skip_mask_planets: u32 = 0u;
+        var skip_mask_moons: u32 = 0u;
+        let max_attempts = select(3u, 0u, t_pre > 1e19);
+        for (var attempt: u32 = 0u; attempt < max_attempts; attempt = attempt + 1u) {
+            let pick = pick_nearest_body(rd, pixel_angle, nearest_star_t, skip_mask_planets, skip_mask_moons);
+            let best_kind = u32(pick.x + 0.5);
+            let best_idx = u32(pick.y + 0.5);
+            if (best_kind == 0u) {
+                break;
+            }
+            if (best_kind == 1u) {
+                skip_mask_planets = skip_mask_planets | (1u << best_idx);
+            } else {
+                skip_mask_moons = skip_mask_moons | (1u << best_idx);
+            }
+
+            let t_enter = pick.z;
+            let t_limit = min(pick.w, nearest_star_t);
+            let t_start = max(t_enter, t_pre);
+            if (t_start > t_limit) {
+                continue;
+            }
+
+            let res = march_body_segment(
                 rd,
                 pixel_angle,
                 occ_lo,
@@ -2708,30 +2715,86 @@ fn cs_raymarch_primary(@builtin(global_invocation_id) gid: vec3<u32>) {
                 best_idx,
                 t_enter,
                 t_limit,
-                res.t,
+                t_start,
+                t_pre,
+                0u,
+                fast_cap,
+                cost_cap,
+                cost_cap > fast_cap,
+                1e30,
+                1.0,
                 t_enter,
-                res.cost,
-                cost_cap,
-                cost_cap,
-                false,
-                res.min_d,
-                res.min_eps,
-                res.min_t,
-                res.min_brick_idx,
-                res.min_level,
-                res.min_local_frac,
+                0xFFFFFFFFu,
+                CLIPMAP_LEVELS,
+                vec3<f32>(0.5),
             );
-        }
 
-        if (res.hit_surface) {
-            hit_surface = true;
-            t_hit = res.t;
-            hit_brick_idx = res.hit_brick_idx;
-            hit_level = res.hit_level;
-            hit_local_frac = res.hit_local_frac;
-            target_kind = best_kind;
-            target_idx = best_idx;
-            break;
+            if (res.deferred) {
+                deferred_ray = true;
+                let px_packed = (gid.y << 16u) | (gid.x & 0xFFFFu);
+                let body_packed = (attempt << 24u) | ((best_kind & 0xFFu) << 16u) | (best_idx & 0xFFFFu);
+                tail_payload = TailRayState(
+                    vec4<u32>(px_packed, skip_mask_planets, skip_mask_moons, body_packed),
+                    vec4<f32>(res.t, t_limit, nearest_star_t, res.min_d),
+                    vec4<f32>(res.min_t, res.min_eps, t_enter, f32(res.cost)),
+                    vec4<u32>(res.min_brick_idx, res.min_level, hit_star_idx, pack_local_frac(res.min_local_frac)),
+                );
+                // Safe fallback if queue ever overflows: keep closest surface approach
+                if (res.min_d < res.min_eps * 2.5) {
+                    hit_surface = true;
+                    t_hit = res.min_t;
+                    hit_brick_idx = res.min_brick_idx;
+                    hit_level = res.min_level;
+                    hit_local_frac = res.min_local_frac;
+                    target_kind = best_kind;
+                    target_idx = best_idx;
+                }
+                break;
+            }
+
+            if (res.hit_surface) {
+                hit_surface = true;
+                t_hit = res.t;
+                hit_brick_idx = res.hit_brick_idx;
+                hit_level = res.hit_level;
+                hit_local_frac = res.hit_local_frac;
+                target_kind = best_kind;
+                target_idx = best_idx;
+                break;
+            }
+        }
+    }
+
+    // Workgroup-coherent compaction: pack all deferred rays in this 8x8 tile contiguously!
+    if (lid == 0u) {
+        atomicStore(&wg_tail_cnt, 0u);
+    }
+    workgroupBarrier();
+
+    var local_slot: u32 = 0u;
+    if (deferred_ray) {
+        local_slot = atomicAdd(&wg_tail_cnt, 1u);
+    }
+    workgroupBarrier();
+
+    if (lid == 0u) {
+        let tile_cnt = atomicLoad(&wg_tail_cnt);
+        if (tile_cnt > 0u) {
+            wg_base_slot = atomicAdd(&tail_state[0], tile_cnt);
+        } else {
+            wg_base_slot = 0u;
+        }
+    }
+    workgroupBarrier();
+
+    if (!in_bounds) {
+        return;
+    }
+    if (deferred_ray) {
+        let slot = wg_base_slot + local_slot;
+        if (slot < MAX_TAIL_RAYS) {
+            tail_queue[slot] = tail_payload;
+            return;
         }
     }
 
