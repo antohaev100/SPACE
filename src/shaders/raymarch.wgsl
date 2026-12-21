@@ -2186,7 +2186,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 let fine_w = smoothstep(1.2, 0.02, hit_voxel);
                 let mid_w = smoothstep(28.0, 0.25, hit_voxel);
 
-                if (hit_mat_id == 14u || hit_mat_id == 16u || hit_mat_id == 31u || hit_mat_id == 33u) {
+                if (hit_mat_id == 14u || hit_mat_id == 16u || hit_mat_id == 31u || hit_mat_id == 33u || hit_mat_id == 53u) {
                     // Porous 3D leafy cluster dapple + interior crown darkening + crisp leaf-facet normal breakup
                     let leaf_macro = value_noise_pow2_ge1(body.cam_cell_1m.xyz, mp, 1u, 0.5, s_m + 3307u);
                     let leaf_clump = value_noise_pow2_lt1(body.cam_cell_1m.xyz, mp, 4i, 4.0, s_m + 3343u);
@@ -2202,7 +2202,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                         let nz = value_noise_pow2_lt1(body.cam_cell_1m.xyz, mp + r_bitang * 0.06, 8i, 8.0, s_m + 3389u) - m_fine;
                         shade_n = normalize(normal + (r_tang * nx + r_bitang * nz) * (0.42 * ln_w));
                     }
-                } else if (hit_mat_id == 12u || hit_mat_id == 13u || hit_mat_id == 30u || hit_mat_id == 32u || hit_mat_id == 35u) {
+                } else if (hit_mat_id == 12u || hit_mat_id == 13u || hit_mat_id == 30u || hit_mat_id == 32u || hit_mat_id == 35u || hit_mat_id == 52u || hit_mat_id == 56u) {
                     // Furrowed tree bark + horizontal birch/acacia lenticels (32) + upward-facing lichen & moss
                     let wp_b = vec3<f32>(body.cam_cell_1m.xyz & vec3<i32>(255)) + mp;
                     let h_coord = dot(wp_b, r_up);
@@ -2318,6 +2318,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                     } else {
                         albedo = albedo * (0.76 + 0.48 * m_mid);
                     }
+                } else if (hit_mat_id == 55u) {
+                    // Columnar basalt vertical cleavage striations & mineral grain lift (PG-010)
+                    let vert_stri = sin(dot(mp, r_tang) * 9.5 + m_mid * 4.0) * 0.5 + 0.5;
+                    let speckle = (m_mid * 0.55 + m_fine * 0.45) - 0.5;
+                    albedo = albedo * (0.88 + 0.34 * vert_stri + speckle * 0.36 * det_fade);
+                    let bw = smoothstep(2.5, 0.02, hit_voxel) * det_fade;
+                    shade_n = normalize(normal + (r_tang * (vert_stri - 0.5) + r_bitang * speckle) * (0.22 * bw));
                 } else if (hit_mat_id == 11u && body.ocean_params.z < 0.50) {
                     // Dry salt-flat polygonal evaporite crust cracks
                     let wp_p = vec3<f32>(body.cam_cell_1m.xyz & vec3<i32>(255)) + mp;

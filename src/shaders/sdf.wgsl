@@ -921,38 +921,52 @@ fn evaluate_body_props_ex(
         let w_drift = nyquist_weight(0.32, voxel_spacing);
         if (w_coral > 0.005 || w_drift > 0.005) {
             let shore_cl = value_noise_pow2_ge1(body.cam_cell_1m.xyz, body.cam_frac_1m.xyz + p_proj, 5u, 1.0 / 32.0, seed + 4513u);
-            if (shore_cl > -0.15) {
+            if (shore_cl > 0.02) {
                 let dpc = prop_cell_2d_ge1(cam_uv, frac_uv, 3u, 8.0, 0.125);
                 if (max(abs(dpc.duv.x), abs(dpc.duv.y)) < 3.7) {
                     let dh = hash2(dpc.id.x, dpc.id.y, seed + 4547u);
-                    if (dh > 0.58 && w_drift > 0.01 && dh < 0.78) {
-                        // Sun-bleached driftwood log resting half-buried along the wet waterline
+                    if (dh > 0.62 && w_drift > 0.01 && dh < 0.80) {
+                        // Organic bent driftwood log with broken side branch stub (PG-014)
                         let jx = (hash2(dpc.id.x, dpc.id.y, seed + 4561u) - 0.5) * 1.8;
                         let jy = (hash2(dpc.id.x, dpc.id.y, seed + 4567u) - 0.5) * 1.8;
                         let ang = dh * 6.2831853 * 3.7;
                         let ld = vec2<f32>(cos(ang), sin(ang));
-                        let len = (1.15 + (dh - 0.58) * 6.5) * w_drift;
-                        let rad = (0.10 + (dh - 0.58) * 0.45) * w_drift;
-                        let lp = vec3<f32>(dpc.duv.x - jx, base_sdf - rad * 0.25, dpc.duv.y - jy);
-                        let la = vec3<f32>(-ld.x * len, 0.0, -ld.y * len);
-                        let lb = vec3<f32>(ld.x * len, 0.06 * w_drift, ld.y * len);
-                        let d_log = sd_taper_capsule(lp, la, lb, rad, rad * 0.62) * 0.85;
+                        let lp_dir = vec2<f32>(-ld.y, ld.x);
+                        let len = (1.10 + (dh - 0.62) * 5.8) * w_drift;
+                        let rad = (0.10 + (dh - 0.62) * 0.42) * w_drift;
+                        let bow = sin(dh * 19.3) * 0.34 * w_drift;
+                        let lp = vec3<f32>(dpc.duv.x - jx, base_sdf - rad * 0.20, dpc.duv.y - jy);
+                        let la = vec3<f32>(-ld.x * len, 0.02 * w_drift, -ld.y * len);
+                        let lmid = vec3<f32>(lp_dir.x * bow, 0.09 * w_drift, lp_dir.y * bow);
+                        let lb = vec3<f32>(ld.x * len, 0.04 * w_drift, ld.y * len);
+                        let d_seg1 = sd_taper_capsule(lp, la, lmid, rad, rad * 0.86);
+                        let d_seg2 = sd_taper_capsule(lp, lmid, lb, rad * 0.86, rad * 0.52);
+                        let stub_side = select(-1.0, 1.0, fract(dh * 13.7) > 0.5);
+                        let lstub = lmid + vec3<f32>((ld.x * 0.45 + lp_dir.x * stub_side * 0.85) * 0.65 * w_drift, 0.22 * w_drift, (ld.y * 0.45 + lp_dir.y * stub_side * 0.85) * 0.65 * w_drift);
+                        let d_stub = sd_taper_capsule(lp, lmid, lstub, rad * 0.58, rad * 0.24);
+                        let w_flute = nyquist_weight(0.14, voxel_spacing);
+                        let flute = 0.012 * sin((lp.x * ld.y - lp.z * ld.x) * 28.0 + dh * 11.0) * w_flute;
+                        let d_log = (min(min(d_seg1, d_seg2), d_stub) + flute) * 0.78;
                         if (d_log < d) {
                             d = d_log;
                             prop_id = 23.0; // Sun-bleached coastal driftwood
-                            prop_var = (dh - 0.58) * 5.0;
+                            prop_var = (dh - 0.62) * 5.0;
                         }
-                    } else if (dh >= 0.74 && w_coral > 0.01) {
-                        // Eroded pale tide-pool limestone / coral boulder mound
+                    } else if (dh >= 0.78 && w_coral > 0.01) {
+                        // Eroded angular/porous tide-pool limestone & coral boulder (PG-014)
                         let jx = (hash2(dpc.id.x, dpc.id.y, seed + 4583u) - 0.5) * 2.4;
                         let jy = (hash2(dpc.id.x, dpc.id.y, seed + 4591u) - 0.5) * 2.4;
-                        let r_b = (0.34 + (dh - 0.74) * 2.1) * w_coral;
-                        let bp = vec3<f32>(dpc.duv.x - jx, (base_sdf - r_b * 0.18) * 1.42, dpc.duv.y - jy);
-                        let d_boulder = (length(bp) - r_b) * 0.78;
+                        let r_b = (0.36 + (dh - 0.78) * 2.2) * w_coral;
+                        let bp = vec3<f32>(dpc.duv.x - jx, (base_sdf - r_b * 0.16) * 1.38, dpc.duv.y - jy);
+                        let w_pore = nyquist_weight(0.24, voxel_spacing);
+                        let n_rot = vec3<f32>(sin(dh * 11.0), 0.35, cos(dh * 11.0));
+                        let facet = (abs(dot(bp, normalize(n_rot))) * 0.22 + abs(bp.x * 0.4 - bp.z * 0.35) * 0.18) * w_coral;
+                        let carve = select(0.0, leaf_cluster_carve(bp * (1.7 / max(r_b, 0.15)), dh * 6.7) * (0.18 * r_b) * w_pore, w_pore > 0.01);
+                        let d_boulder = (length(bp) - r_b + facet + carve) * 0.66;
                         if (d_boulder < d) {
                             d = d_boulder;
                             prop_id = 24.0; // Tide-pool coral/limestone boulder
-                            prop_var = (dh - 0.74) * 3.8;
+                            prop_var = (dh - 0.78) * 4.5;
                         }
                     }
                 }

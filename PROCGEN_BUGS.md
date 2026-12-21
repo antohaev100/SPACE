@@ -22,11 +22,11 @@ This document tracks **bugs, artifacts, and tooling issues** discovered during p
 | PG-007 | Documented | CLI UX | `--debug-views` rejects numeric IDs and `--out-dir` after `--` is forwarded to `perf_bench` | `tools/colab_github_client.py` / `perf_bench` |
 | PG-008 | Open | Test Harness | `15_procgen_trees_rocks` fails `vis` gate only due to stale golden reference diff (`diff_mean: 0.140`) | `golden_refs/` on Colab |
 | PG-009 | Fixed | SDF / Lipschitz | Hex basalt `floor()` step seams showed red `MODE_10_BRICK_ERROR` | `01af5a7` (`src/shaders/sdf.wgsl`) |
-| PG-010 | Partial | Lighting / Material | Sun-away vertical basalt faces look dark; brightened slot `55` & moved scenario 18 to sunlit arc | `src/renderer.rs`, `src/profiler.rs` |
+| PG-010 | Fixed | Lighting / Material | Added zero-ray vertical cleavage striation & mineral speckle for basalt `mat_id == 55u` | `src/shaders/raymarch.wgsl` |
 | PG-011 | Suggestion | Scenarios / Biomes | Add dedicated Volcanic (`arch == 4u`) and Arid Canyon (`arch == 1u`) inspection scenarios | `src/profiler.rs` |
 | PG-012 | Suggestion | Materials | Only 6 free slots (`58..63`) remain in `MATERIALS_PER_BODY = 64`; expand to `128` (0 brick VRAM cost) | `src/renderer.rs`, `src/shaders/` |
 | PG-013 | Suggestion | Hygiene | Minor compiler warnings: dead `system_material_key` and unused deps (`png`, `pollster`, `wgpu`) | `src/renderer.rs`, `Cargo.toml` |
-| PG-014 | Suggestion | Realism / SDF | Driftwood logs read too straight/cylindrical and coral boulders too smooth/domed | `src/shaders/sdf.wgsl` |
+| PG-014 | Fixed | Realism / SDF | Added elbow bend, side stub & flutes to driftwood and angular/porous carving to coral | `src/shaders/sdf.wgsl` |
 
 ---
 
