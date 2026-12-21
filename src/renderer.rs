@@ -1265,12 +1265,12 @@ fn populate_body_materials(
         0.28,
     );
 
-    // 55: Columnar Volcanic Basalt Outcrop (weathered dark slate-charcoal so hex facets catch sunlight clearly)
+    // 55: Columnar Volcanic Basalt Outcrop (weathered slate-charcoal so hex facets catch sky & sunlight clearly)
     out[55] = make_pbr(
-        mix3([0.115, 0.120, 0.128], scale3(pal.ridge, 0.45), 0.22),
+        mix3([0.145, 0.150, 0.160], scale3(pal.ridge, 0.48), 0.22),
         0.04,
-        0.78,
-        0.22,
+        0.82,
+        0.20,
         1.0,
         0.06,
         z3,
@@ -1281,6 +1281,42 @@ fn populate_body_materials(
         0.0,
         0.10,
         0.28,
+    );
+
+    // 56: Sun-Bleached Coastal Driftwood (silvery weathered grey-tan barkless timber)
+    out[56] = make_pbr(
+        [0.24, 0.22, 0.19],
+        0.0,
+        0.88,
+        0.10,
+        1.0,
+        0.04,
+        z3,
+        0.0,
+        z3,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.26,
+    );
+
+    // 57: Eroded Tide-Pool Coral / Limestone Boulder (warm pale reef carbonate stone)
+    out[57] = make_pbr(
+        mix3([0.42, 0.39, 0.33], scale3(pal.plain, 0.95), 0.25),
+        0.0,
+        0.84,
+        0.16,
+        1.0,
+        0.05,
+        z3,
+        0.0,
+        z3,
+        0.0,
+        3.0,
+        0.0,
+        0.08,
+        0.30,
     );
 }
 

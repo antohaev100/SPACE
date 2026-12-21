@@ -1479,13 +1479,13 @@ fn apply_procgen_basalt_pose(
     } else {
         ((tick - warmup) as f64 / measure.saturating_sub(1).max(1) as f64).clamp(0.0, 1.0)
     };
-    let dist = 28.0 * (8.5 / 28.0_f64).powf(u);
-    let ang = -0.15 + u * 0.85;
+    let dist = 28.0 * (12.5 / 28.0_f64).powf(u);
+    let ang = -0.25 + u * 0.65;
     let horiz_sun = v3_norm(v3_sub(sun_dir, v3_scale(obj_up, v3_dot(sun_dir, obj_up))));
     let side = v3_norm(v3_cross(obj_up, horiz_sun));
     let cam_dir = v3_norm(v3_add(v3_scale(horiz_sun, ang.cos()), v3_scale(side, ang.sin())));
 
-    let cam_h = (dist * 0.48).clamp(6.8, 14.0);
+    let cam_h = (dist * 0.42).clamp(6.8, 13.5);
     let mut pos = v3_add(v3_add(obj_base, v3_scale(cam_dir, dist)), v3_scale(obj_up, cam_h));
     let ground_d = evaluate_solar_system_sdf(pos, system, 0.02).distance;
     if ground_d < 6.5 {

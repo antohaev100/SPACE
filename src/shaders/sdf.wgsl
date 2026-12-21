@@ -677,7 +677,8 @@ fn sd_hex_prism_y(p: vec3<f32>, r: f32, top_h: f32) -> f32 {
 ///   14.0 = Acacia Bark, 15.0 = Acacia Umbrella Canopy, 16.0 = Desert Columnar Cactus,
 ///   17.0 = Fallen Mossy Nurse Log, 18.0 = Wild Forest Mushroom,
 ///   19.0 = Mangrove Prop-Root Bark, 20.0 = Mangrove Waxy Canopy, 21.0 = Tide-Line Oyster/Barnacle Shell,
-///   22.0 = Columnar Volcanic Basalt Outcrop.
+///   22.0 = Columnar Volcanic Basalt Outcrop, 23.0 = Sun-Bleached Coastal Driftwood,
+///   24.0 = Tide-Pool Coral/Limestone Boulder.
 fn evaluate_body_props_ex(
     body: BodyGpu,
     p: vec3<f32>,
@@ -898,6 +899,60 @@ fn evaluate_body_props_ex(
                             d = d_basalt;
                             prop_id = 22.0; // Columnar volcanic basalt
                             prop_var = bh;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // --- Layer 12f: Coastal Tide-Pool Driftwood & Eroded Coral/Limestone Boulders ---
+    // Populates wet shorelines around mangroves & basalt stacks with realistic littoral debris.
+    // Uses ground_alt (PG-002), p_proj cluster noise (PG-003), and exact Lipschitz-safe SDFs (PG-009).
+    let is_tidal_shore = wetness > 0.50
+        && body.ocean_params.y > 0.05
+        && ground_alt > -0.65
+        && ground_alt < 3.8
+        && sea_alt > -0.75
+        && sea_alt < 4.5
+        && lat < 0.62;
+    if (is_tidal_shore && voxel_spacing < 1.2 && base_sdf > -0.45 && base_sdf < 1.8) {
+        let w_coral = nyquist_weight(0.45, voxel_spacing);
+        let w_drift = nyquist_weight(0.32, voxel_spacing);
+        if (w_coral > 0.005 || w_drift > 0.005) {
+            let shore_cl = value_noise_pow2_ge1(body.cam_cell_1m.xyz, body.cam_frac_1m.xyz + p_proj, 5u, 1.0 / 32.0, seed + 4513u);
+            if (shore_cl > -0.15) {
+                let dpc = prop_cell_2d_ge1(cam_uv, frac_uv, 3u, 8.0, 0.125);
+                if (max(abs(dpc.duv.x), abs(dpc.duv.y)) < 3.7) {
+                    let dh = hash2(dpc.id.x, dpc.id.y, seed + 4547u);
+                    if (dh > 0.58 && w_drift > 0.01 && dh < 0.78) {
+                        // Sun-bleached driftwood log resting half-buried along the wet waterline
+                        let jx = (hash2(dpc.id.x, dpc.id.y, seed + 4561u) - 0.5) * 1.8;
+                        let jy = (hash2(dpc.id.x, dpc.id.y, seed + 4567u) - 0.5) * 1.8;
+                        let ang = dh * 6.2831853 * 3.7;
+                        let ld = vec2<f32>(cos(ang), sin(ang));
+                        let len = (1.15 + (dh - 0.58) * 6.5) * w_drift;
+                        let rad = (0.10 + (dh - 0.58) * 0.45) * w_drift;
+                        let lp = vec3<f32>(dpc.duv.x - jx, base_sdf - rad * 0.25, dpc.duv.y - jy);
+                        let la = vec3<f32>(-ld.x * len, 0.0, -ld.y * len);
+                        let lb = vec3<f32>(ld.x * len, 0.06 * w_drift, ld.y * len);
+                        let d_log = sd_taper_capsule(lp, la, lb, rad, rad * 0.62) * 0.85;
+                        if (d_log < d) {
+                            d = d_log;
+                            prop_id = 23.0; // Sun-bleached coastal driftwood
+                            prop_var = (dh - 0.58) * 5.0;
+                        }
+                    } else if (dh >= 0.74 && w_coral > 0.01) {
+                        // Eroded pale tide-pool limestone / coral boulder mound
+                        let jx = (hash2(dpc.id.x, dpc.id.y, seed + 4583u) - 0.5) * 2.4;
+                        let jy = (hash2(dpc.id.x, dpc.id.y, seed + 4591u) - 0.5) * 2.4;
+                        let r_b = (0.34 + (dh - 0.74) * 2.1) * w_coral;
+                        let bp = vec3<f32>(dpc.duv.x - jx, (base_sdf - r_b * 0.18) * 1.42, dpc.duv.y - jy);
+                        let d_boulder = (length(bp) - r_b) * 0.78;
+                        if (d_boulder < d) {
+                            d = d_boulder;
+                            prop_id = 24.0; // Tide-pool coral/limestone boulder
+                            prop_var = (dh - 0.74) * 3.8;
                         }
                     }
                 }

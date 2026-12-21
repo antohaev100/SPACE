@@ -22,6 +22,10 @@ This document tracks **bugs, artifacts, and tooling issues** discovered during p
 | PG-007 | Documented | CLI UX | `--debug-views` rejects numeric IDs and `--out-dir` after `--` is forwarded to `perf_bench` | `tools/colab_github_client.py` / `perf_bench` |
 | PG-008 | Open | Test Harness | `15_procgen_trees_rocks` fails `vis` gate only due to stale golden reference diff (`diff_mean: 0.140`) | `golden_refs/` on Colab |
 | PG-009 | Fixed | SDF / Lipschitz | Hex basalt `floor()` step seams showed red `MODE_10_BRICK_ERROR` | `01af5a7` (`src/shaders/sdf.wgsl`) |
+| PG-010 | Partial | Lighting / Material | Sun-away vertical basalt faces look dark; brightened slot `55` & moved scenario 18 to sunlit arc | `src/renderer.rs`, `src/profiler.rs` |
+| PG-011 | Suggestion | Scenarios / Biomes | Add dedicated Volcanic (`arch == 4u`) and Arid Canyon (`arch == 1u`) inspection scenarios | `src/profiler.rs` |
+| PG-012 | Suggestion | Materials | Only 6 free slots (`58..63`) remain in `MATERIALS_PER_BODY = 64`; expand to `128` (0 brick VRAM cost) | `src/renderer.rs`, `src/shaders/` |
+| PG-013 | Suggestion | Hygiene | Minor compiler warnings: dead `system_material_key` and unused deps (`png`, `pollster`, `wgpu`) | `src/renderer.rs`, `Cargo.toml` |
 
 ---
 
@@ -94,3 +98,28 @@ This document tracks **bugs, artifacts, and tooling issues** discovered during p
 - **Root Cause:** `q_steps = (floor(hc.x * 5.0) + 1.0) / 5.0` jumped discontinuously at `hc.y == 0` between adjacent columns, violating Lipschitz continuity inside baked bricks.
 - **Fix Applied:** Replaced the heightfield grid with a true Euclidean analytical 7-hex-prism SDF (`sd_hex_prism_y`, `01af5a7`). In `job #56`, `MODE_10_BRICK_ERROR` is **solid dark blue** across every basalt column and `MODE_8_NORMALS` shows crisp flat hexagonal faces (`48.7 FPS`, `bake=2.851ms`).
 - **Files:** `src/shaders/sdf.wgsl`
+
+---
+
+## Findings, Improvements & Suggestions
+
+### PG-010 — Vertical basalt faces appear very dark on shadow side
+- **Status:** **Partial** (material brightened + sunlit orbit applied)
+- **Finding:** In `18_procgen_basalt` (`job #57`), linear albedo `[0.115, 0.120, 0.128]` still read near-black on sun-away vertical faces in `contact_sheet.png`.
+- **Improvement Applied:** Raised slot `55` to `[0.145, 0.150, 0.160]` (`roughness: 0.82`) and shifted `18_procgen_basalt` to stay strictly on the sunlit arc (`ang = -0.25 .. 0.40`, `dist = 28 → 12.5 m`).
+- **Suggestion:** Add lightweight zero-ray vertical cleavage striation / mineral speckle in `raymarch.wgsl` (`apply_micro_surface_detail`) keyed to `mat_id == 55u` so hexagonal columns show crisp geological texture up close.
+
+### PG-011 — Add archetype-specific benchmark scenarios (Volcanic & Arid Canyon)
+- **Status:** **Suggestion**
+- **Finding:** Both `17_procgen_mangrove` and `18_procgen_basalt` inspect coastal lagoons on the `Habitable` planet (`arch == 0u`). The basalt outcrops also trigger on `arch == 4u` (volcanic worlds), which hasn't been visually inspected up close yet.
+- **Suggestion:** Add `19_procgen_volcanic` (inspecting basalt organ pipes, pahoehoe lava, and sulfur crust on `arch == 4u`) and `20_procgen_canyon` (stratified red sandstone mesas & columnar cacti on `arch == 1u`).
+
+### PG-012 — Expand `MATERIALS_PER_BODY` from `64` to `128`
+- **Status:** **Suggestion**
+- **Finding:** After adding Mangroves (`52–54`), Columnar Basalt (`55`), Driftwood (`56`), and Coral Boulders (`57`), only **6 material slots (`58..63`)** remain free. The `rgba8snorm` brick atlas already encodes `mat_id` as `f32(mat_id) / 127.0`, so expanding `MATERIALS_PER_BODY` to `128` costs **zero** brick atlas VRAM.
+- **Files:** `src/renderer.rs`, `src/shaders/sdf.wgsl`, `src/shaders/raymarch.wgsl`
+
+### PG-013 — Minor compiler & Cargo warnings
+- **Status:** **Suggestion**
+- **Finding:** `cargo test` emits a dead-code warning for `system_material_key` (`src/renderer.rs:1310`) and unused-dependency warnings for `png`, `pollster`, and `wgpu` in `Cargo.toml` (only used by optional binaries/features).
+- **Suggestion:** Gate `system_material_key` or remove if obsolete; suppress/feature-gate unused dep warnings if desired.
