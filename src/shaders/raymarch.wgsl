@@ -1606,6 +1606,7 @@ fn march_body_segment(
     step_cost_cap: u32,
     hard_cost_cap: u32,
     allow_defer: bool,
+    can_emit_demand: bool,
     min_d_init: f32,
     min_eps_init: f32,
     min_t_init: f32,
@@ -1709,7 +1710,7 @@ fn march_body_segment(
                     handled_by_clipmap = true;
                     break;
                 } else if (page_val == GPU_PAGE_SURFACE_UNALLOC) {
-                    if (!demanded_this_step && demands_emitted < 6u) {
+                    if (can_emit_demand && !demanded_this_step && demands_emitted < 4u) {
                         emit_page_demand(k, tp);
                         demanded_this_step = true;
                         demands_emitted = demands_emitted + 1u;
@@ -1762,7 +1763,7 @@ fn march_body_segment(
                             cost = cost + 1u;
                             sp_advanced = true;
                         } else if ((cell_val & GPU_CELL_UNBAKED_FLAG) != 0u) {
-                            if (!demanded_this_step && demands_emitted < 6u) {
+                            if (can_emit_demand && !demanded_this_step && demands_emitted < 4u) {
                                 emit_brick_demand(sub_idx, cell_idx);
                                 demanded_this_step = true;
                                 demands_emitted = demands_emitted + 1u;
@@ -2624,8 +2625,10 @@ fn cs_raymarch_primary(
     let occ_lo = frame.occupancy.x;
     let occ_hi = frame.occupancy.y;
     let ablation = frame.counts.w;
-    let cost_cap = select(720u, 240u, (ablation & 128u) != 0u);
+    let cost_cap = select(260u, 240u, (ablation & 128u) != 0u);
     let fast_cap = min(FAST_PASS_COST_CAP, cost_cap);
+    let f_parity = u32(max(frame.pixel_angle_res_time.z, 0.0) * 60.0);
+    let can_emit_demand = ((gid.x & 1u) == (f_parity & 1u)) && ((gid.y & 1u) == ((f_parity >> 1u) & 1u));
 
     var nearest_star_t: f32 = 1e30;
     var hit_star_idx: u32 = 0xFFFFFFFFu;
@@ -2722,6 +2725,7 @@ fn cs_raymarch_primary(
                 fast_cap,
                 cost_cap,
                 cost_cap > fast_cap,
+                can_emit_demand,
                 1e30,
                 1.0,
                 t_enter,
@@ -2854,7 +2858,7 @@ fn cs_raymarch_tail(@builtin(global_invocation_id) gid: vec3<u32>) {
     let occ_lo = frame.occupancy.x;
     let occ_hi = frame.occupancy.y;
     let ablation = frame.counts.w;
-    let cost_cap = select(720u, 240u, (ablation & 128u) != 0u);
+    let cost_cap = select(260u, 240u, (ablation & 128u) != 0u);
 
     var skip_mask_planets = st.px_masks.y;
     var skip_mask_moons = st.px_masks.z;
@@ -2890,6 +2894,7 @@ fn cs_raymarch_tail(@builtin(global_invocation_id) gid: vec3<u32>) {
         cur_cost,
         cost_cap,
         cost_cap,
+        false,
         false,
         st.t_state.w,
         bitcast<f32>(st.min_hit.y),
@@ -2938,6 +2943,7 @@ fn cs_raymarch_tail(@builtin(global_invocation_id) gid: vec3<u32>) {
                 0u,
                 cost_cap,
                 cost_cap,
+                false,
                 false,
                 1e30,
                 1.0,

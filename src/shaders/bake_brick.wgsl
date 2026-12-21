@@ -785,8 +785,11 @@ fn prepare_bake_indirect() {
     bake_indirect[3] = 0u;
 }
 
+var<workgroup> wg_brick_skip_mode: u32; // 0 = full bake, 1 = all empty (+1.0), 2 = all solid (-1.0)
+var<workgroup> wg_brick_skip_mat: f32;
+
 /// Evaluates the procedural SDF + material_id across an 8x8x8 brick at seam-free i/7.0 boundary points
-/// and writes directly into the 256x256x1024 rgba8snorm 3D brick atlas via textureStore.
+/// and writes directly into the 512x512x1920 rgba8snorm 3D brick atlas via textureStore.
 @compute @workgroup_size(1, 8, 8)
 fn bake_bricks(
     @builtin(workgroup_id) wg_id: vec3<u32>,
@@ -814,12 +817,56 @@ fn bake_bricks(
 
     if (y == 0u && z == 0u) {
         brick_bake_frame[brick_idx] = classify_params.frame_index;
+        // #1: Workgroup-shared conservative center-SDF early-out (Lipschitz-1 safe):
+        // If |d_center| > norm_range + half_diag, all 512 texels clamp identically to ±1.0!
+        let p_mid = cell_min + vec3<f32>(brick_size * 0.5);
+        var d_mid: f32 = norm_range * 4.0;
+        var mat_mid: f32 = 0.0;
+        if (body_kind == 1u && body_idx < frame.counts.y) {
+            let rm = evaluate_single_body_sdf_and_mat_brick(planets[body_idx], p_mid, voxel_spacing);
+            d_mid = rm.x;
+            mat_mid = rm.y;
+        } else if (body_kind == 2u && body_idx < frame.counts.z) {
+            let rm = evaluate_single_body_sdf_and_mat_brick(moons[body_idx], p_mid, voxel_spacing);
+            d_mid = rm.x;
+            mat_mid = rm.y;
+        } else {
+            d_mid = 0.0; // multi-body fallback: bake full brick
+        }
+        let skip_thresh = norm_range + brick_size * 0.90;
+        if (body_kind == 1u || body_kind == 2u) {
+            if (d_mid > skip_thresh) {
+                wg_brick_skip_mode = 1u;
+                wg_brick_skip_mat = mat_mid;
+            } else if (d_mid < -skip_thresh) {
+                wg_brick_skip_mode = 2u;
+                wg_brick_skip_mat = mat_mid;
+            } else {
+                wg_brick_skip_mode = 0u;
+                wg_brick_skip_mat = 0.0;
+            }
+        } else {
+            wg_brick_skip_mode = 0u;
+            wg_brick_skip_mat = 0.0;
+        }
     }
+    workgroupBarrier();
 
     let bx = brick_idx & 63u;
     let by = (brick_idx >> 6u) & 63u;
     let bz = brick_idx >> 12u;
     let atlas_origin = vec3<u32>(bx * 8u, by * 8u, bz * 8u);
+
+    let skip_mode = wg_brick_skip_mode;
+    if (skip_mode != 0u) {
+        let d_norm = select(-1.0, 1.0, skip_mode == 1u);
+        let mat_g = clamp(wg_brick_skip_mat, 0.0, 127.0) * (1.0 / 127.0);
+        let val = vec4<f32>(d_norm, mat_g, 0.0, 1.0);
+        for (var x: u32 = 0u; x < 8u; x = x + 1u) {
+            textureStore(brick_atlas_storage, atlas_origin + vec3<u32>(x, y, z), val);
+        }
+        return;
+    }
 
     for (var x: u32 = 0u; x < 8u; x = x + 1u) {
         let p = cell_min + vec3<f32>(f32(x), f32(y), f32(z)) * step_7;
