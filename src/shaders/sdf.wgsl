@@ -678,7 +678,8 @@ fn sd_hex_prism_y(p: vec3<f32>, r: f32, top_h: f32) -> f32 {
 ///   17.0 = Fallen Mossy Nurse Log, 18.0 = Wild Forest Mushroom,
 ///   19.0 = Mangrove Prop-Root Bark, 20.0 = Mangrove Waxy Canopy, 21.0 = Tide-Line Oyster/Barnacle Shell,
 ///   22.0 = Columnar Volcanic Basalt Outcrop, 23.0 = Sun-Bleached Coastal Driftwood,
-///   24.0 = Tide-Pool Coral/Limestone Boulder.
+///   24.0 = Tide-Pool Coral/Limestone Boulder, 25.0 = Volcanic Sulfur Fumarole Chimney,
+///   26.0 = Glowing Volcanic Vent Core.
 fn evaluate_body_props_ex(
     body: BodyGpu,
     p: vec3<f32>,
@@ -968,6 +969,53 @@ fn evaluate_body_props_ex(
                             prop_id = 24.0; // Tide-pool coral/limestone boulder
                             prop_var = (dh - 0.78) * 4.5;
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    // --- Layer 12g: Volcanic Sulfur Fumarole Chimneys & Hornitos (arch == 4u) ---
+    // Nested geothermal vent fields (64 m at p_proj -> 16 m cell -> tapered fluted chimney + glowing summit vent).
+    if (arch == 4u && body.peak_pad.w > 0.30 && voxel_spacing < 3.5 && base_sdf > -0.6 && base_sdf < 7.8) {
+        let w_horn = nyquist_weight(0.95, voxel_spacing);
+        if (w_horn > 0.005) {
+            let v_field = value_noise_pow2_ge1(body.cam_cell_1m.xyz, body.cam_frac_1m.xyz + p_proj, 6u, 1.0 / 64.0, seed + 5101u);
+            if (v_field > 0.08) {
+                let vpc = prop_cell_2d_ge1(cam_uv, frac_uv, 4u, 16.0, 0.0625);
+                let vh = hash2(vpc.id.x, vpc.id.y, seed + 5119u);
+                if (vh > 0.56) {
+                    let jx = (hash2(vpc.id.x, vpc.id.y, seed + 5147u) - 0.5) * 4.0;
+                    let jy = (hash2(vpc.id.x, vpc.id.y, seed + 5167u) - 0.5) * 4.0;
+                    let vp = vec3<f32>(vpc.duv.x - jx, base_sdf, vpc.duv.y - jy);
+                    let v_sz = clamp((vh - 0.56) / 0.44, 0.0, 1.0);
+                    let v_h = (2.2 + v_sz * 3.8) * w_horn;
+                    let r_bot = (1.15 + v_sz * 0.85) * w_horn;
+                    let r_top = (0.34 + v_sz * 0.22) * w_horn;
+                    let lean_v = vec2<f32>((hash2(vpc.id.x, vpc.id.y, seed + 5179u) - 0.5) * 0.55, (hash2(vpc.id.x, vpc.id.y, seed + 5189u) - 0.5) * 0.55);
+                    let top_pt = vec3<f32>(lean_v.x, v_h, lean_v.y);
+                    let w_rib = nyquist_weight(0.24, voxel_spacing);
+                    let vang = atan2(vp.z, vp.x);
+                    let flute = (0.065 * sin(vang * 7.0 + vh * 9.0) + 0.032 * cos(vang * 13.0 - vp.y * 2.2)) * w_rib;
+                    var d_chim = (sd_taper_capsule(vp, vec3<f32>(0.0, -0.45, 0.0), top_pt, r_bot, r_top) + flute) * 0.76;
+
+                    // Carve recessed summit crater throat & place glowing molten vent core (Nyquist-gated)
+                    let w_vent = nyquist_weight(0.28, voxel_spacing);
+                    var is_core = false;
+                    if (w_vent > 0.01) {
+                        let d_throat = length(vp - (top_pt + vec3<f32>(0.0, r_top * 0.35, 0.0))) - r_top * 0.62;
+                        d_chim = max(d_chim, -d_throat * 0.78);
+                        let d_core = length(vp - (top_pt - vec3<f32>(0.0, r_top * 0.25, 0.0))) - r_top * 0.34 * w_vent;
+                        if (d_core < d_chim) {
+                            d_chim = d_core;
+                            is_core = true;
+                        }
+                    }
+
+                    if (d_chim < d) {
+                        d = d_chim;
+                        prop_id = select(25.0, 26.0, is_core);
+                        prop_var = v_sz;
                     }
                 }
             }

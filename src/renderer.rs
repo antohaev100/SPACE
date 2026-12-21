@@ -1318,6 +1318,42 @@ fn populate_body_materials(
         0.08,
         0.30,
     );
+
+    // 58: Volcanic Sulfur Fumarole Chimney / Hornito (mineral yellow-ochre sinter over dark tuff)
+    out[58] = make_pbr(
+        mix3([0.28, 0.24, 0.09], scale3(pal.ridge, 0.55), 0.42),
+        0.02,
+        0.86,
+        0.14,
+        1.0,
+        0.04,
+        z3,
+        0.0,
+        z3,
+        0.0,
+        3.0,
+        0.0,
+        0.06,
+        0.30,
+    );
+
+    // 59: Glowing Volcanic Vent Core (HDR molten amber-orange magma throat inside fumarole chimney)
+    out[59] = make_pbr(
+        [0.45, 0.14, 0.02],
+        0.0,
+        0.35,
+        0.35,
+        1.0,
+        0.0,
+        [4.8, 1.35, 0.20],
+        1.0,
+        z3,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+    );
 }
 
 pub fn build_system_materials(system: &SolarSystem) -> Vec<MaterialPbrGpu> {

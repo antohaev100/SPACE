@@ -817,6 +817,12 @@ fn scenario_priority_views(sc: DemoScenarioId) -> &'static [&'static str] {
             "mode_10_brick_error",
             "mode_23_layer_lod",
         ],
+        DemoScenarioId::ProcgenVolcanic => &[
+            "mode_21_prop_ids",
+            "mode_8_normals",
+            "mode_10_brick_error",
+            "mode_13_albedo",
+        ],
     }
 }
 
