@@ -31,6 +31,7 @@ This document tracks **bugs, artifacts, and tooling issues** discovered during p
 | PG-016 | Partial | SDF / Slopes | Steep dune slopes tilt hoodoo caprocks when `hp.y = base_sdf`; softened strata & thicker caprock | `src/shaders/sdf.wgsl` |
 | PG-017 | Fixed | Desert Terrain | Softened `i == 5u` knife-edge & `i == 8u` sand ripple slope to reduce `MODE_10_BRICK_ERROR` | `src/shaders/sdf.wgsl` |
 | PG-018 | Open | Debug View | Glacial seracs (`mat_id == 61u`) look icy-blue in main pass but brownish in `MODE_13_ALBEDO` | `src/shaders/raymarch_debug.wgsl` |
+| PG-019 | Open | Clipmap / Swoop | Ultra-fast orbit→ant swoop outruns brick streaming, showing blocky `UNINIT` coarse patches | `09`, `11`, `12` swoop runs (`job #85`) |
 
 ---
 
@@ -153,3 +154,9 @@ This document tracks **bugs, artifacts, and tooling issues** discovered during p
 - **Finding:** In `21_procgen_glacial` (`job #83`), ice seracs (`prop_id = 28.0` → slot `61`) render icy blue-white in `contact_sheet.png` but appear brownish in `debug_matrix.png` row 4 (`MODE_13_ALBEDO`).
 - **Potential Fix:** Check `MODE_13_ALBEDO` in `src/shaders/raymarch_debug.wgsl` to verify whether it reads `base_color` or has a fallback/stride mismatch after `MATERIALS_PER_BODY = 128` (also check `src/shaders/raymarch_debug.wgsl` for any hardcoded `64u`).
 - **Files:** `src/shaders/raymarch_debug.wgsl`
+
+### PG-019 — Fast orbit→ant swoop outruns demand streaming (`UNINIT` coarse patches)
+- **Status:** **Open**
+- **Finding:** Recorded in `job #85` (`09_space_to_ant_descent`, `11_planet_archetypes_swoop`, `12_moon_archetypes_swoop` at `960×540 @ 0.75x`): plunging ~5 orders of magnitude in ~20 frames outruns demand streaming, revealing blocky square coarser-brick fallback patches mid-descent (most visible on `09` `T031`–`T058`, `11` Oceanic `T029` / Glacial `T055`, and `12` `T015`, `T038`–`T049`). Orbital views and the Gas Giant (`11` `T081`–`T099`) are clean.
+- **Potential Fix:** Prioritize coarse-to-fine level ordering or raise demand bake throughput / velocity-predictive pre-fetching along the descent vector, and/or lengthen swoop frame count so real-time streaming has more frames to converge.
+- **Files:** `src/clipmap.rs`, `src/shaders/bake_brick.wgsl`, `src/profiler.rs`
