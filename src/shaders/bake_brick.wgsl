@@ -251,7 +251,7 @@ fn evict_offscreen_sub_pages(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (sub_idx >= MAX_SUB_PAGES) {
         return;
     }
-    if (atomicLoad(&alloc_state[0]) >= 229376u && atomicLoad(&alloc_state[113]) >= 6144u) {
+    if (atomicLoad(&alloc_state[0]) >= 294912u && atomicLoad(&alloc_state[113]) >= 6144u) {
         return;
     }
     let page_meta = sub_page_meta[sub_idx];
@@ -294,7 +294,7 @@ fn evict_offscreen_sub_pages(@builtin(global_invocation_id) gid: vec3<u32>) {
     let in_frust = page_in_frustum(center, half_diag * 1.45 + p_l);
     let dist_near = max(length(center) - half_diag, 0.0);
     let ideal_s = dist_near * frame.pixel_angle_res_time.x * 0.875;
-    let too_fine = ideal_s > s_l * 2.5;
+    let too_fine = ideal_s > s_l * 2.15;
 
     if (!in_frust || too_fine) {
         page_grids[slot] = GPU_PAGE_SURFACE_UNALLOC;

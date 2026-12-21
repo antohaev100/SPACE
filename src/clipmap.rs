@@ -16,13 +16,13 @@ pub const SUB_PAGE_SLOTS: usize = PAGE_SUB_DIM * PAGE_SUB_DIM * PAGE_SUB_DIM; //
 pub const MAX_SUB_PAGES: u32 = 32_768; // 64 MB sparse L2 pool
 pub const FRUSTUM_SHIFT_PAGES: f64 = 14.0; // +14 pages forward -> 46 pages (2,944 voxels) forward reach
 
-// 3D Brick Atlas: 512 x 512 x 1536 rgba8snorm texels = 64 x 64 x 192 = 786,432 bricks (1.5 GB VRAM)
+// 3D Brick Atlas: 512 x 512 x 1920 rgba8snorm texels = 64 x 64 x 240 = 983,040 bricks (1.875 GiB VRAM, < 2 GiB Dawn limit)
 pub const ATLAS_BRICKS_PER_AXIS: u32 = 64;
-pub const ATLAS_BRICKS_Z: u32 = 192;
+pub const ATLAS_BRICKS_Z: u32 = 240;
 pub const ATLAS_TEXEL_DIM: u32 = ATLAS_BRICKS_PER_AXIS * BRICK_RES; // 512 (X and Y)
-pub const ATLAS_TEXEL_DIM_Z: u32 = ATLAS_BRICKS_Z * BRICK_RES; // 1536 (Z)
+pub const ATLAS_TEXEL_DIM_Z: u32 = ATLAS_BRICKS_Z * BRICK_RES; // 1920 (Z <= 2048 WebGPU 3D limit)
 pub const ATLAS_MAX_BRICKS: u32 =
-    ATLAS_BRICKS_PER_AXIS * ATLAS_BRICKS_PER_AXIS * ATLAS_BRICKS_Z; // 786,432
+    ATLAS_BRICKS_PER_AXIS * ATLAS_BRICKS_PER_AXIS * ATLAS_BRICKS_Z; // 983,040
 
 // L1 Macro Page Table states (0 = UNINIT so clear_buffer resets instantly)
 pub const GPU_PAGE_UNINIT: u32 = 0;
