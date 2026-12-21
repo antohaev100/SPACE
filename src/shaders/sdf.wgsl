@@ -789,7 +789,8 @@ fn evaluate_body_props_ex(
                         }
 
                         // Tier 3: Multi-lobe porous mangrove canopy refined inside exact Tier 1 envelope
-                        var d_canopy = 1e9;
+                        // Initialize from lobe 0 directly (never 1e9!) to avoid GPU fast-math mix() NaN/box artifacts.
+                        var d_canopy: f32 = d_env;
                         for (var li: u32 = 0u; li < 4u; li = li + 1u) {
                             let fl = f32(li);
                             let lang = base_ang + fl * 1.57 + 0.4;
@@ -798,7 +799,11 @@ fn evaluate_body_props_ex(
                             let lr = mp - (trunk_top + l_off);
                             let carve = select(0.0, leaf_cluster_carve(lr * 1.2, mh + fl * 1.9) * (0.28 * l_rad) * w_carve, w_carve > 0.01);
                             let d_lobe = (length(vec3<f32>(lr.x, lr.y * 1.45, lr.z)) - l_rad + carve) * 0.64;
-                            d_canopy = smin_poly(d_canopy, d_lobe, 0.22 * w_stand);
+                            if (li == 0u) {
+                                d_canopy = d_lobe;
+                            } else {
+                                d_canopy = smin_poly(d_canopy, d_lobe, max(0.22 * w_stand, 0.02));
+                            }
                         }
                         d_canopy = mix(d_env, d_canopy, w_roots);
 
