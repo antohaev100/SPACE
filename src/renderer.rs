@@ -1210,6 +1210,60 @@ fn populate_body_materials(
         0.28,
         0.24,
     );
+
+    // 52: Mangrove Tidal Bark & Damp Prop-Roots (dark olive-brown wet wood)
+    out[52] = make_pbr(
+        mix3([0.078, 0.062, 0.046], scale3(pal.ridge, 0.36), 0.25),
+        0.0,
+        0.74,
+        0.16,
+        1.0,
+        0.15,
+        z3,
+        0.0,
+        z3,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.26,
+    );
+
+    // 53: Mangrove Waxy Broadleaf Canopy (deep humid emerald-green with backlit SSS & dappled shadow)
+    out[53] = make_pbr(
+        mix3(mul3(pal.flora, [0.58, 0.84, 0.44]), [0.028, 0.064, 0.024], 0.45),
+        0.0,
+        0.72,
+        0.18,
+        0.74,
+        0.0,
+        z3,
+        0.0,
+        [0.14, 0.26, 0.07],
+        0.34,
+        0.0,
+        0.0,
+        0.38,
+        0.24,
+    );
+
+    // 54: Calcified Tide-Line Oyster & Barnacle Shells (pale chalky mineral crust)
+    out[54] = make_pbr(
+        [0.44, 0.42, 0.37],
+        0.04,
+        0.62,
+        0.26,
+        1.0,
+        0.0,
+        z3,
+        0.0,
+        z3,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.28,
+    );
 }
 
 pub fn build_system_materials(system: &SolarSystem) -> Vec<MaterialPbrGpu> {

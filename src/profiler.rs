@@ -197,9 +197,10 @@ pub enum DemoScenarioId {
     ProcgenMesoBiomes,
     ProcgenTreesRocks,
     ProcgenMicroGround,
+    ProcgenMangrove,
 }
 
-pub const ALL_SCENARIOS: [DemoScenarioId; 16] = [
+pub const ALL_SCENARIOS: [DemoScenarioId; 17] = [
     DemoScenarioId::SpaceLook,
     DemoScenarioId::PlanetLookAnt,
     DemoScenarioId::PlanetLookSurface,
@@ -216,6 +217,7 @@ pub const ALL_SCENARIOS: [DemoScenarioId; 16] = [
     DemoScenarioId::ProcgenMesoBiomes,
     DemoScenarioId::ProcgenTreesRocks,
     DemoScenarioId::ProcgenMicroGround,
+    DemoScenarioId::ProcgenMangrove,
 ];
 
 impl DemoScenarioId {
@@ -237,6 +239,7 @@ impl DemoScenarioId {
             Self::ProcgenMesoBiomes => "14_procgen_meso_biomes",
             Self::ProcgenTreesRocks => "15_procgen_trees_rocks",
             Self::ProcgenMicroGround => "16_procgen_micro_ground",
+            Self::ProcgenMangrove => "17_procgen_mangrove",
         }
     }
 
@@ -258,6 +261,7 @@ impl DemoScenarioId {
             Self::ProcgenMesoBiomes => "14. ProcGen: Meso & Biomes",
             Self::ProcgenTreesRocks => "15. ProcGen: Trees, Branches & Rocks",
             Self::ProcgenMicroGround => "16. ProcGen: Micro Ground & Grass",
+            Self::ProcgenMangrove => "17. ProcGen: Coastal Mangrove Stand",
         }
     }
 
@@ -279,6 +283,7 @@ impl DemoScenarioId {
             Self::ProcgenMesoBiomes => 4,
             Self::ProcgenTreesRocks => 8,
             Self::ProcgenMicroGround => 8,
+            Self::ProcgenMangrove => 8,
         }
     }
 
@@ -300,6 +305,7 @@ impl DemoScenarioId {
             Self::ProcgenMesoBiomes => 48,
             Self::ProcgenTreesRocks => 40,
             Self::ProcgenMicroGround => 40,
+            Self::ProcgenMangrove => 40,
         }
     }
 
@@ -448,6 +454,9 @@ impl DemoScenarioId {
             Self::ProcgenMicroGround => {
                 apply_procgen_micro_ground_pose(system, state, 0, self.warmup_frames(), self.measure_frames());
             }
+            Self::ProcgenMangrove => {
+                apply_procgen_mangrove_pose(system, state, 0, self.warmup_frames(), self.measure_frames());
+            }
         }
         clipmap.reset_all();
     }
@@ -502,7 +511,8 @@ impl DemoScenarioId {
             | Self::ProcgenMacroOrbital
             | Self::ProcgenMesoBiomes
             | Self::ProcgenTreesRocks
-            | Self::ProcgenMicroGround => {}
+            | Self::ProcgenMicroGround
+            | Self::ProcgenMangrove => {}
         }
     }
 
@@ -559,6 +569,10 @@ impl DemoScenarioId {
             Self::ProcgenMicroGround => {
                 input.clear_keys();
                 apply_procgen_micro_ground_pose(system, state, tick, self.warmup_frames(), self.measure_frames());
+            }
+            Self::ProcgenMangrove => {
+                input.clear_keys();
+                apply_procgen_mangrove_pose(system, state, tick, self.warmup_frames(), self.measure_frames());
             }
             _ => {
                 self.drive_input(tick, input);
@@ -1155,6 +1169,161 @@ fn apply_procgen_trees_rocks_pose(
     state.orientation = quat_look_at(look_dir, tree_up);
     state.velocity = [0.0, 0.0, 0.0];
     state.player_scale = 1.5;
+    state.speed_multiplier = 1.0;
+    state.hold_duration = 0.0;
+    state.nav_frame = detect_nav_frame(pos, system, NavFrame::Space);
+    state.planet_aligned = true;
+    state.last_horiz_fwd = look_dir;
+    state.surface_distance = cam_h;
+}
+
+fn apply_procgen_mangrove_pose(
+    system: &SolarSystem,
+    state: &mut EngineState,
+    tick: u32,
+    warmup: u32,
+    measure: u32,
+) {
+    let idx = system.find_planet_by_archetype(BodyArchetype::Habitable);
+    let planet = &system.planets[idx];
+    let star = &system.stars[0];
+    let to_star = v3_norm(v3_sub(star.position, planet.position));
+    let up_ref = if to_star[1].abs() > 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+    let tangent = v3_norm(v3_cross(to_star, up_ref));
+    let bitangent = v3_norm(v3_cross(to_star, tangent));
+
+    // Find a sunlit tropical coastal shoreline point (sea_alt in [0.4, 4.5] m, |y| < 0.42).
+    let mut best_up = to_star;
+    let mut best_score = f64::NEG_INFINITY;
+    for k in 0..256 {
+        let lon = ((k % 32) as f64 / 31.0 - 0.5) * 1.6;
+        let lat_b = ((k / 32) as f64 / 7.0 - 0.5) * 0.65;
+        let cand = v3_norm(v3_add(
+            v3_add(v3_scale(to_star, lon.cos()), v3_scale(tangent, lon.sin())),
+            v3_scale(bitangent, lat_b),
+        ));
+        if cand[1].abs() > 0.44 {
+            continue;
+        }
+        let rel = v3_scale(cand, planet.radius);
+        let disp = crate::solar_system::evaluate_terrain_displacement(
+            rel,
+            planet.radius,
+            planet.max_terrain_height,
+            planet.terrain_roughness as f64,
+            &planet.climate,
+            planet.seed,
+            1.0,
+        );
+        let above = disp - planet.climate.ocean_level_m;
+        // Prefer gentle coastal marsh elevation ~2.2 m above sea level
+        let score = if (0.0..=5.2).contains(&above) {
+            1000.0 - (above - 2.2).abs() * 120.0 - cand[1].abs() * 200.0
+        } else {
+            -above.abs()
+        };
+        if score > best_score {
+            best_score = score;
+            best_up = cand;
+        }
+    }
+
+    // Refine onto the actual planet terrain surface
+    let mut rel_surf = v3_scale(best_up, planet.radius + planet.climate.ocean_level_m + 2.2);
+    for _ in 0..8 {
+        let d = evaluate_solar_system_sdf(v3_add(planet.position, rel_surf), system, 0.1).distance;
+        if d.abs() < 0.05 { break; }
+        rel_surf = v3_add(rel_surf, v3_scale(v3_norm(rel_surf), -d));
+    }
+    let radial_up = v3_norm(rel_surf);
+    let sun_dir = v3_norm(v3_sub(star.position, v3_add(planet.position, rel_surf)));
+
+    // Mirror sdf.wgsl `dominant_face_u32` so cell (cx, cy) matches the GPU shader bit-for-bit
+    let (ax, ay, az) = (radial_up[0].abs(), radial_up[1].abs(), radial_up[2].abs());
+    let face = if ay >= ax && ay >= az { 0u32 } else if ax >= az { 1u32 } else { 2u32 };
+    let (base_u, base_v) = match face {
+        0 => (rel_surf[0], rel_surf[2]),
+        1 => (rel_surf[1], rel_surf[2]),
+        _ => (rel_surf[0], rel_surf[1]),
+    };
+    let cx0 = (base_u / 16.0).floor() as i32;
+    let cy0 = (base_v / 16.0).floor() as i32;
+
+    // Pick the strongest guaranteed mangrove cell within ±4 cells whose terrain is near sea level
+    let surf_r = crate::solar_system::v3_len(rel_surf);
+    let mut best_h = -1.0_f32;
+    let mut best_rel = rel_surf;
+    for dy in -4..=4 {
+        for dx in -4..=4 {
+            let cx = cx0 + dx;
+            let cy = cy0 + dy;
+            let h = wgsl_hash2(cx, cy, planet.seed.wrapping_add(3137));
+            if h <= 0.50 || h <= best_h {
+                continue;
+            }
+            let jx = (wgsl_hash2(cx, cy, planet.seed.wrapping_add(3163)) - 0.5) * 4.2;
+            let jy = (wgsl_hash2(cx, cy, planet.seed.wrapping_add(3181)) - 0.5) * 4.2;
+            let tu = (cx as f64 + 0.5) * 16.0 + jx as f64;
+            let tv = (cy as f64 + 0.5) * 16.0 + jy as f64;
+            let mut obj_rel = rel_surf;
+            for _ in 0..8 {
+                match face {
+                    0 => {
+                        obj_rel[0] = tu; obj_rel[2] = tv;
+                        let rem = (surf_r * surf_r - tu * tu - tv * tv).max(1.0).sqrt();
+                        obj_rel[1] = if rel_surf[1] >= 0.0 { rem } else { -rem };
+                    }
+                    1 => {
+                        obj_rel[1] = tu; obj_rel[2] = tv;
+                        let rem = (surf_r * surf_r - tu * tu - tv * tv).max(1.0).sqrt();
+                        obj_rel[0] = if rel_surf[0] >= 0.0 { rem } else { -rem };
+                    }
+                    _ => {
+                        obj_rel[0] = tu; obj_rel[1] = tv;
+                        let rem = (surf_r * surf_r - tu * tu - tv * tv).max(1.0).sqrt();
+                        obj_rel[2] = if rel_surf[2] >= 0.0 { rem } else { -rem };
+                    }
+                }
+                let d = evaluate_solar_system_sdf(v3_add(planet.position, obj_rel), system, 0.05).distance;
+                if d.abs() < 0.02 { break; }
+                obj_rel = v3_add(obj_rel, v3_scale(v3_norm(obj_rel), -d));
+            }
+            let obj_alt = crate::solar_system::v3_len(obj_rel) - planet.radius - planet.climate.ocean_level_m;
+            if (-0.6..=6.0).contains(&obj_alt) {
+                best_h = h;
+                best_rel = obj_rel;
+            }
+        }
+    }
+
+    let obj_up = v3_norm(best_rel);
+    let obj_base = v3_add(planet.position, best_rel);
+    let u = if tick < warmup {
+        0.0
+    } else {
+        ((tick - warmup) as f64 / measure.saturating_sub(1).max(1) as f64).clamp(0.0, 1.0)
+    };
+    // Logarithmic 4-tier distance ladder: 110 m (Tier 1) -> 28 m (Tier 2) -> 8 m (Tier 3) -> 2.1 m (Tier 4 prop roots & shells)
+    let dist = 110.0 * (2.1 / 110.0_f64).powf(u);
+    let ang = -0.35 + u * 0.90;
+    let horiz_sun = v3_norm(v3_sub(sun_dir, v3_scale(obj_up, v3_dot(sun_dir, obj_up))));
+    let side = v3_norm(v3_cross(obj_up, horiz_sun));
+    let cam_dir = v3_norm(v3_add(v3_scale(horiz_sun, ang.cos()), v3_scale(side, ang.sin())));
+
+    let cam_h = (dist * 0.28).clamp(0.85, 36.0);
+    let mut pos = v3_add(v3_add(obj_base, v3_scale(cam_dir, dist)), v3_scale(obj_up, cam_h));
+    let ground_d = evaluate_solar_system_sdf(pos, system, 0.02).distance;
+    if ground_d < 0.70 {
+        pos = v3_add(pos, v3_scale(obj_up, 0.70 - ground_d));
+    }
+    let aim_h = 2.6 * (1.0 - u) + 0.75 * u;
+    let look_target = v3_add(obj_base, v3_scale(obj_up, aim_h));
+    let look_dir = v3_norm(v3_sub(look_target, pos));
+
+    state.position = pos;
+    state.orientation = quat_look_at(look_dir, obj_up);
+    state.velocity = [0.0, 0.0, 0.0];
+    state.player_scale = (dist * 0.12).clamp(0.08, 18.0);
     state.speed_multiplier = 1.0;
     state.hold_duration = 0.0;
     state.nav_frame = detect_nav_frame(pos, system, NavFrame::Space);

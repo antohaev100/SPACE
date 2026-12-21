@@ -805,6 +805,12 @@ fn scenario_priority_views(sc: DemoScenarioId) -> &'static [&'static str] {
             "mode_23_layer_lod",
             "mode_13_albedo",
         ],
+        DemoScenarioId::ProcgenMangrove => &[
+            "mode_21_prop_ids",
+            "mode_8_normals",
+            "mode_10_brick_error",
+            "mode_23_layer_lod",
+        ],
     }
 }
 
