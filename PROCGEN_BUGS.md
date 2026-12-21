@@ -28,6 +28,8 @@ This document tracks **bugs, artifacts, and tooling issues** discovered during p
 | PG-013 | Suggestion | Hygiene | Minor compiler warnings: dead `system_material_key` and unused deps (`png`, `pollster`, `wgpu`) | `src/renderer.rs`, `Cargo.toml` |
 | PG-014 | Fixed | Realism / SDF | Added elbow bend, side stub & flutes to driftwood and angular/porous carving to coral | `src/shaders/sdf.wgsl` |
 | PG-015 | Fixed | Volcanic / Polish | Widened/bulged hornito fumaroles, raised vent core, replaced hard `v_field` cutoff & bumped warmup to 12 | `src/shaders/sdf.wgsl`, `src/profiler.rs` |
+| PG-016 | Partial | SDF / Slopes | Steep dune slopes tilt hoodoo caprocks when `hp.y = base_sdf`; softened strata & thicker caprock | `src/shaders/sdf.wgsl` |
+| PG-017 | Open | Desert Terrain | `MODE_10_BRICK_ERROR` shows green/orange wave ripples on steep sand dunes in `20_procgen_canyon` | `src/shaders/sdf.wgsl` (octave `i == 8u`) |
 
 ---
 
@@ -128,9 +130,19 @@ This document tracks **bugs, artifacts, and tooling issues** discovered during p
 - **Suggestion:** Gate `system_material_key` or remove if obsolete; suppress/feature-gate unused dep warnings if desired.
 
 ### PG-014 — Driftwood & coral boulders need organic silhouette breakup
-- **Status:** **Suggestion**
-- **Finding:** Visually inspected in `job #73` (`a11c054`, `18_procgen_basalt` & `17_procgen_mangrove`):
-  - **Driftwood (`prop_id = 23.0`, slot `56`)** reads as a straight smooth pale cylinder resting on the lagoon surface.
-  - **Coral/limestone boulders (`prop_id = 24.0`, slot `57`)** read as smooth pale domes.
-- **Suggestion:** Add a slight elbow bend / broken side branch stub to driftwood (plus `nyquist_weight`-gated grain flutes) and low-frequency angular/porous carving (`* 0.68` Lipschitz-safe) to coral boulders, and lower spawn density slightly so they cluster organically in shallow coves near mangroves and basalt stacks rather than open water.
+- **Status:** **Fixed** (`ab7491c`)
+- **Finding:** Visually inspected in `job #73` (`a11c054`, `18_procgen_basalt` & `17_procgen_mangrove`).
+- **Fix Applied:** Added elbow bend, side branch stub, and bark flutes to driftwood, and multi-plane angular/porous carving to coral boulders (`job #78` verified crisp silhouettes and dark-blue `MODE_10_BRICK_ERROR`).
+- **Files:** `src/shaders/sdf.wgsl`
+
+### PG-016 — Hoodoo caprocks tilt with steep dune slopes when `hp.y = base_sdf`
+- **Status:** **Partial** (softened strata & thicker caprock)
+- **Finding:** In `20_procgen_canyon` (`job #81`), hoodoos spawning on steep dune slopes leaned along the terrain normal because `hp.y` uses `base_sdf` (surface-normal distance) instead of vertical world `+Y`.
+- **Suggestion:** Evaluate tall geological pillars (`hoodoos`, `basalt`, `fumaroles`) using radial height `d_sphere - ground_r` along `radial_up` instead of `base_sdf`, or gate spawning to flatter canyon benches.
+- **Files:** `src/shaders/sdf.wgsl`
+
+### PG-017 — `MODE_10_BRICK_ERROR` shows ripple bands on steep sand dunes
+- **Status:** **Open**
+- **Finding:** In `20_procgen_canyon` (`job #81`, `debug_matrix.png` row 3), steep sand dunes showed green/orange wave bands in `MODE_10_BRICK_ERROR` (`T031`, `T051`) — likely high-frequency wind-blown sand ripples (`i == 8u`, `25 cm` wavelength) or knife-edge dunes (`i == 5u`, `16 m`) having a gradient steeper than `1.0` inside bricks.
+- **Potential Fix:** Scale down the `i == 5u` and `i == 8u` dune/ripple amplitudes slightly or apply a gentle Lipschitz factor in `evaluate_body_fine_octaves`.
 - **Files:** `src/shaders/sdf.wgsl`

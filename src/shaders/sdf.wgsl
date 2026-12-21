@@ -1005,9 +1005,9 @@ fn evaluate_body_props_ex(
                 let w_vent = nyquist_weight(0.28, voxel_spacing);
                 var is_core = false;
                 if (w_vent > 0.01) {
-                    let d_throat = length(vp - (top_pt + vec3<f32>(0.0, r_top * 0.32, 0.0))) - r_top * 0.68;
+                    let d_throat = length(vp - (top_pt + vec3<f32>(0.0, r_top * 0.12, 0.0))) - r_top * 0.78;
                     d_chim = max(d_chim, -d_throat * 0.76);
-                    let d_core = length(vp - (top_pt - vec3<f32>(0.0, r_top * 0.15, 0.0))) - r_top * 0.48 * w_vent;
+                    let d_core = length(vp - (top_pt - vec3<f32>(0.0, r_top * 0.06, 0.0))) - r_top * 0.56 * w_vent;
                     if (d_core < d_chim) {
                         d_chim = d_core;
                         is_core = true;
@@ -1039,13 +1039,13 @@ fn evaluate_body_props_ex(
                 let h_sz = clamp((hh - h_thresh) / max(1.0 - h_thresh, 0.05), 0.0, 1.0);
                 let tot_h = (3.4 + h_sz * 4.6) * w_hoodoo;
                 let waist_r = (0.58 + h_sz * 0.34) * w_hoodoo;
-                // Stepped sedimentary pinch/bulge profile
-                let strata = 0.14 * sin(hp.y * 3.1 + hh * 13.0) + 0.08 * cos(hp.y * 6.4);
-                let d_shaft = (sd_taper_capsule(hp, vec3<f32>(0.0, -0.45, 0.0), vec3<f32>(0.0, tot_h * 0.84, 0.0), waist_r * 1.48, waist_r * 0.82) + strata) * 0.74;
+                // Clean horizontal sedimentary pinch/bulge profile (subtle, avoids slope-helix distortion — PG-016)
+                let strata = 0.075 * sin(hp.y * 3.0 + hh * 13.0) + 0.035 * cos(hp.y * 6.2);
+                let d_shaft = (sd_taper_capsule(hp, vec3<f32>(0.0, -0.45, 0.0), vec3<f32>(0.0, tot_h * 0.84, 0.0), waist_r * 1.42, waist_r * 0.84) + strata) * 0.74;
                 // Wider overhanging caprock slab balanced on top
                 let cap_c = hp - vec3<f32>(0.0, tot_h * 0.88, 0.0);
-                let cap_r = (1.15 + h_sz * 0.65) * w_hoodoo;
-                let d_cap = (length(vec3<f32>(cap_c.x, cap_c.y * 2.25, cap_c.z)) - cap_r) * 0.74;
+                let cap_r = (1.12 + h_sz * 0.62) * w_hoodoo;
+                let d_cap = (length(vec3<f32>(cap_c.x, cap_c.y * 1.95, cap_c.z)) - cap_r) * 0.74;
                 let d_hoodoo = smin_poly(d_shaft, d_cap, max(0.18 * w_hoodoo, 0.02));
                 if (d_hoodoo < d) {
                     d = d_hoodoo;
