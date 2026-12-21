@@ -2206,22 +2206,47 @@ mod gpu {
                 Self::create_hdr_targets(&device, width, height);
 
             // --- Compile WGSL Modules ---
+            let create_shader = |label: &str, src: String| -> wgpu::ShaderModule {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let guard = device.push_error_scope(wgpu::ErrorFilter::Validation);
+                    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some(label),
+                        source: wgpu::ShaderSource::Wgsl(src.as_str().into()),
+                    });
+                    if let Some(err) = pollster::block_on(guard.pop()) {
+                        let info = pollster::block_on(module.get_compilation_info());
+                        let lines: Vec<&str> = src.lines().collect();
+                        for m in &info.messages {
+                            eprintln!("[WGSL {label}] {:?} {:?}: {}", m.message_type, m.location, m.message);
+                            if let Some(loc) = m.location {
+                                let ln = loc.line_number as usize;
+                                let start = ln.saturating_sub(3).max(1);
+                                let end = (ln + 2).min(lines.len());
+                                for i in start..=end {
+                                    eprintln!("  {i:>5}: {}", lines[i - 1]);
+                                }
+                            }
+                        }
+                        panic!("Shader {label} compilation failed: {err}");
+                    }
+                    module
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some(label),
+                        source: wgpu::ShaderSource::Wgsl(src.into()),
+                    })
+                }
+            };
             let bake_src = format!("{SDF_WGSL}\n{BAKE_BRICK_WGSL}");
             let raymarch_src = format!("{SDF_WGSL}\n{RAYMARCH_WGSL}");
             let subpixel_src = format!("{SDF_WGSL}\n{SUBPIXEL_WGSL}");
 
-            let bake_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("BakeBrickShader"),
-                source: wgpu::ShaderSource::Wgsl(bake_src.into()),
-            });
-            let raymarch_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("RaymarchShader"),
-                source: wgpu::ShaderSource::Wgsl(raymarch_src.into()),
-            });
-            let subpixel_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("SubpixelBloomShader"),
-                source: wgpu::ShaderSource::Wgsl(subpixel_src.into()),
-            });
+            let bake_module = create_shader("BakeBrickShader", bake_src);
+            let raymarch_module = create_shader("RaymarchShader", raymarch_src);
+            let subpixel_module = create_shader("SubpixelBloomShader", subpixel_src);
 
             // --- Pipelines (NO depth buffer anywhere, Spec §1 & §5) ---
             let make_compute = |label: &str, entry: &str| {
@@ -2893,14 +2918,8 @@ mod gpu {
 
                 let rm_dbg_src = format!("{SDF_WGSL}\n{RAYMARCH_DEBUG_WGSL}");
                 let sp_dbg_src = format!("{SDF_WGSL}\n{SUBPIXEL_DEBUG_WGSL}");
-                let rm_dbg_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("RaymarchDebugShader"),
-                    source: wgpu::ShaderSource::Wgsl(rm_dbg_src.into()),
-                });
-                let sp_dbg_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("SubpixelDebugShader"),
-                    source: wgpu::ShaderSource::Wgsl(sp_dbg_src.into()),
-                });
+                let rm_dbg_mod = create_shader("RaymarchDebugShader", rm_dbg_src);
+                let sp_dbg_mod = create_shader("SubpixelDebugShader", sp_dbg_src);
 
                 let raymarch_debug_pipeline =
                     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {

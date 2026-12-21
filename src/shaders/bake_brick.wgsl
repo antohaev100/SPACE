@@ -251,7 +251,7 @@ fn prepare_reclaim_sub_indirect() {
 }
 
 /// Stage 2 Reclamation: clears all 8^3 = 512 slots of each freed L2 sub-page and returns baked bricks to free_stack.
-@compute @workgroup_size(8, 8, 8)
+@compute @workgroup_size(1, 8, 8)
 fn reclaim_sub_pages(
     @builtin(workgroup_id) wg_id: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
@@ -260,18 +260,21 @@ fn reclaim_sub_pages(
     if (sub_idx >= MAX_SUB_PAGES) {
         return;
     }
-    let cell_idx = lid.z * 64u + lid.y * 8u + lid.x;
-    let slot = sub_idx * SUB_PAGE_SLOTS + cell_idx;
-    let old = sub_pages[slot];
-    if (old != GPU_CELL_UNINIT) {
-        sub_pages[slot] = GPU_CELL_UNINIT;
-        if (old >= GPU_CELL_BRICK_OFFSET && old < GPU_CELL_UNBAKED_FLAG) {
-            let brick_idx = old - GPU_CELL_BRICK_OFFSET;
-            let pos = atomicAdd(&alloc_state[0], 1u);
-            if (pos < ATLAS_MAX_BRICKS) {
-                free_stack[pos] = brick_idx;
+    let yz_off = lid.z * 64u + lid.y * 8u;
+    for (var lx: u32 = 0u; lx < 8u; lx = lx + 1u) {
+        let cell_idx = yz_off + lx;
+        let slot = sub_idx * SUB_PAGE_SLOTS + cell_idx;
+        let old = sub_pages[slot];
+        if (old != GPU_CELL_UNINIT) {
+            sub_pages[slot] = GPU_CELL_UNINIT;
+            if (old >= GPU_CELL_BRICK_OFFSET && old < GPU_CELL_UNBAKED_FLAG) {
+                let brick_idx = old - GPU_CELL_BRICK_OFFSET;
+                let pos = atomicAdd(&alloc_state[0], 1u);
+                if (pos < ATLAS_MAX_BRICKS) {
+                    free_stack[pos] = brick_idx;
+                }
+                atomicAdd(&alloc_state[3], 1u);
             }
-            atomicAdd(&alloc_state[3], 1u);
         }
     }
 }
@@ -559,7 +562,7 @@ fn prepare_sub_classify_indirect() {
 /// Classifies all 8^3 = 512 brick cells inside each newly allocated L2 sub-page.
 /// Proactive coarse/core sub-pages eagerly claim & bake bricks; fine ray-demanded sub-pages
 /// mark surface cells UNBAKED so fs_main demands only the exact visible bricks.
-@compute @workgroup_size(8, 8, 8)
+@compute @workgroup_size(1, 8, 8)
 fn classify_sub_pages(
     @builtin(workgroup_id) wg_id: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
@@ -580,110 +583,121 @@ fn classify_sub_pages(
     let s_l = lmeta.rel_origin_voxel.w;
     let b_l = s_l * 8.0;
     let half_diag = 0.8660254 * b_l;
-    let cell_min = lmeta.rel_origin_voxel.xyz
-        + vec3<f32>(f32(lpx * 8u + lid.x), f32(lpy * 8u + lid.y), f32(lpz * 8u + lid.z)) * b_l;
-    let center = cell_min + vec3<f32>(0.5 * b_l);
+    let yz_off = lid.z * 64u + lid.y * 8u;
 
-    let cell_idx = lid.z * 64u + lid.y * 8u + lid.x;
-    let sub_slot = sub_idx * SUB_PAGE_SLOTS + cell_idx;
+    for (var lx: u32 = 0u; lx < 8u; lx = lx + 1u) {
+        let cell_min = lmeta.rel_origin_voxel.xyz
+            + vec3<f32>(f32(lpx * 8u + lx), f32(lpy * 8u + lid.y), f32(lpz * 8u + lid.z)) * b_l;
+        let center = cell_min + vec3<f32>(0.5 * b_l);
 
-    var near_any_shell = false;
-    var best_d: f32 = 1e30;
-    var best_kind: u32 = 0u;
-    var best_idx: u32 = 0u;
-    var best_flora: f32 = 0.0;
-    var best_d_sph: f32 = 1e30;
-    var best_max_h: f32 = 0.0;
+        let cell_idx = yz_off + lx;
+        let sub_slot = sub_idx * SUB_PAGE_SLOTS + cell_idx;
 
-    for (var i: u32 = 0u; i < frame.counts.y; i = i + 1u) {
-        let b = planets[i];
-        let d_sph = precise_sphere_sdf(b, center);
-        let max_h = b.cam_frac_1m.w;
-        let shell_margin = half_diag + max_h * 1.15 + 16.0;
-        if (d_sph < -shell_margin) {
+        var near_any_shell = false;
+        var deep_solid = false;
+        var best_d: f32 = 1e30;
+        var best_kind: u32 = 0u;
+        var best_idx: u32 = 0u;
+        var best_flora: f32 = 0.0;
+        var best_d_sph: f32 = 1e30;
+        var best_max_h: f32 = 0.0;
+
+        for (var i: u32 = 0u; i < frame.counts.y; i = i + 1u) {
+            let b = planets[i];
+            let d_sph = precise_sphere_sdf(b, center);
+            let max_h = b.cam_frac_1m.w;
+            let shell_margin = half_diag + max_h * 1.15 + 16.0;
+            if (d_sph < -shell_margin) {
+                deep_solid = true;
+                break;
+            }
+            if (d_sph <= shell_margin) {
+                near_any_shell = true;
+                let d_eval = evaluate_single_body_sdf_brick(b, center, s_l);
+                if (d_eval < best_d) {
+                    best_d = d_eval;
+                    best_kind = 1u;
+                    best_idx = i;
+                    best_flora = b.biome_params.y;
+                    best_d_sph = d_sph;
+                    best_max_h = max_h;
+                }
+            }
+        }
+
+        if (!deep_solid) {
+            for (var i: u32 = 0u; i < frame.counts.z; i = i + 1u) {
+                let b = moons[i];
+                let d_sph = precise_sphere_sdf(b, center);
+                let max_h = b.cam_frac_1m.w;
+                let shell_margin = half_diag + max_h * 1.15 + 16.0;
+                if (d_sph < -shell_margin) {
+                    deep_solid = true;
+                    break;
+                }
+                if (d_sph <= shell_margin) {
+                    near_any_shell = true;
+                    let d_eval = evaluate_single_body_sdf_brick(b, center, s_l);
+                    if (d_eval < best_d) {
+                        best_d = d_eval;
+                        best_kind = 2u;
+                        best_idx = i;
+                        best_flora = b.biome_params.y;
+                        best_d_sph = d_sph;
+                        best_max_h = max_h;
+                    }
+                }
+            }
+        }
+
+        if (deep_solid) {
             sub_pages[sub_slot] = GPU_CELL_SOLID;
-            return;
+            continue;
         }
-        if (d_sph <= shell_margin) {
-            near_any_shell = true;
-            let d_eval = evaluate_single_body_sdf_brick(b, center, s_l);
-            if (d_eval < best_d) {
-                best_d = d_eval;
-                best_kind = 1u;
-                best_idx = i;
-                best_flora = b.biome_params.y;
-                best_d_sph = d_sph;
-                best_max_h = max_h;
-            }
+        if (!near_any_shell) {
+            sub_pages[sub_slot] = GPU_CELL_EMPTY;
+            continue;
         }
-    }
 
-    for (var i: u32 = 0u; i < frame.counts.z; i = i + 1u) {
-        let b = moons[i];
-        let d_sph = precise_sphere_sdf(b, center);
-        let max_h = b.cam_frac_1m.w;
-        let shell_margin = half_diag + max_h * 1.15 + 16.0;
-        if (d_sph < -shell_margin) {
+        let empty_thresh = half_diag * 1.50;
+        let solid_thresh = half_diag * 2.25;
+        let extra_prop = select(
+            0.0,
+            min(b_l * 0.5, 2.2),
+            s_l < 6.0 && best_flora > 0.05 && best_d_sph < best_max_h + 14.0,
+        );
+
+        if (best_d > empty_thresh + extra_prop) {
+            sub_pages[sub_slot] = GPU_CELL_EMPTY;
+            continue;
+        }
+        if (best_d < -solid_thresh) {
             sub_pages[sub_slot] = GPU_CELL_SOLID;
-            return;
+            continue;
         }
-        if (d_sph <= shell_margin) {
-            near_any_shell = true;
-            let d_eval = evaluate_single_body_sdf_brick(b, center, s_l);
-            if (d_eval < best_d) {
-                best_d = d_eval;
-                best_kind = 2u;
-                best_idx = i;
-                best_flora = b.biome_params.y;
-                best_d_sph = d_sph;
-                best_max_h = max_h;
+
+        let unbaked_tag = GPU_CELL_UNBAKED_FLAG | ((best_kind & 3u) << 8u) | (best_idx & 0xFFu);
+
+        if (proactive_bake) {
+            let brick_cap = atomicLoad(&alloc_state[112]);
+            if (atomicLoad(&alloc_state[1]) < brick_cap) {
+                let job_slot = atomicAdd(&alloc_state[1], 1u);
+                if (job_slot < brick_cap) {
+                    let prev_top = atomicSub(&alloc_state[0], 1u);
+                    let brick_idx = free_stack[prev_top - 1u];
+                    sub_pages[sub_slot] = GPU_CELL_BRICK_OFFSET + brick_idx;
+                    brick_jobs[job_slot] = BrickJobGpu(
+                        vec4<f32>(cell_min, s_l),
+                        vec4<u32>(brick_idx, l, best_idx, best_kind),
+                    );
+                    atomicAdd(&alloc_state[2], 1u);
+                    continue;
+                }
             }
         }
+
+        sub_pages[sub_slot] = unbaked_tag;
     }
-
-    if (!near_any_shell) {
-        sub_pages[sub_slot] = GPU_CELL_EMPTY;
-        return;
-    }
-
-    let empty_thresh = half_diag * 1.50;
-    let solid_thresh = half_diag * 2.25;
-    let extra_prop = select(
-        0.0,
-        min(b_l * 0.5, 2.2),
-        s_l < 6.0 && best_flora > 0.05 && best_d_sph < best_max_h + 14.0,
-    );
-
-    if (best_d > empty_thresh + extra_prop) {
-        sub_pages[sub_slot] = GPU_CELL_EMPTY;
-        return;
-    }
-    if (best_d < -solid_thresh) {
-        sub_pages[sub_slot] = GPU_CELL_SOLID;
-        return;
-    }
-
-    let unbaked_tag = GPU_CELL_UNBAKED_FLAG | ((best_kind & 3u) << 8u) | (best_idx & 0xFFu);
-
-    if (proactive_bake) {
-        let brick_cap = atomicLoad(&alloc_state[112]);
-        if (atomicLoad(&alloc_state[1]) < brick_cap) {
-            let job_slot = atomicAdd(&alloc_state[1], 1u);
-            if (job_slot < brick_cap) {
-                let prev_top = atomicSub(&alloc_state[0], 1u);
-                let brick_idx = free_stack[prev_top - 1u];
-                sub_pages[sub_slot] = GPU_CELL_BRICK_OFFSET + brick_idx;
-                brick_jobs[job_slot] = BrickJobGpu(
-                    vec4<f32>(cell_min, s_l),
-                    vec4<u32>(brick_idx, l, best_idx, best_kind),
-                );
-                atomicAdd(&alloc_state[2], 1u);
-                return;
-            }
-        }
-    }
-
-    sub_pages[sub_slot] = unbaked_tag;
 }
 
 /// Populates indirect dispatch arguments for bake_bricks from the exact number of claimed brick jobs.
