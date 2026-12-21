@@ -1280,12 +1280,12 @@ fn populate_body_materials(
         0.28,
     );
 
-    // 55: Columnar Volcanic Basalt Outcrop (weathered slate-charcoal so hex facets catch sky & sunlight clearly)
+    // 55: Columnar Volcanic Basalt Outcrop (weathered slate-grey so hex facets never read as black monoliths)
     out[55] = make_pbr(
-        mix3([0.145, 0.150, 0.160], scale3(pal.ridge, 0.48), 0.22),
+        mix3([0.23, 0.24, 0.26], scale3(pal.ridge, 0.62), 0.28),
         0.04,
-        0.82,
-        0.20,
+        0.78,
+        0.22,
         1.0,
         0.06,
         z3,
