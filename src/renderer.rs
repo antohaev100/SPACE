@@ -32,6 +32,21 @@ pub const SDF_WGSL: &str = include_str!("shaders/sdf.wgsl");
 pub const BAKE_BRICK_WGSL: &str = include_str!("shaders/bake_brick.wgsl");
 pub const RAYMARCH_WGSL: &str = include_str!("shaders/raymarch.wgsl");
 pub const SUBPIXEL_WGSL: &str = include_str!("shaders/subpixel.wgsl");
+pub const PREPARE_TAIL_WGSL: &str = r#"
+const MAX_TAIL_RAYS_LIMIT: u32 = 4194304u;
+
+@group(0) @binding(0) var<storage, read> tail_state: array<u32>;
+@group(0) @binding(1) var<storage, read_write> tail_indirect: array<u32>;
+
+@compute @workgroup_size(1, 1, 1)
+fn cs_prepare_tail_indirect() {
+    let cnt = min(tail_state[0], MAX_TAIL_RAYS_LIMIT);
+    tail_indirect[0] = (cnt + 63u) / 64u;
+    tail_indirect[1] = 1u;
+    tail_indirect[2] = 1u;
+    tail_indirect[3] = cnt;
+}
+"#;
 
 #[cfg(feature = "debug_vis")]
 pub const RAYMARCH_DEBUG_WGSL: &str = include_str!("shaders/raymarch_debug.wgsl");
@@ -1765,6 +1780,7 @@ mod gpu {
 
     const ALLOC_STATE_U32S: usize = 128;
     const STATS_READBACK_BYTES: u64 = 16; // [free_top, job_count, total_baked, total_freed]
+    const TAIL_RAY_STATE_BYTES: u64 = 48; // 3 x vec4<u32/f32> (100% lossless, <=95 MiB at 1080p)
     #[cfg(feature = "debug_vis")]
     const ATLAS_SLICE_BYTES: usize = (ATLAS_TEXEL_DIM as usize) * (ATLAS_TEXEL_DIM as usize) * 4; // 262,144 (Rgba8Snorm)
     #[cfg(feature = "debug_vis")]
@@ -1898,6 +1914,12 @@ mod gpu {
         classify_sub_indirect_buf: wgpu::Buffer,
         bake_indirect_buf: wgpu::Buffer,
         #[allow(dead_code)]
+        tail_queue_buf: wgpu::Buffer,
+        tail_state_buf: wgpu::Buffer,
+        tail_indirect_buf: wgpu::Buffer,
+        #[allow(dead_code)]
+        gbuf_buf: wgpu::Buffer,
+        #[allow(dead_code)]
         brick_bake_frame_buf: wgpu::Buffer,
         stats_readback_buf: Arc<wgpu::Buffer>,
         stats_in_flight: Arc<AtomicBool>,
@@ -1925,6 +1947,14 @@ mod gpu {
         #[allow(dead_code)]
         linear_sampler: wgpu::Sampler,
 
+        // Bind Group Layouts (shared across Wavefront Pass 4 march & shade compute shaders)
+        #[allow(dead_code)]
+        raymarch_bgl0: wgpu::BindGroupLayout,
+        #[allow(dead_code)]
+        raymarch_march_bgl1: wgpu::BindGroupLayout,
+        #[allow(dead_code)]
+        raymarch_shade_bgl1: wgpu::BindGroupLayout,
+
         // Pipelines
         reset_alloc_pipeline: wgpu::ComputePipeline,
         prepare_frame_pipeline: wgpu::ComputePipeline,
@@ -1941,7 +1971,10 @@ mod gpu {
         prepare_bake_indirect_pipeline: wgpu::ComputePipeline,
         bake_brick_pipeline: wgpu::ComputePipeline,
         prepass_pipeline: wgpu::RenderPipeline,
-        raymarch_pipeline: wgpu::RenderPipeline,
+        raymarch_primary_pipeline: wgpu::ComputePipeline,
+        prepare_tail_indirect_pipeline: wgpu::ComputePipeline,
+        raymarch_tail_pipeline: wgpu::ComputePipeline,
+        raymarch_shade_pipeline: wgpu::ComputePipeline,
         subpixel_pipeline: wgpu::RenderPipeline,
         bloom_h_pipeline: wgpu::RenderPipeline,
         bloom_v_pipeline: wgpu::RenderPipeline,
@@ -1963,7 +1996,10 @@ mod gpu {
         prepare_bake_indirect_bg: wgpu::BindGroup,
         bake_brick_bg: wgpu::BindGroup,
         prepass_bg: wgpu::BindGroup,
-        raymarch_bg: wgpu::BindGroup,
+        raymarch_bg0: wgpu::BindGroup,
+        raymarch_march_bg1: wgpu::BindGroup,
+        raymarch_shade_bg1: wgpu::BindGroup,
+        prepare_tail_bg: wgpu::BindGroup,
         subpixel_bg: wgpu::BindGroup,
         bloom_h_bg: wgpu::BindGroup,
         bloom_v_bg: wgpu::BindGroup,
@@ -2188,7 +2224,9 @@ mod gpu {
             let star_buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("StarsBuffer"),
                 size: (MAX_STARS_GPU * std::mem::size_of::<StarGpu>()) as u64,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::UNIFORM
+                    | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
             let planet_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -2212,7 +2250,9 @@ mod gpu {
             let level_meta_buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("LevelMetaBuffer"),
                 size: (CLIPMAP_LEVELS * std::mem::size_of::<LevelMetaGpu>()) as u64,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::UNIFORM
+                    | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
             // L1 Macro-Page Tables: 54 levels x 64^3 u32 = 54.0 MB VRAM (zeroed = GPU_PAGE_UNINIT)
@@ -2307,6 +2347,20 @@ mod gpu {
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT,
                 mapped_at_creation: false,
             });
+            let tail_queue_buf = Self::create_tail_queue_buffer(&device, width, height);
+            let tail_state_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("RaymarchTailStateBuf"),
+                size: 16,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let tail_indirect_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("RaymarchTailIndirectBuf"),
+                size: 16,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT,
+                mapped_at_creation: false,
+            });
+            let gbuf_buf = Self::create_gbuf_buffer(&device, width, height);
             let brick_bake_frame_buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("BrickBakeFrameTracker"),
                 size: (ATLAS_MAX_BRICKS as usize * std::mem::size_of::<u32>()) as u64,
@@ -2411,6 +2465,8 @@ mod gpu {
 
             let bake_module = create_shader("BakeBrickShader", bake_src);
             let raymarch_module = create_shader("RaymarchShader", raymarch_src);
+            let prepare_tail_module =
+                create_shader("PrepareTailIndirectShader", PREPARE_TAIL_WGSL.to_string());
             let subpixel_module = create_shader("SubpixelBloomShader", subpixel_src);
 
             // --- Pipelines (NO depth buffer anywhere, Spec §1 & §5) ---
@@ -2478,30 +2534,244 @@ mod gpu {
                     cache: None,
                 });
 
-            let raymarch_pipeline =
-                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some("RaymarchPipeline"),
+            let raymarch_bgl0 =
+                device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("RaymarchComputeBGL0"),
+                    entries: &[
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 0,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Uniform,
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 1,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Uniform,
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 2,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 3,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 4,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Uniform,
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 5,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 6,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                                view_dimension: wgpu::TextureViewDimension::D3,
+                                multisampled: false,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 7,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 8,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                                multisampled: false,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 10,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
+                        },
+                    ],
+                });
+
+            let raymarch_march_bgl1 =
+                device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("RaymarchMarchBGL1"),
+                    entries: &[
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 0,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Storage { read_only: false },
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 1,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Storage { read_only: false },
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 2,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Storage { read_only: false },
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 3,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Storage { read_only: false },
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
+                        },
+                    ],
+                });
+
+            let raymarch_shade_bgl1 =
+                device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("RaymarchShadeBGL1"),
+                    entries: &[
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 0,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Storage { read_only: false },
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 4,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::StorageTexture {
+                                access: wgpu::StorageTextureAccess::WriteOnly,
+                                format: wgpu::TextureFormat::Rgba16Float,
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 5,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
+                        },
+                    ],
+                });
+
+            let raymarch_march_layout =
+                device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("RaymarchMarchPipelineLayout"),
+                    bind_group_layouts: &[Some(&raymarch_bgl0), Some(&raymarch_march_bgl1)],
+                    immediate_size: 0,
+                });
+
+            let raymarch_shade_layout =
+                device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("RaymarchShadePipelineLayout"),
+                    bind_group_layouts: &[Some(&raymarch_bgl0), Some(&raymarch_shade_bgl1)],
+                    immediate_size: 0,
+                });
+
+            let raymarch_primary_pipeline =
+                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("RaymarchPrimaryComputePipeline"),
+                    layout: Some(&raymarch_march_layout),
+                    module: &raymarch_module,
+                    entry_point: Some("cs_raymarch_primary"),
+                    compilation_options: Default::default(),
+                    cache: None,
+                });
+
+            let prepare_tail_indirect_pipeline =
+                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("PrepareTailIndirectPipeline"),
                     layout: None,
-                    vertex: wgpu::VertexState {
-                        module: &raymarch_module,
-                        entry_point: Some("vs_main"),
-                        buffers: &[],
-                        compilation_options: Default::default(),
-                    },
-                    fragment: Some(wgpu::FragmentState {
-                        module: &raymarch_module,
-                        entry_point: Some("fs_main"),
-                        targets: &[Some(wgpu::ColorTargetState {
-                            format: wgpu::TextureFormat::Rgba16Float,
-                            blend: None,
-                            write_mask: wgpu::ColorWrites::ALL,
-                        })],
-                        compilation_options: Default::default(),
-                    }),
-                    primitive: wgpu::PrimitiveState::default(),
-                    depth_stencil: None,
-                    multisample: wgpu::MultisampleState::default(),
-                    multiview_mask: None,
+                    module: &prepare_tail_module,
+                    entry_point: Some("cs_prepare_tail_indirect"),
+                    compilation_options: Default::default(),
+                    cache: None,
+                });
+
+            let raymarch_tail_pipeline =
+                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("RaymarchTailComputePipeline"),
+                    layout: Some(&raymarch_march_layout),
+                    module: &raymarch_module,
+                    entry_point: Some("cs_raymarch_tail"),
+                    compilation_options: Default::default(),
+                    cache: None,
+                });
+
+            let raymarch_shade_pipeline =
+                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("RaymarchShadeComputePipeline"),
+                    layout: Some(&raymarch_shade_layout),
+                    module: &raymarch_module,
+                    entry_point: Some("cs_raymarch_shade"),
+                    compilation_options: Default::default(),
                     cache: None,
                 });
 
@@ -3042,8 +3312,9 @@ mod gpu {
                 ],
             });
 
-            let raymarch_bg = Self::create_raymarch_bg(
+            let raymarch_bg0 = Self::create_raymarch_bg0(
                 &device,
+                &raymarch_bgl0,
                 &frame_buf,
                 &star_buf,
                 &planet_buf,
@@ -3051,13 +3322,39 @@ mod gpu {
                 &level_meta_buf,
                 &page_grid_buf,
                 &sub_page_buf,
-                &demand_buf,
                 &brick_atlas_view,
                 &brick_sampler,
                 &prepass_view,
-                &material_buf,
-                &raymarch_pipeline,
             );
+            let raymarch_march_bg1 = Self::create_raymarch_march_bg1(
+                &device,
+                &raymarch_march_bgl1,
+                &gbuf_buf,
+                &tail_queue_buf,
+                &tail_state_buf,
+                &demand_buf,
+            );
+            let raymarch_shade_bg1 = Self::create_raymarch_shade_bg1(
+                &device,
+                &raymarch_shade_bgl1,
+                &gbuf_buf,
+                &hdr_view,
+                &material_buf,
+            );
+            let prepare_tail_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("PrepareTailIndirectBG"),
+                layout: &prepare_tail_indirect_pipeline.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: tail_state_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: tail_indirect_buf.as_entire_binding(),
+                    },
+                ],
+            });
 
             let subpixel_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("SubpixelBG"),
@@ -3532,6 +3829,10 @@ mod gpu {
                 reclaim_sub_indirect_buf,
                 classify_sub_indirect_buf,
                 bake_indirect_buf,
+                tail_queue_buf,
+                tail_state_buf,
+                tail_indirect_buf,
+                gbuf_buf,
                 brick_bake_frame_buf,
                 stats_readback_buf,
                 stats_in_flight: Arc::new(AtomicBool::new(false)),
@@ -3548,6 +3849,9 @@ mod gpu {
                 bloom_b_tex,
                 bloom_b_view,
                 linear_sampler,
+                raymarch_bgl0,
+                raymarch_march_bgl1,
+                raymarch_shade_bgl1,
                 reset_alloc_pipeline,
                 prepare_frame_pipeline,
                 reclaim_pages_pipeline,
@@ -3563,7 +3867,10 @@ mod gpu {
                 prepare_bake_indirect_pipeline,
                 bake_brick_pipeline,
                 prepass_pipeline,
-                raymarch_pipeline,
+                raymarch_primary_pipeline,
+                prepare_tail_indirect_pipeline,
+                raymarch_tail_pipeline,
+                raymarch_shade_pipeline,
                 subpixel_pipeline,
                 bloom_h_pipeline,
                 bloom_v_pipeline,
@@ -3583,7 +3890,10 @@ mod gpu {
                 prepare_bake_indirect_bg,
                 bake_brick_bg,
                 prepass_bg,
-                raymarch_bg,
+                raymarch_bg0,
+                raymarch_march_bg1,
+                raymarch_shade_bg1,
+                prepare_tail_bg,
                 subpixel_bg,
                 bloom_h_bg,
                 bloom_v_bg,
@@ -3618,9 +3928,35 @@ mod gpu {
             (tex, view)
         }
 
-        #[allow(clippy::too_many_arguments)]
-        fn create_raymarch_bg(
+        fn create_gbuf_buffer(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Buffer {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("RaymarchWavefrontGBuf"),
+                size: (width.max(1) as u64) * (height.max(1) as u64) * 16,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            })
+        }
+
+        fn create_tail_queue_buffer(
             device: &wgpu::Device,
+            width: u32,
+            height: u32,
+        ) -> wgpu::Buffer {
+            // Sized to 100% of screen pixels (capped at 128 MiB WebGPU default storage binding limit)
+            let max_pixels = (128u64 * 1024 * 1024) / TAIL_RAY_STATE_BYTES;
+            let pixels = ((width.max(1) as u64) * (height.max(1) as u64)).min(max_pixels);
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("RaymarchTailQueueBuf"),
+                size: pixels * TAIL_RAY_STATE_BYTES,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            })
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn create_raymarch_bg0(
+            device: &wgpu::Device,
+            layout: &wgpu::BindGroupLayout,
             frame_buf: &wgpu::Buffer,
             star_buf: &wgpu::Buffer,
             planet_buf: &wgpu::Buffer,
@@ -3628,16 +3964,13 @@ mod gpu {
             level_meta_buf: &wgpu::Buffer,
             page_grid_buf: &wgpu::Buffer,
             sub_page_buf: &wgpu::Buffer,
-            demand_buf: &wgpu::Buffer,
             brick_atlas_view: &wgpu::TextureView,
             brick_sampler: &wgpu::Sampler,
             prepass_view: &wgpu::TextureView,
-            material_buf: &wgpu::Buffer,
-            raymarch_pipeline: &wgpu::RenderPipeline,
         ) -> wgpu::BindGroup {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("RaymarchBG"),
-                layout: &raymarch_pipeline.get_bind_group_layout(0),
+                label: Some("RaymarchComputeBG0"),
+                layout,
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
@@ -3676,16 +4009,67 @@ mod gpu {
                         resource: wgpu::BindingResource::TextureView(prepass_view),
                     },
                     wgpu::BindGroupEntry {
-                        binding: 9,
-                        resource: material_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
                         binding: 10,
                         resource: sub_page_buf.as_entire_binding(),
                     },
+                ],
+            })
+        }
+
+        fn create_raymarch_march_bg1(
+            device: &wgpu::Device,
+            layout: &wgpu::BindGroupLayout,
+            gbuf_buf: &wgpu::Buffer,
+            tail_queue_buf: &wgpu::Buffer,
+            tail_state_buf: &wgpu::Buffer,
+            demand_buf: &wgpu::Buffer,
+        ) -> wgpu::BindGroup {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("RaymarchMarchBG1"),
+                layout,
+                entries: &[
                     wgpu::BindGroupEntry {
-                        binding: 11,
+                        binding: 0,
+                        resource: gbuf_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: tail_queue_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: tail_state_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
                         resource: demand_buf.as_entire_binding(),
+                    },
+                ],
+            })
+        }
+
+        fn create_raymarch_shade_bg1(
+            device: &wgpu::Device,
+            layout: &wgpu::BindGroupLayout,
+            gbuf_buf: &wgpu::Buffer,
+            hdr_view: &wgpu::TextureView,
+            material_buf: &wgpu::Buffer,
+        ) -> wgpu::BindGroup {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("RaymarchShadeBG1"),
+                layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: gbuf_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::TextureView(hdr_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: material_buf.as_entire_binding(),
                     },
                 ],
             })
@@ -3703,7 +4087,12 @@ mod gpu {
             wgpu::Texture,
             wgpu::TextureView,
         ) {
-            let make = |label: &str, w: u32, h: u32| {
+            let make = |label: &str, w: u32, h: u32, storage: bool| {
+                let mut usage =
+                    wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+                if storage {
+                    usage |= wgpu::TextureUsages::STORAGE_BINDING;
+                }
                 let tex = device.create_texture(&wgpu::TextureDescriptor {
                     label: Some(label),
                     size: wgpu::Extent3d {
@@ -3715,17 +4104,26 @@ mod gpu {
                     sample_count: 1,
                     dimension: wgpu::TextureDimension::D2,
                     format: wgpu::TextureFormat::Rgba16Float,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                        | wgpu::TextureUsages::TEXTURE_BINDING,
+                    usage,
                     view_formats: &[],
                     texture_binding_view_dimension: None,
                 });
                 let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
                 (tex, view)
             };
-            let (hdr_t, hdr_v) = make("HdrColorTarget", width, height);
-            let (ba_t, ba_v) = make("BloomATarget", (width / 2).max(1), (height / 2).max(1));
-            let (bb_t, bb_v) = make("BloomBTarget", (width / 2).max(1), (height / 2).max(1));
+            let (hdr_t, hdr_v) = make("HdrColorTarget", width, height, true);
+            let (ba_t, ba_v) = make(
+                "BloomATarget",
+                (width / 2).max(1),
+                (height / 2).max(1),
+                false,
+            );
+            let (bb_t, bb_v) = make(
+                "BloomBTarget",
+                (width / 2).max(1),
+                (height / 2).max(1),
+                false,
+            );
             (hdr_t, hdr_v, ba_t, ba_v, bb_t, bb_v)
         }
 
@@ -4216,8 +4614,9 @@ mod gpu {
             let (pre_t, pre_v) = Self::create_prepass_target(&self.device, w, h);
             self.prepass_tex = pre_t;
             self.prepass_view = pre_v;
-            self.raymarch_bg = Self::create_raymarch_bg(
+            self.raymarch_bg0 = Self::create_raymarch_bg0(
                 &self.device,
+                &self.raymarch_bgl0,
                 &self.frame_buf,
                 &self.star_buf,
                 &self.planet_buf,
@@ -4225,12 +4624,9 @@ mod gpu {
                 &self.level_meta_buf,
                 &self.page_grid_buf,
                 &self.sub_page_buf,
-                &self.demand_buf,
                 &self.brick_atlas_view,
                 &self.brick_sampler,
                 &self.prepass_view,
-                &self.material_buf,
-                &self.raymarch_pipeline,
             );
 
             let (hdr_t, hdr_v, ba_t, ba_v, bb_t, bb_v) =
@@ -4241,6 +4637,23 @@ mod gpu {
             self.bloom_a_view = ba_v;
             self.bloom_b_tex = bb_t;
             self.bloom_b_view = bb_v;
+            self.gbuf_buf = Self::create_gbuf_buffer(&self.device, w, h);
+            self.tail_queue_buf = Self::create_tail_queue_buffer(&self.device, w, h);
+            self.raymarch_march_bg1 = Self::create_raymarch_march_bg1(
+                &self.device,
+                &self.raymarch_march_bgl1,
+                &self.gbuf_buf,
+                &self.tail_queue_buf,
+                &self.tail_state_buf,
+                &self.demand_buf,
+            );
+            self.raymarch_shade_bg1 = Self::create_raymarch_shade_bg1(
+                &self.device,
+                &self.raymarch_shade_bgl1,
+                &self.gbuf_buf,
+                &self.hdr_view,
+                &self.material_buf,
+            );
 
             let (bh, bv, comp) = Self::create_post_bind_groups(
                 &self.device,
@@ -4751,11 +5164,57 @@ mod gpu {
             }
 
             // 4. Primary Fullscreen Ray-March Pass -> Linear HDR target (no depth buffer)
-            {
+            #[cfg(feature = "debug_vis")]
+            let run_debug_raymarch = use_debug;
+            #[cfg(not(feature = "debug_vis"))]
+            let run_debug_raymarch = false;
+
+            if run_debug_raymarch {
+                #[cfg(feature = "debug_vis")]
+                {
+                    let rm_ts = if record_ts {
+                        self.debug.timestamps.as_ref().map(|ts| {
+                            wgpu::RenderPassTimestampWrites {
+                                query_set: &ts.query_set,
+                                beginning_of_pass_write_index: Some(8),
+                                end_of_pass_write_index: Some(9),
+                            }
+                        })
+                    } else {
+                        None
+                    };
+
+                    let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("RaymarchDebugHdrPass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &self.hdr_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: rm_ts,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    rpass.set_pipeline(&self.debug.raymarch_debug_pipeline);
+                    rpass.set_bind_group(0, &self.debug.raymarch_debug_bg, &[]);
+                    rpass.draw(0..3, 0..1);
+                }
+            } else {
+                // Wavefront 3-Stage Compute Raymarcher (Split Traversal + Compacted Tail + Screen-Coherent Shade):
+                // 4a (cs_raymarch_primary): low-register 8x8 traversal -> gbuf + tile-coherent tail_queue.
+                // 4b (cs_prepare_tail_indirect): turns tail_state[0] into indirect dispatch dims.
+                // 4c (cs_raymarch_tail): low-register 64-lane dense compacted tail traversal -> gbuf.
+                // 4d (cs_raymarch_shade): 100% screen-coherent 8x8 PBR/shadow/AO/atmo shading -> hdr_out.
+                encoder.clear_buffer(&self.tail_state_buf, 0, Some(16));
                 #[cfg(feature = "debug_vis")]
                 let rm_ts = if record_ts {
                     self.debug.timestamps.as_ref().map(|ts| {
-                        wgpu::RenderPassTimestampWrites {
+                        wgpu::ComputePassTimestampWrites {
                             query_set: &ts.query_set,
                             beginning_of_pass_write_index: Some(8),
                             end_of_pass_write_index: Some(9),
@@ -4767,36 +5226,31 @@ mod gpu {
                 #[cfg(not(feature = "debug_vis"))]
                 let rm_ts = None;
 
-                let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("RaymarchHdrPass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &self.hdr_view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
+                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("RaymarchWavefrontComputePass"),
                     timestamp_writes: rm_ts,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
                 });
-                #[cfg(feature = "debug_vis")]
-                if use_debug {
-                    rpass.set_pipeline(&self.debug.raymarch_debug_pipeline);
-                    rpass.set_bind_group(0, &self.debug.raymarch_debug_bg, &[]);
-                } else {
-                    rpass.set_pipeline(&self.raymarch_pipeline);
-                    rpass.set_bind_group(0, &self.raymarch_bg, &[]);
-                }
-                #[cfg(not(feature = "debug_vis"))]
-                {
-                    rpass.set_pipeline(&self.raymarch_pipeline);
-                    rpass.set_bind_group(0, &self.raymarch_bg, &[]);
-                }
-                rpass.draw(0..3, 0..1);
+                let gx = self.width.div_ceil(8);
+                let gy = self.height.div_ceil(8);
+
+                cpass.set_pipeline(&self.raymarch_primary_pipeline);
+                cpass.set_bind_group(0, &self.raymarch_bg0, &[]);
+                cpass.set_bind_group(1, &self.raymarch_march_bg1, &[]);
+                cpass.dispatch_workgroups(gx, gy, 1);
+
+                cpass.set_pipeline(&self.prepare_tail_indirect_pipeline);
+                cpass.set_bind_group(0, &self.prepare_tail_bg, &[]);
+                cpass.dispatch_workgroups(1, 1, 1);
+
+                cpass.set_pipeline(&self.raymarch_tail_pipeline);
+                cpass.set_bind_group(0, &self.raymarch_bg0, &[]);
+                cpass.set_bind_group(1, &self.raymarch_march_bg1, &[]);
+                cpass.dispatch_workgroups_indirect(&self.tail_indirect_buf, 0);
+
+                cpass.set_pipeline(&self.raymarch_shade_pipeline);
+                cpass.set_bind_group(0, &self.raymarch_bg0, &[]);
+                cpass.set_bind_group(1, &self.raymarch_shade_bg1, &[]);
+                cpass.dispatch_workgroups(gx, gy, 1);
             }
 
             // 5. Sub-Pixel Dot Pass (additive into Linear HDR target)
@@ -5251,6 +5705,7 @@ mod tests {
     fn all_wgsl_shaders_parse_and_validate_strictly() {
         validate_wgsl("bake_brick", &format!("{SDF_WGSL}\n{BAKE_BRICK_WGSL}"));
         validate_wgsl("raymarch", &format!("{SDF_WGSL}\n{RAYMARCH_WGSL}"));
+        validate_wgsl("prepare_tail", PREPARE_TAIL_WGSL);
         validate_wgsl("subpixel", &format!("{SDF_WGSL}\n{SUBPIXEL_WGSL}"));
 
         #[cfg(feature = "debug_vis")]
