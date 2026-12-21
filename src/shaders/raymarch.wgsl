@@ -2,10 +2,10 @@
 // Concatenated after sdf.wgsl in renderer.rs.
 
 @group(0) @binding(0) var<uniform> frame: FrameUniforms;
-@group(0) @binding(1) var<storage, read> stars: array<StarGpu>;
+@group(0) @binding(1) var<uniform> stars: array<StarGpu, 32>;
 @group(0) @binding(2) var<storage, read> planets: array<BodyGpu>;
 @group(0) @binding(3) var<storage, read> moons: array<BodyGpu>;
-@group(0) @binding(4) var<storage, read> level_metas: array<LevelMeta>;
+@group(0) @binding(4) var<uniform> level_metas: array<LevelMeta, 54>;
 @group(0) @binding(5) var<storage, read> page_grids: array<u32>;
 @group(0) @binding(6) var brick_atlas: texture_3d<f32>;
 @group(0) @binding(7) var brick_sampler: sampler;

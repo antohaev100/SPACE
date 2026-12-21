@@ -2142,7 +2142,9 @@ mod gpu {
             let star_buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("StarsBuffer"),
                 size: (MAX_STARS_GPU * std::mem::size_of::<StarGpu>()) as u64,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::UNIFORM
+                    | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
             let planet_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -2166,7 +2168,9 @@ mod gpu {
             let level_meta_buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("LevelMetaBuffer"),
                 size: (CLIPMAP_LEVELS * std::mem::size_of::<LevelMetaGpu>()) as u64,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::UNIFORM
+                    | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
             // L1 Macro-Page Tables: 54 levels x 64^3 u32 = 54.0 MB VRAM (zeroed = GPU_PAGE_UNINIT)
@@ -2470,7 +2474,7 @@ mod gpu {
                             binding: 1,
                             visibility: wgpu::ShaderStages::COMPUTE,
                             ty: wgpu::BindingType::Buffer {
-                                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                                ty: wgpu::BufferBindingType::Uniform,
                                 has_dynamic_offset: false,
                                 min_binding_size: None,
                             },
@@ -2500,7 +2504,7 @@ mod gpu {
                             binding: 4,
                             visibility: wgpu::ShaderStages::COMPUTE,
                             ty: wgpu::BindingType::Buffer {
-                                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                                ty: wgpu::BufferBindingType::Uniform,
                                 has_dynamic_offset: false,
                                 min_binding_size: None,
                             },
