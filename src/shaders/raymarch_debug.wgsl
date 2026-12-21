@@ -172,9 +172,9 @@ fn ray_sphere_intersect(center: vec3<f32>, radius: f32, rd: vec3<f32>) -> vec2<f
 }
 
 fn brick_atlas_uvw(brick_idx: u32, local_frac: vec3<f32>) -> vec3<f32> {
-    let bx = brick_idx & 31u;
-    let by = (brick_idx >> 5u) & 31u;
-    let bz = brick_idx >> 10u;
+    let bx = brick_idx & 63u;
+    let by = (brick_idx >> 6u) & 63u;
+    let bz = brick_idx >> 12u;
     let origin_texel = vec3<f32>(f32(bx * 8u), f32(by * 8u), f32(bz * 8u));
     return (origin_texel + 0.5 + clamp(local_frac, vec3<f32>(0.0), vec3<f32>(1.0)) * 7.0)
         / vec3<f32>(ATLAS_TEXEL_DIM, ATLAS_TEXEL_DIM, ATLAS_TEXEL_DIM_Z);

@@ -404,7 +404,7 @@ fn classify_pages(@builtin(global_invocation_id) gid: vec3<u32>) {
     );
     let in_frust = page_in_frustum(center, half_diag * 1.35 + p_l);
     let is_coarse_anchor = l >= classify_params.proactive_coarse_min_level
-        && ((in_frust && (d_cam <= 14.0 || l >= 25u)) || d_cam <= 3.5);
+        && ((in_frust && (d_cam <= 8.0 || l >= 25u)) || d_cam <= 3.0);
     let is_core_bubble = d_cam <= 1.15;
 
     if (is_coarse_anchor || is_core_bubble) {
@@ -747,9 +747,9 @@ fn bake_bricks(
         brick_bake_frame[brick_idx] = classify_params.frame_index;
     }
 
-    let bx = brick_idx & 31u;
-    let by = (brick_idx >> 5u) & 31u;
-    let bz = brick_idx >> 10u;
+    let bx = brick_idx & 63u;
+    let by = (brick_idx >> 6u) & 63u;
+    let bz = brick_idx >> 12u;
     let atlas_origin = vec3<u32>(bx * 8u, by * 8u, bz * 8u);
 
     for (var x: u32 = 0u; x < 8u; x = x + 1u) {

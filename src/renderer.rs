@@ -4207,12 +4207,12 @@ mod gpu {
                 for (i, &lvl) in update.active_levels.iter().take(active_count).enumerate() {
                     active_packed[i >> 2][i & 3] = lvl;
                 }
-                // Single coarsest active level acts as lightweight proactive safety anchor (<3k bricks)
-                // while 95%+ of the 131k brick atlas is dedicated exclusively to ray-guided visible bricks.
+                // Coarsest 2 active levels act as lightweight proactive safety anchor (<1% of 524k atlas)
+                // while 99% of the brick atlas is dedicated exclusively to ray-guided visible bricks.
                 let proactive_coarse_min_level = if active_count == 0 {
                     CLIPMAP_LEVELS as u32
                 } else {
-                    update.active_levels[active_count - 1]
+                    update.active_levels[active_count.saturating_sub(2)]
                 };
                 let classify_params = ClassifyParamsGpu {
                     active_count: active_count as u32,

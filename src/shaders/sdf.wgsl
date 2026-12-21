@@ -71,16 +71,16 @@ const PAGE_GRID_DIM: u32 = 64u;
 const PAGE_SLOTS_PER_LEVEL: u32 = 262144u; // 64^3
 const PAGE_SUB_DIM: u32 = 8u;
 const SUB_PAGE_SLOTS: u32 = 512u; // 8^3 bricks per macro-page
-const MAX_SUB_PAGES: u32 = 16384u; // 32 MB sparse L2 sub-page pool
+const MAX_SUB_PAGES: u32 = 32768u; // 64 MB sparse L2 sub-page pool
 const BRICK_RES: u32 = 8u;
-const ATLAS_BRICKS_PER_AXIS: u32 = 32u;
+const ATLAS_BRICKS_PER_AXIS: u32 = 64u;
 const ATLAS_BRICKS_Z: u32 = 128u;
 const ATLAS_MAX_BRICKS: u32 = ATLAS_BRICKS_PER_AXIS * ATLAS_BRICKS_PER_AXIS * ATLAS_BRICKS_Z;
-const ATLAS_TEXEL_DIM: f32 = 256.0;
+const ATLAS_TEXEL_DIM: f32 = 512.0;
 const ATLAS_TEXEL_DIM_Z: f32 = 1024.0;
-const MAX_BRICKS_PER_FRAME: u32 = 8192u;
-const MAX_DEMAND_PAGES: u32 = 1024u;
-const MAX_DEMAND_BRICKS: u32 = 8192u;
+const MAX_BRICKS_PER_FRAME: u32 = 16384u;
+const MAX_DEMAND_PAGES: u32 = 2048u;
+const MAX_DEMAND_BRICKS: u32 = 16384u;
 const BRICK_NORM_RANGE_FACTOR: f32 = 4.0;
 
 // L1 Macro-Page Table states (64^3 per level)
@@ -97,15 +97,15 @@ const GPU_CELL_SOLID: u32 = 2u;
 const GPU_CELL_BRICK_OFFSET: u32 = 3u;
 const GPU_CELL_UNBAKED_FLAG: u32 = 0x80000000u;
 
-// Lock-free ray-guided demand buffer layout (46,088 u32s = ~184 KB)
+// Lock-free ray-guided demand buffer layout (92,168 u32s = ~368 KB)
 const DEMAND_PAGE_COUNT_IDX: u32 = 0u;
 const DEMAND_BRICK_COUNT_IDX: u32 = 1u;
-const DEMAND_PAGE_DEDUP_OFF: u32 = 8u;       // 4096 slots (mask 4095u)
-const DEMAND_PAGE_DEDUP_MASK: u32 = 4095u;
-const DEMAND_PAGE_LIST_OFF: u32 = 4104u;     // 1024 entries
-const DEMAND_BRICK_DEDUP_OFF: u32 = 5128u;   // 32768 slots (mask 32767u)
-const DEMAND_BRICK_DEDUP_MASK: u32 = 32767u;
-const DEMAND_BRICK_LIST_OFF: u32 = 37896u;   // 8192 entries
+const DEMAND_PAGE_DEDUP_OFF: u32 = 8u;       // 8192 slots (mask 8191u)
+const DEMAND_PAGE_DEDUP_MASK: u32 = 8191u;
+const DEMAND_PAGE_LIST_OFF: u32 = 8200u;     // 2048 entries
+const DEMAND_BRICK_DEDUP_OFF: u32 = 10248u;  // 65536 slots (mask 65535u)
+const DEMAND_BRICK_DEDUP_MASK: u32 = 65535u;
+const DEMAND_BRICK_LIST_OFF: u32 = 75784u;   // 16384 entries
 
 // Dynamic pixel-driven activation: begins BEFORE 1 px can see `max_span` (0.25..1.25 px).
 fn pixel_layer_weight(max_span: f32, pixel_size: f32) -> f32 {

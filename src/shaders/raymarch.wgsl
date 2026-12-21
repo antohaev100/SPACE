@@ -71,9 +71,9 @@ fn ray_sphere_intersect(center: vec3<f32>, radius: f32, rd: vec3<f32>) -> vec2<f
 // --- Brick Atlas Hardware Trilinear Lookup ---
 
 fn brick_atlas_uvw(brick_idx: u32, local_frac: vec3<f32>) -> vec3<f32> {
-    let bx = brick_idx & 31u;
-    let by = (brick_idx >> 5u) & 31u;
-    let bz = brick_idx >> 10u;
+    let bx = brick_idx & 63u;
+    let by = (brick_idx >> 6u) & 63u;
+    let bz = brick_idx >> 12u;
     let origin_texel = vec3<f32>(f32(bx * 8u), f32(by * 8u), f32(bz * 8u));
     // Matches bake_brick.wgsl (x / 7.0): texel 0 at 0.0, texel 7 at 1.0 -> zero seam & zero bleed
     return (origin_texel + 0.5 + clamp(local_frac, vec3<f32>(0.0), vec3<f32>(1.0)) * 7.0)
@@ -88,9 +88,9 @@ fn sample_brick_sdf(brick_idx: u32, local_frac: vec3<f32>, voxel_spacing: f32) -
 
 /// Lossless nearest-texel read of the hard baked material ID stored in brick atlas `.g` channel.
 fn sample_brick_mat_id(brick_idx: u32, local_frac: vec3<f32>) -> u32 {
-    let bx = brick_idx & 31u;
-    let by = (brick_idx >> 5u) & 31u;
-    let bz = brick_idx >> 10u;
+    let bx = brick_idx & 63u;
+    let by = (brick_idx >> 6u) & 63u;
+    let bz = brick_idx >> 12u;
     let local_i = vec3<u32>(clamp(floor(local_frac * 7.0 + 0.5), vec3<f32>(0.0), vec3<f32>(7.0)));
     let coord = vec3<i32>(vec3<u32>(bx * 8u, by * 8u, bz * 8u) + local_i);
     let g = textureLoad(brick_atlas, coord, 0).g;
