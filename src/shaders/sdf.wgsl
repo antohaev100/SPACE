@@ -522,14 +522,14 @@ fn evaluate_body_fine_octaves(
             let rz = f32(cam_cell.z & 15) + cam_frac_p.z;
             let phase = (rx + rz) * (6.2831853 / 16.0) + n * 2.4;
             let s_p = sin(phase + 0.38 * sin(phase));
-            let knife_dune = (1.0 - sqrt(s_p * s_p + 0.03)) * 1.65 - 0.65;
+            let knife_dune = (1.0 - sqrt(s_p * s_p + 0.08)) * 1.55 - 0.60;
             delta = (n * 0.38 + knife_dune * 0.62 * clamp(dune_frac, 0.05, 1.0)) * amp;
         } else if (i == 8u && dune_frac > 0.25) {
-            // 25 cm wind-blown sand ripples
+            // 25 cm wind-blown sand ripples (gentle slope to keep MODE_10_BRICK_ERROR clean — PG-017)
             let rx = f32(cam_cell.x & 3) + cam_frac_p.x;
             let rz = f32(cam_cell.z & 3) + cam_frac_p.z;
             let r_phase = (rx * 0.8 + rz * 0.6) * (6.2831853 * 4.0) + n * 1.4;
-            delta = (n * 0.60 + sin(r_phase) * 0.40 * dune_frac) * amp;
+            delta = (n * 0.60 + sin(r_phase) * 0.24 * dune_frac) * amp;
         }
         fine = fine + delta * w;
 
@@ -1791,7 +1791,7 @@ fn classify_brick_material_id(
 
     // 2. Surface Props (prop_id 1..11 -> mat 12..22; 12..18 -> mat 30..36; 19..30 -> mat 52..63)
     if (prop_id > 0.5) {
-        let pid_u = u32(clamp(floor(prop_id + 0.5), 1.0, 30.0));
+        let pid_u = u32(clamp(floor(prop_id + 0.5), 1.0, 94.0));
         if (pid_u <= 11u) {
             if (pid_u == 11u && arch == 4u) {
                 return 17u;

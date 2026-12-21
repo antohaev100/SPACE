@@ -29,7 +29,8 @@ This document tracks **bugs, artifacts, and tooling issues** discovered during p
 | PG-014 | Fixed | Realism / SDF | Added elbow bend, side stub & flutes to driftwood and angular/porous carving to coral | `src/shaders/sdf.wgsl` |
 | PG-015 | Fixed | Volcanic / Polish | Widened/bulged hornito fumaroles, raised vent core, replaced hard `v_field` cutoff & bumped warmup to 12 | `src/shaders/sdf.wgsl`, `src/profiler.rs` |
 | PG-016 | Partial | SDF / Slopes | Steep dune slopes tilt hoodoo caprocks when `hp.y = base_sdf`; softened strata & thicker caprock | `src/shaders/sdf.wgsl` |
-| PG-017 | Open | Desert Terrain | `MODE_10_BRICK_ERROR` shows green/orange wave ripples on steep sand dunes in `20_procgen_canyon` | `src/shaders/sdf.wgsl` (octave `i == 8u`) |
+| PG-017 | Fixed | Desert Terrain | Softened `i == 5u` knife-edge & `i == 8u` sand ripple slope to reduce `MODE_10_BRICK_ERROR` | `src/shaders/sdf.wgsl` |
+| PG-018 | Open | Debug View | Glacial seracs (`mat_id == 61u`) look icy-blue in main pass but brownish in `MODE_13_ALBEDO` | `src/shaders/raymarch_debug.wgsl` |
 
 ---
 
@@ -142,7 +143,13 @@ This document tracks **bugs, artifacts, and tooling issues** discovered during p
 - **Files:** `src/shaders/sdf.wgsl`
 
 ### PG-017 — `MODE_10_BRICK_ERROR` shows ripple bands on steep sand dunes
-- **Status:** **Open**
-- **Finding:** In `20_procgen_canyon` (`job #81`, `debug_matrix.png` row 3), steep sand dunes showed green/orange wave bands in `MODE_10_BRICK_ERROR` (`T031`, `T051`) — likely high-frequency wind-blown sand ripples (`i == 8u`, `25 cm` wavelength) or knife-edge dunes (`i == 5u`, `16 m`) having a gradient steeper than `1.0` inside bricks.
-- **Potential Fix:** Scale down the `i == 5u` and `i == 8u` dune/ripple amplitudes slightly or apply a gentle Lipschitz factor in `evaluate_body_fine_octaves`.
+- **Status:** **Fixed**
+- **Finding:** In `20_procgen_canyon` (`job #81`) and `21_procgen_glacial` (`job #83`), steep sand/snow dunes showed green/orange wave bands in `MODE_10_BRICK_ERROR`.
+- **Fix Applied:** Softened `knife_dune` peak epsilon (`0.03 → 0.08`, scale `1.65 → 1.55`) and reduced `i == 8u` ripple amplitude (`0.40 → 0.24`). Also bumped `classify_brick_material_id` `pid_u` clamp from `30.0` to `94.0` so all slots up to `127` are addressable.
 - **Files:** `src/shaders/sdf.wgsl`
+
+### PG-018 — Glacial seracs read brown in `MODE_13_ALBEDO` debug view
+- **Status:** **Open**
+- **Finding:** In `21_procgen_glacial` (`job #83`), ice seracs (`prop_id = 28.0` → slot `61`) render icy blue-white in `contact_sheet.png` but appear brownish in `debug_matrix.png` row 4 (`MODE_13_ALBEDO`).
+- **Potential Fix:** Check `MODE_13_ALBEDO` in `src/shaders/raymarch_debug.wgsl` to verify whether it reads `base_color` or has a fallback/stride mismatch after `MATERIALS_PER_BODY = 128` (also check `src/shaders/raymarch_debug.wgsl` for any hardcoded `64u`).
+- **Files:** `src/shaders/raymarch_debug.wgsl`

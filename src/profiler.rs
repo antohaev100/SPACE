@@ -1813,8 +1813,8 @@ fn apply_procgen_glacial_pose(
     } else {
         ((tick - warmup) as f64 / measure.saturating_sub(1).max(1) as f64).clamp(0.0, 1.0)
     };
-    let dist = 32.0 * (8.0 / 32.0_f64).powf(u);
-    let ang = -0.35 + u * 0.78;
+    let dist = 36.0 * (12.0 / 36.0_f64).powf(u);
+    let ang = -0.25 + u * 0.60;
     let horiz_sun = v3_norm(v3_sub(sun_dir, v3_scale(obj_up, v3_dot(sun_dir, obj_up))));
     let side = v3_norm(v3_cross(obj_up, horiz_sun));
     let cam_dir = v3_norm(v3_add(v3_scale(horiz_sun, ang.cos()), v3_scale(side, ang.sin())));
