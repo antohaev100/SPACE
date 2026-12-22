@@ -2610,17 +2610,17 @@ mod gpu {
 
             let prepass_pipeline =
                 device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some("DepthPrepassPipeline"),
+                    label: Some("DepthPrepassSlimPipeline"),
                     layout: None,
                     vertex: wgpu::VertexState {
-                        module: &raymarch_module,
+                        module: &raymarch_primary_slim_module,
                         entry_point: Some("vs_main"),
                         buffers: &[],
                         compilation_options: Default::default(),
                     },
                     fragment: Some(wgpu::FragmentState {
-                        module: &raymarch_module,
-                        entry_point: Some("fs_prepass"),
+                        module: &raymarch_primary_slim_module,
+                        entry_point: Some("fs_prepass_slim"),
                         targets: &[Some(wgpu::ColorTargetState {
                             format: wgpu::TextureFormat::R32Float,
                             blend: None,
