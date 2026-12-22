@@ -37,6 +37,14 @@ struct ClassifyParamsGpu {
     active_levels: array<vec4<u32>, 6>,
 };
 
+struct RailParamsGpu {
+    rail_l1_count: u32,
+    dirty_mask_lo: u32,
+    dirty_mask_hi: u32,
+    _pad0: u32,
+    rail_levels: array<vec4<u32>, 6>,
+};
+
 const CLIPMAP_LEVELS: u32 = 54u;
 const PAGE_SLOTS_PER_LEVEL: u32 = 262144u; // 64^3
 const SUB_PAGE_SLOTS: u32 = 512u;          // 8^3
@@ -68,6 +76,7 @@ const L2_RAIL_WORDS: u32 = 7u; // 26 * 8 bits = 208 bits -> 7 x u32 (28 B/cell)
 @group(0) @binding(15) var<storage, read_write> l1_rails_clear_b: array<u32>;
 @group(0) @binding(16) var<storage, read_write> l2_rails_clear_a: array<u32>;
 @group(0) @binding(17) var<storage, read_write> l2_rails_clear_b: array<u32>;
+@group(0) @binding(18) var<uniform> rail_params: RailParamsGpu;
 
 var<workgroup> sh_l1_empty: array<u32, 216>;  // 6x6x6 halo
 var<workgroup> sh_l1_rails: array<u32, 1080>; // 216 x 5 u32 = 4.32 KB
@@ -75,8 +84,8 @@ var<workgroup> sh_l1_rails: array<u32, 1080>; // 216 x 5 u32 = 4.32 KB
 var<workgroup> sh_l2_empty: array<u32, 216>;  // 6x6x6 halo
 var<workgroup> sh_l2_rails: array<u32, 1512>; // 216 x 7 u32 = 6.05 KB
 
-fn get_active_level(idx: u32) -> u32 {
-    let v = classify_params.active_levels[idx >> 2u];
+fn get_rail_level(idx: u32) -> u32 {
+    let v = rail_params.rail_levels[idx >> 2u];
     let lane = idx & 3u;
     if (lane == 0u) { return v.x; }
     if (lane == 1u) { return v.y; }
@@ -174,7 +183,7 @@ fn clear_reclaimed_l2_rails(
     }
 }
 
-/// Compacts all currently allocated L2 sub-pages into `active_sub_list` for exact indirect dispatch.
+/// Compacts allocated L2 sub-pages belonging to dirty/unconverged levels into `active_sub_list`.
 @compute @workgroup_size(64, 1, 1)
 fn build_active_sub_pages(@builtin(global_invocation_id) gid: vec3<u32>) {
     let sub_idx = gid.x;
@@ -183,6 +192,10 @@ fn build_active_sub_pages(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let page_info = sub_page_meta[sub_idx];
     if (page_info == 0xFFFFFFFFu) {
+        return;
+    }
+    let lvl = (page_info >> 18u) & 63u;
+    if (lvl >= CLIPMAP_LEVELS || !bit64_set(rail_params.dirty_mask_lo, rail_params.dirty_mask_hi, lvl)) {
         return;
     }
     let pos = atomicAdd(&rail_state[0], 1u);
@@ -201,15 +214,15 @@ fn prepare_l2_rails_indirect() {
     l2_rails_indirect[3] = cnt;
 }
 
-/// Pass 1: 26-Direction Cone-Safe L1 Macro-Page Rail Propagation (all active levels, 16x16x(16*active_count) WGs).
+/// Pass 1: 26-Direction Cone-Safe L1 Macro-Page Rail Propagation (ONLY dirty/unconverged levels).
 @compute @workgroup_size(4, 4, 4)
 fn propagate_l1_rails(
     @builtin(workgroup_id) wg_id: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
 ) {
     let act_idx = wg_id.z >> 4u;
-    let in_range = act_idx < classify_params.active_count;
-    let raw_lvl = select(0u, get_active_level(act_idx), in_range);
+    let in_range = act_idx < rail_params.rail_l1_count;
+    let raw_lvl = select(0u, get_rail_level(act_idx), in_range);
     let valid = in_range && (raw_lvl < CLIPMAP_LEVELS);
     let lvl = select(0u, raw_lvl, valid);
     let linfo = level_metas[lvl];

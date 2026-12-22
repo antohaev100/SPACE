@@ -483,6 +483,8 @@ fn trace_clipmap_secondary(
     let body_center = select(moons[self_idx].rel_pos_radius.xyz, planets[self_idx].rel_pos_radius.xyz, self_kind == 1u);
     let dda_cap = select(12u, 8u, fast_gi);
     let brick_cap = select(6u, 4u, fast_gi);
+    let use_rails = (frame.counts.w & 2048u) == 0u;
+    let rail_info = build_rail_ray_info(dir);
     var t = start_t;
 
     for (var iter: u32 = 0u; iter < max_iters; iter = iter + 1u) {
@@ -518,11 +520,21 @@ fn trace_clipmap_secondary(
                         }
                         let pc = vec3<u32>(floor(rel_c / p_l));
                         let tpc = (pc + lmeta.origin_mod.xyz) & vec3<u32>(63u);
-                        if (page_grids[k * PAGE_SLOTS_PER_LEVEL + tpc.z * 4096u + tpc.y * 64u + tpc.x] != GPU_PAGE_EMPTY) {
+                        let p_slot = k * PAGE_SLOTS_PER_LEVEL + tpc.z * 4096u + tpc.y * 64u + tpc.x;
+                        if (page_grids[p_slot] != GPU_PAGE_EMPTY) {
                             break;
                         }
                         let local_in_page = rel_c - vec3<f32>(pc) * p_l;
-                        t_cur = t_cur + cell_exit_distance(local_in_page, dir, p_l) + max(s_l * 0.20, 1e-4);
+                        var jump_d: f32;
+                        if (use_rails) {
+                            let r1 = read_l1_rail(p_slot, rail_info.idx1);
+                            let r2 = read_l1_rail(p_slot, rail_info.idx2);
+                            let r3 = read_l1_rail(p_slot, rail_info.idx3);
+                            jump_d = compute_3rail_jump(local_in_page, p_l, rail_info, r1, r2, r3);
+                        } else {
+                            jump_d = cell_exit_distance(local_in_page, dir, p_l);
+                        }
+                        t_cur = t_cur + jump_d + max(s_l * 0.20, 1e-4);
                         if (t_cur > max_t) {
                             break;
                         }
@@ -532,11 +544,12 @@ fn trace_clipmap_secondary(
                     break;
                 } else if (page_val >= GPU_PAGE_SUB_OFFSET) {
                     let sub_idx = page_val - GPU_PAGE_SUB_OFFSET;
+                    let sub_base = sub_idx * SUB_PAGE_SLOTS;
                     let page_min = lmeta.rel_origin_voxel.xyz + vec3<f32>(page_c) * p_l;
                     let in_page = p - page_min;
                     let cell_c = min(vec3<u32>(floor(in_page / b_l)), vec3<u32>(7u));
                     let cell_idx = cell_c.z * 64u + cell_c.y * 8u + cell_c.x;
-                    let cell_val = sub_pages[sub_idx * SUB_PAGE_SLOTS + cell_idx];
+                    let cell_val = sub_pages[sub_base + cell_idx];
 
                     if (cell_val == GPU_CELL_EMPTY) {
                         var t_cur = t;
@@ -547,11 +560,21 @@ fn trace_clipmap_secondary(
                             }
                             let cc = min(vec3<u32>(floor(ip / b_l)), vec3<u32>(7u));
                             let cidx = cc.z * 64u + cc.y * 8u + cc.x;
-                            if (sub_pages[sub_idx * SUB_PAGE_SLOTS + cidx] != GPU_CELL_EMPTY) {
+                            let c_slot = sub_base + cidx;
+                            if (sub_pages[c_slot] != GPU_CELL_EMPTY) {
                                 break;
                             }
                             let local_in_cell = ip - vec3<f32>(cc) * b_l;
-                            t_cur = t_cur + cell_exit_distance(local_in_cell, dir, b_l) + max(s_l * 0.08, 1e-4);
+                            var jump_d: f32;
+                            if (use_rails) {
+                                let r1 = read_l2_rail(c_slot, rail_info.idx1);
+                                let r2 = read_l2_rail(c_slot, rail_info.idx2);
+                                let r3 = read_l2_rail(c_slot, rail_info.idx3);
+                                jump_d = compute_3rail_jump(local_in_cell, b_l, rail_info, r1, r2, r3);
+                            } else {
+                                jump_d = cell_exit_distance(local_in_cell, dir, b_l);
+                            }
+                            t_cur = t_cur + jump_d + max(s_l * 0.08, 1e-4);
                             if (t_cur > max_t) {
                                 break;
                             }
@@ -688,6 +711,8 @@ fn trace_shadow(
     let occ_lo = frame.occupancy.x;
     let occ_hi = frame.occupancy.y;
     let palette_base = body_material_base(self_kind, self_idx);
+    let use_rails = (frame.counts.w & 2048u) == 0u;
+    let rail_info = build_rail_ray_info(light_dir);
     var translucent_hits: u32 = 0u;
 
     for (var step: u32 = 0u; step < 12u; step = step + 1u) {
@@ -723,11 +748,21 @@ fn trace_shadow(
                         }
                         let pc = vec3<u32>(floor(rel_c / p_l));
                         let tpc = (pc + lmeta.origin_mod.xyz) & vec3<u32>(63u);
-                        if (page_grids[k * PAGE_SLOTS_PER_LEVEL + tpc.z * 4096u + tpc.y * 64u + tpc.x] != GPU_PAGE_EMPTY) {
+                        let p_slot = k * PAGE_SLOTS_PER_LEVEL + tpc.z * 4096u + tpc.y * 64u + tpc.x;
+                        if (page_grids[p_slot] != GPU_PAGE_EMPTY) {
                             break;
                         }
                         let local_in_page = rel_c - vec3<f32>(pc) * p_l;
-                        t_cur = t_cur + max(cell_exit_distance(local_in_page, light_dir, p_l) + max(s_l * 0.20, 1e-4), base_eps * 3.0);
+                        var jump_d: f32;
+                        if (use_rails) {
+                            let r1 = read_l1_rail(p_slot, rail_info.idx1);
+                            let r2 = read_l1_rail(p_slot, rail_info.idx2);
+                            let r3 = read_l1_rail(p_slot, rail_info.idx3);
+                            jump_d = compute_3rail_jump(local_in_page, p_l, rail_info, r1, r2, r3);
+                        } else {
+                            jump_d = cell_exit_distance(local_in_page, light_dir, p_l);
+                        }
+                        t_cur = t_cur + max(jump_d + max(s_l * 0.20, 1e-4), base_eps * 3.0);
                         if (t_cur > max_t) {
                             break;
                         }
@@ -737,11 +772,12 @@ fn trace_shadow(
                     break;
                 } else if (page_val >= GPU_PAGE_SUB_OFFSET) {
                     let sub_idx = page_val - GPU_PAGE_SUB_OFFSET;
+                    let sub_base = sub_idx * SUB_PAGE_SLOTS;
                     let page_min = lmeta.rel_origin_voxel.xyz + vec3<f32>(page_c) * p_l;
                     let in_page = p - page_min;
                     let cell_c = min(vec3<u32>(floor(in_page / b_l)), vec3<u32>(7u));
                     let cell_idx = cell_c.z * 64u + cell_c.y * 8u + cell_c.x;
-                    let cell_val = sub_pages[sub_idx * SUB_PAGE_SLOTS + cell_idx];
+                    let cell_val = sub_pages[sub_base + cell_idx];
 
                     if (cell_val == GPU_CELL_EMPTY) {
                         var t_cur = t;
@@ -752,11 +788,21 @@ fn trace_shadow(
                             }
                             let cc = min(vec3<u32>(floor(ip / b_l)), vec3<u32>(7u));
                             let cidx = cc.z * 64u + cc.y * 8u + cc.x;
-                            if (sub_pages[sub_idx * SUB_PAGE_SLOTS + cidx] != GPU_CELL_EMPTY) {
+                            let c_slot = sub_base + cidx;
+                            if (sub_pages[c_slot] != GPU_CELL_EMPTY) {
                                 break;
                             }
                             let local_in_cell = ip - vec3<f32>(cc) * b_l;
-                            t_cur = t_cur + max(cell_exit_distance(local_in_cell, light_dir, b_l) + max(s_l * 0.08, 1e-4), base_eps * 3.0);
+                            var jump_d: f32;
+                            if (use_rails) {
+                                let r1 = read_l2_rail(c_slot, rail_info.idx1);
+                                let r2 = read_l2_rail(c_slot, rail_info.idx2);
+                                let r3 = read_l2_rail(c_slot, rail_info.idx3);
+                                jump_d = compute_3rail_jump(local_in_cell, b_l, rail_info, r1, r2, r3);
+                            } else {
+                                jump_d = cell_exit_distance(local_in_cell, light_dir, b_l);
+                            }
+                            t_cur = t_cur + max(jump_d + max(s_l * 0.08, 1e-4), base_eps * 3.0);
                             if (t_cur > max_t) {
                                 break;
                             }
@@ -1429,6 +1475,8 @@ fn fs_prepass(in: VsOut) -> @location(0) f32 {
         let max_h = select(moons[best_idx].cam_frac_1m.w, planets[best_idx].cam_frac_1m.w, best_kind == 1u);
         let max_shell = max_h * 1.05 + 16.0;
         let t_limit = min(t_exit, best_safe_t);
+        let use_rails = (frame.counts.w & 2048u) == 0u;
+        let rail_info = build_rail_ray_info(rd);
         var t = t_enter;
         var cost: u32 = 0u;
         var body_hit = false;
@@ -1477,11 +1525,25 @@ fn fs_prepass(in: VsOut) -> @location(0) f32 {
                             }
                             let pc = vec3<u32>(floor(rel_c / p_l));
                             let tpc = (pc + lmeta.origin_mod.xyz) & vec3<u32>(63u);
-                            if (page_grids[k * PAGE_SLOTS_PER_LEVEL + tpc.z * 4096u + tpc.y * 64u + tpc.x] != GPU_PAGE_EMPTY) {
+                            let p_slot = k * PAGE_SLOTS_PER_LEVEL + tpc.z * 4096u + tpc.y * 64u + tpc.x;
+                            if (page_grids[p_slot] != GPU_PAGE_EMPTY) {
                                 break;
                             }
                             let local_in_page = rel_c - vec3<f32>(pc) * p_l;
-                            t_cur = t_cur + cell_exit_distance(local_in_page, rd, p_l) + max(s_l * 0.20, 1e-4);
+                            var jump_d: f32;
+                            if (use_rails) {
+                                // Conservative 1-cell margin for wide quarter-res cone prepass
+                                let raw_r1 = read_l1_rail(p_slot, rail_info.idx1);
+                                let raw_r2 = read_l1_rail(p_slot, rail_info.idx2);
+                                let raw_r3 = read_l1_rail(p_slot, rail_info.idx3);
+                                let r1 = select(0u, raw_r1 - 1u, raw_r1 > 1u);
+                                let r2 = select(0u, raw_r2 - 1u, raw_r2 > 1u);
+                                let r3 = select(0u, raw_r3 - 1u, raw_r3 > 1u);
+                                jump_d = compute_3rail_jump(local_in_page, p_l, rail_info, r1, r2, r3);
+                            } else {
+                                jump_d = cell_exit_distance(local_in_page, rd, p_l);
+                            }
+                            t_cur = t_cur + jump_d + max(s_l * 0.20, 1e-4);
                             cost = cost + 1u;
                             if (t_cur > t_limit || cost >= 240u) {
                                 break;
@@ -1497,11 +1559,12 @@ fn fs_prepass(in: VsOut) -> @location(0) f32 {
                         break;
                     } else if (page_val >= GPU_PAGE_SUB_OFFSET) {
                         let sub_idx = page_val - GPU_PAGE_SUB_OFFSET;
+                        let sub_base = sub_idx * SUB_PAGE_SLOTS;
                         let page_min = lmeta.rel_origin_voxel.xyz + vec3<f32>(page_c) * p_l;
                         let in_page = p - page_min;
                         let cell_c = min(vec3<u32>(floor(in_page / b_l)), vec3<u32>(7u));
                         let cell_idx = cell_c.z * 64u + cell_c.y * 8u + cell_c.x;
-                        let cell_val = sub_pages[sub_idx * SUB_PAGE_SLOTS + cell_idx];
+                        let cell_val = sub_pages[sub_base + cell_idx];
 
                         if (cell_val == GPU_CELL_EMPTY) {
                             var t_cur = t;
@@ -1512,11 +1575,24 @@ fn fs_prepass(in: VsOut) -> @location(0) f32 {
                                 }
                                 let cc = min(vec3<u32>(floor(ip / b_l)), vec3<u32>(7u));
                                 let cidx = cc.z * 64u + cc.y * 8u + cc.x;
-                                if (sub_pages[sub_idx * SUB_PAGE_SLOTS + cidx] != GPU_CELL_EMPTY) {
+                                let c_slot = sub_base + cidx;
+                                if (sub_pages[c_slot] != GPU_CELL_EMPTY) {
                                     break;
                                 }
                                 let local_in_cell = ip - vec3<f32>(cc) * b_l;
-                                t_cur = t_cur + cell_exit_distance(local_in_cell, rd, b_l) + max(s_l * 0.05, 1e-4);
+                                var jump_d: f32;
+                                if (use_rails) {
+                                    let raw_r1 = read_l2_rail(c_slot, rail_info.idx1);
+                                    let raw_r2 = read_l2_rail(c_slot, rail_info.idx2);
+                                    let raw_r3 = read_l2_rail(c_slot, rail_info.idx3);
+                                    let r1 = select(0u, raw_r1 - 1u, raw_r1 > 1u);
+                                    let r2 = select(0u, raw_r2 - 1u, raw_r2 > 1u);
+                                    let r3 = select(0u, raw_r3 - 1u, raw_r3 > 1u);
+                                    jump_d = compute_3rail_jump(local_in_cell, b_l, rail_info, r1, r2, r3);
+                                } else {
+                                    jump_d = cell_exit_distance(local_in_cell, rd, b_l);
+                                }
+                                t_cur = t_cur + jump_d + max(s_l * 0.05, 1e-4);
                                 cost = cost + 1u;
                                 if (t_cur > t_limit || cost >= 240u) {
                                     break;

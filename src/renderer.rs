@@ -149,6 +149,16 @@ pub struct ClassifyParamsGpu {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct RailParamsGpu {
+    pub rail_l1_count: u32,
+    pub dirty_mask_lo: u32,
+    pub dirty_mask_hi: u32,
+    pub _pad0: u32,
+    pub rail_levels: [[u32; 4]; 6],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct MaterialPbrGpu {
     pub base_color_metallic: [f32; 4],    // rgb = base_color, w = metallic
     pub rough_spec_opac_aniso: [f32; 4],  // x = roughness, y = specular, z = opacity, w = anisotropy
@@ -1701,7 +1711,7 @@ pub fn pack_scene(
 
 #[cfg(any(target_arch = "wasm32", feature = "native_bench"))]
 mod gpu {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::{Arc, Mutex};
 
     use super::*;
@@ -1714,6 +1724,8 @@ mod gpu {
     const ATLAS_SLICE_BYTES: usize = (ATLAS_TEXEL_DIM as usize) * (ATLAS_TEXEL_DIM as usize) * 4; // 262,144 (Rgba8Snorm)
     const L1_RAIL_WORDS: usize = 5; // 26 * 6 bits -> 5 u32 (20 B/page, 270 MiB per ping-pong buf)
     const L2_RAIL_WORDS: usize = 7; // 26 * 8 bits -> 7 u32 (28 B/cell, 448 MiB per ping-pong buf)
+    // Even iteration budget >= 63 (L1 full 64^3 span) + 16 (2x L2 sub-page hops) so both A & B reach identical fixed points
+    const RAIL_CONVERGE_ITERS: u16 = 80;
     #[cfg(feature = "debug_vis")]
     const TS_QUERY_COUNT: u32 = 22; // 11 passes x (begin, end)
     #[cfg(feature = "debug_vis")]
@@ -1847,6 +1859,7 @@ mod gpu {
         #[allow(dead_code)]
         brick_job_buf: wgpu::Buffer,
         classify_params_buf: wgpu::Buffer,
+        rail_params_buf: wgpu::Buffer,
         reclaim_task_buf: wgpu::Buffer,
         reclaim_sub_indirect_buf: wgpu::Buffer,
         classify_sub_indirect_buf: wgpu::Buffer,
@@ -1862,6 +1875,9 @@ mod gpu {
         stats_readback_buf: Arc<wgpu::Buffer>,
         stats_in_flight: Arc<AtomicBool>,
         stats_result: Arc<Mutex<Option<[u32; 4]>>>,
+        rail_bake_dirty: Arc<AtomicBool>,
+        last_seen_baked: Arc<AtomicU32>,
+        last_seen_freed: Arc<AtomicU32>,
 
         // Textures & Samplers
         #[allow(dead_code)]
@@ -1947,7 +1963,8 @@ mod gpu {
         propagate_l1_rails_bg_b_to_a: wgpu::BindGroup,
         propagate_l2_rails_bg_a_to_b: wgpu::BindGroup,
         propagate_l2_rails_bg_b_to_a: wgpu::BindGroup,
-        prepass_bg: wgpu::BindGroup,
+        prepass_bg_a: wgpu::BindGroup,
+        prepass_bg_b: wgpu::BindGroup,
         raymarch_bg0_a: wgpu::BindGroup,
         raymarch_bg0_b: wgpu::BindGroup,
         raymarch_march_bg1: wgpu::BindGroup,
@@ -1960,6 +1977,8 @@ mod gpu {
 
         rail_current: u8,
         rail_iterations: u32,
+        rail_level_budget: [u16; CLIPMAP_LEVELS],
+        prev_active_levels_mask: u64,
         raymarch_ablation_mask: u32,
 
         #[cfg(feature = "debug_vis")]
@@ -2281,6 +2300,12 @@ mod gpu {
                 label: Some("L2RailsIndirectDispatchBuf"),
                 size: 16,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT,
+                mapped_at_creation: false,
+            });
+            let rail_params_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("RailParamsUniformBuf"),
+                size: std::mem::size_of::<RailParamsGpu>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
             let sub_page_free_stack_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -3338,44 +3363,56 @@ mod gpu {
                 ],
             });
 
-            let prepass_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("DepthPrepassBG"),
-                layout: &prepass_pipeline.get_bind_group_layout(0),
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: frame_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: planet_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: moon_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: level_meta_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: page_grid_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 6,
-                        resource: wgpu::BindingResource::TextureView(&brick_atlas_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 7,
-                        resource: wgpu::BindingResource::Sampler(&brick_sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 10,
-                        resource: sub_page_buf.as_entire_binding(),
-                    },
-                ],
-            });
+            let make_prepass_bg = |label: &str, l1_buf: &wgpu::Buffer, l2_buf: &wgpu::Buffer| {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some(label),
+                    layout: &prepass_pipeline.get_bind_group_layout(0),
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: frame_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: planet_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: moon_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: level_meta_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: page_grid_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 6,
+                            resource: wgpu::BindingResource::TextureView(&brick_atlas_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 7,
+                            resource: wgpu::BindingResource::Sampler(&brick_sampler),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 10,
+                            resource: sub_page_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 11,
+                            resource: l1_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 12,
+                            resource: l2_buf.as_entire_binding(),
+                        },
+                    ],
+                })
+            };
+            let prepass_bg_a = make_prepass_bg("DepthPrepassBGA", &l1_rails_a_buf, &l2_rails_a_buf);
+            let prepass_bg_b = make_prepass_bg("DepthPrepassBGB", &l1_rails_b_buf, &l2_rails_b_buf);
 
             let clear_reclaimed_l1_rails_bg =
                 device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -3435,6 +3472,10 @@ mod gpu {
                         binding: 8,
                         resource: rail_state_buf.as_entire_binding(),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 18,
+                        resource: rail_params_buf.as_entire_binding(),
+                    },
                 ],
             });
             let prepare_l2_rails_indirect_bg =
@@ -3462,10 +3503,6 @@ mod gpu {
                             resource: level_meta_buf.as_entire_binding(),
                         },
                         wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: classify_params_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
                             binding: 2,
                             resource: page_grid_buf.as_entire_binding(),
                         },
@@ -3476,6 +3513,10 @@ mod gpu {
                         wgpu::BindGroupEntry {
                             binding: 11,
                             resource: l1_out.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 18,
+                            resource: rail_params_buf.as_entire_binding(),
                         },
                     ],
                 })
@@ -4054,6 +4095,8 @@ mod gpu {
                 height,
                 rail_current: 0,
                 rail_iterations: 0,
+                rail_level_budget: [0; CLIPMAP_LEVELS],
+                prev_active_levels_mask: 0,
                 raymarch_ablation_mask: 0,
                 frame_buf,
                 star_buf,
@@ -4080,6 +4123,7 @@ mod gpu {
                 alloc_state_buf,
                 brick_job_buf,
                 classify_params_buf,
+                rail_params_buf,
                 reclaim_task_buf,
                 reclaim_sub_indirect_buf,
                 classify_sub_indirect_buf,
@@ -4092,6 +4136,9 @@ mod gpu {
                 stats_readback_buf,
                 stats_in_flight: Arc::new(AtomicBool::new(false)),
                 stats_result: Arc::new(Mutex::new(None)),
+                rail_bake_dirty: Arc::new(AtomicBool::new(false)),
+                last_seen_baked: Arc::new(AtomicU32::new(0)),
+                last_seen_freed: Arc::new(AtomicU32::new(0)),
                 brick_atlas_tex,
                 brick_atlas_view,
                 brick_sampler,
@@ -4158,7 +4205,8 @@ mod gpu {
                 propagate_l1_rails_bg_b_to_a,
                 propagate_l2_rails_bg_a_to_b,
                 propagate_l2_rails_bg_b_to_a,
-                prepass_bg,
+                prepass_bg_a,
+                prepass_bg_b,
                 raymarch_bg0_a,
                 raymarch_bg0_b,
                 raymarch_march_bg1,
@@ -5179,6 +5227,79 @@ mod gpu {
                 }
             }
 
+            // Compute dirty/unconverged rail propagation subset BEFORE encoding passes
+            let mut rail_l1_count: u32 = 0;
+            let mut rail_run_levels: Vec<u32> = Vec::new();
+            if !update.freeze_gpu {
+                if update.clear_all_pointers {
+                    self.rail_level_budget = [0; CLIPMAP_LEVELS];
+                    self.prev_active_levels_mask = 0;
+                    self.rail_bake_dirty.store(false, Ordering::Release);
+                    self.last_seen_baked.store(0, Ordering::Release);
+                    self.last_seen_freed.store(0, Ordering::Release);
+                }
+                if did_classify {
+                    let mut cur_active_mask: u64 = 0;
+                    for &lvl in update.active_levels.iter().take(active_count) {
+                        if (lvl as usize) < CLIPMAP_LEVELS {
+                            cur_active_mask |= 1u64 << lvl;
+                        }
+                    }
+                    let newly_active_mask = cur_active_mask & !self.prev_active_levels_mask;
+                    let mut dirty_mask = update.dirty_levels_mask | newly_active_mask;
+                    if did_reclaim {
+                        for t in update.reclaim_tasks.iter().take(reclaim_count) {
+                            if (t.level as usize) < CLIPMAP_LEVELS {
+                                dirty_mask |= 1u64 << t.level;
+                            }
+                        }
+                    }
+                    let gpu_bake_happened = self.rail_bake_dirty.swap(false, Ordering::AcqRel);
+                    if gpu_bake_happened
+                        || clipmap.bricks_baked_last_frame > 0
+                        || clipmap.bricks_freed_last_frame > 0
+                    {
+                        dirty_mask |= cur_active_mask;
+                    }
+                    let mut rail_dirty_mask: u64 = 0;
+                    let mut rail_packed = [[0u32; 4]; 6];
+                    for &lvl in update.active_levels.iter().take(active_count) {
+                        let li = lvl as usize;
+                        if li >= CLIPMAP_LEVELS {
+                            continue;
+                        }
+                        if ((dirty_mask >> lvl) & 1) != 0 {
+                            self.rail_level_budget[li] = RAIL_CONVERGE_ITERS;
+                        }
+                        if self.rail_level_budget[li] > 0 {
+                            let idx = rail_run_levels.len();
+                            if idx < MAX_ACTIVE_LEVELS {
+                                rail_packed[idx >> 2][idx & 3] = lvl;
+                                rail_run_levels.push(lvl);
+                                rail_dirty_mask |= 1u64 << lvl;
+                            }
+                        }
+                    }
+                    self.prev_active_levels_mask = cur_active_mask;
+                    rail_l1_count = rail_run_levels.len() as u32;
+                    if rail_l1_count > 0 {
+                        let rail_params = RailParamsGpu {
+                            rail_l1_count,
+                            dirty_mask_lo: (rail_dirty_mask & 0xffff_ffff) as u32,
+                            dirty_mask_hi: ((rail_dirty_mask >> 32) & 0xffff_ffff) as u32,
+                            _pad0: 0,
+                            rail_levels: rail_packed,
+                        };
+                        self.queue.write_buffer(
+                            &self.rail_params_buf,
+                            0,
+                            bytemuck::bytes_of(&rail_params),
+                        );
+                    }
+                }
+            }
+            let did_rails = did_classify && rail_l1_count > 0;
+
             #[cfg(feature = "debug_vis")]
             let t_enc0 = now_ms();
             #[cfg(feature = "debug_vis")]
@@ -5424,8 +5545,8 @@ mod gpu {
                         cpass.dispatch_workgroups_indirect(&self.bake_indirect_buf, 0);
                     }
 
-                    // 3a. 26-Direction Cone-Safe Cell Rail Propagation Pass (every frame on all active cells!)
-                    {
+                    // 3a. 26-Direction Cone-Safe Cell Rail Propagation Pass (GATED strictly to dirty/unconverged levels!)
+                    if did_rails {
                         encoder.clear_buffer(&self.rail_state_buf, 0, Some(16));
                         #[cfg(feature = "debug_vis")]
                         let rail_ts = if record_ts {
@@ -5467,7 +5588,7 @@ mod gpu {
 
                         cpass.set_pipeline(&self.propagate_l1_rails_pipeline);
                         cpass.set_bind_group(0, l1_prop_bg, &[]);
-                        cpass.dispatch_workgroups(16, 16, 16 * (active_count as u32));
+                        cpass.dispatch_workgroups(16, 16, 16 * rail_l1_count);
 
                         cpass.set_pipeline(&self.propagate_l2_rails_pipeline);
                         cpass.set_bind_group(0, l2_prop_bg, &[]);
@@ -5475,6 +5596,10 @@ mod gpu {
 
                         self.rail_current ^= 1;
                         self.rail_iterations = self.rail_iterations.saturating_add(1);
+                        for lvl in &rail_run_levels {
+                            let li = *lvl as usize;
+                            self.rail_level_budget[li] = self.rail_level_budget[li].saturating_sub(1);
+                        }
                     }
                 }
 
@@ -5521,8 +5646,13 @@ mod gpu {
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
+                let pre_bg = if self.rail_current == 0 {
+                    &self.prepass_bg_a
+                } else {
+                    &self.prepass_bg_b
+                };
                 rpass.set_pipeline(&self.prepass_pipeline);
-                rpass.set_bind_group(0, &self.prepass_bg, &[]);
+                rpass.set_bind_group(0, pre_bg, &[]);
                 rpass.draw(0..3, 0..1);
             }
 
@@ -5903,6 +6033,9 @@ mod gpu {
                 let buf = Arc::clone(&self.stats_readback_buf);
                 let in_flight = Arc::clone(&self.stats_in_flight);
                 let slot = Arc::clone(&self.stats_result);
+                let bake_dirty = Arc::clone(&self.rail_bake_dirty);
+                let last_baked = Arc::clone(&self.last_seen_baked);
+                let last_freed = Arc::clone(&self.last_seen_freed);
                 let slice = buf.slice(..);
                 let buf_cb = Arc::clone(&buf);
                 slice.map_async(wgpu::MapMode::Read, move |res| {
@@ -5911,6 +6044,11 @@ mod gpu {
                             if mapped.len() >= STATS_READBACK_BYTES as usize {
                                 let vals: &[u32] =
                                     bytemuck::cast_slice(&mapped[..STATS_READBACK_BYTES as usize]);
+                                let prev_b = last_baked.swap(vals[2], Ordering::AcqRel);
+                                let prev_f = last_freed.swap(vals[3], Ordering::AcqRel);
+                                if vals[1] > 0 || vals[2] != prev_b || vals[3] != prev_f {
+                                    bake_dirty.store(true, Ordering::Release);
+                                }
                                 if let Ok(mut guard) = slot.lock() {
                                     *guard = Some([vals[0], vals[1], vals[2], vals[3]]);
                                 }
@@ -5961,7 +6099,7 @@ mod gpu {
                                         } else {
                                             0.0
                                         },
-                                        propagate_rails_ms: if did_classify {
+                                        propagate_rails_ms: if did_rails {
                                             diff_ms(20, 21)
                                         } else {
                                             0.0
