@@ -1458,8 +1458,8 @@ fn fs_prepass_slim(in: VsOut) -> @location(0) f32 {
         var body_hit = false;
         var escaped = false;
 
-        for (var iter: u32 = 0u; iter < 120u; iter = iter + 1u) {
-            if (cost >= 150u) {
+        for (var iter: u32 = 0u; iter < 200u; iter = iter + 1u) {
+            if (cost >= 420u) {
                 best_safe_t = min(best_safe_t, max(0.0, t_prev - max(t * cone_slope * 1.5, 0.25)));
                 body_hit = true;
                 break;
@@ -1523,7 +1523,7 @@ fn fs_prepass_slim(in: VsOut) -> @location(0) f32 {
                             t_cur_prev = t_cur;
                             t_cur = t_cur + jump_d + max(s_l * 0.20, 1e-4);
                             cost = cost + 1u;
-                            if (t_cur > t_limit || cost >= 150u) {
+                            if (t_cur > t_limit || cost >= 420u) {
                                 break;
                             }
                         }
@@ -1547,7 +1547,7 @@ fn fs_prepass_slim(in: VsOut) -> @location(0) f32 {
                         var sp_advanced = false;
 
                         for (var sp_step: u32 = 0u; sp_step < 16u; sp_step = sp_step + 1u) {
-                            if (t_sp > t_limit || cost >= 150u) {
+                            if (t_sp > t_limit || cost >= 420u) {
                                 break;
                             }
                             if (sp_step > 0u && (t_sp * pixel_angle * 0.875) > s_l * 2.15) {
@@ -1619,7 +1619,7 @@ fn fs_prepass_slim(in: VsOut) -> @location(0) f32 {
                                         break;
                                     }
                                     t_b = t_b + raw_step;
-                                    if (t_b > t_limit || cost >= 150u) {
+                                    if (t_b > t_limit || cost >= 420u) {
                                         break;
                                     }
                                 }
