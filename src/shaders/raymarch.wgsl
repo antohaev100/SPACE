@@ -3,14 +3,16 @@
 
 @group(0) @binding(0) var<uniform> frame: FrameUniforms;
 @group(0) @binding(1) var<uniform> stars: array<StarGpu, 32>;
-@group(0) @binding(2) var<storage, read> planets: array<BodyGpu>;
-@group(0) @binding(3) var<storage, read> moons: array<BodyGpu>;
+@group(0) @binding(2) var<uniform> planets: array<BodyGpu, 32>;
+@group(0) @binding(3) var<uniform> moons: array<BodyGpu, 32>;
 @group(0) @binding(4) var<uniform> level_metas: array<LevelMeta, 54>;
 @group(0) @binding(5) var<storage, read> page_grids: array<u32>;
 @group(0) @binding(6) var brick_atlas: texture_3d<f32>;
 @group(0) @binding(7) var brick_sampler: sampler;
 @group(0) @binding(8) var prepass_tex: texture_2d<f32>;
 @group(0) @binding(10) var<storage, read> sub_pages: array<u32>;
+@group(0) @binding(11) var<storage, read> l1_rails: array<u32>;
+@group(0) @binding(12) var<storage, read> l2_rails: array<u32>;
 
 const MAX_TAIL_RAYS_LIMIT: u32 = 2796202u; // 128 MiB / 48 B (fits >100% of 1080p)
 const FAST_PASS_COST_CAP: u32 = 200u; // Wavefront Pass 1 cap: finishes ~80-90% of pixels directly, compacts true grazing tail
@@ -1629,6 +1631,167 @@ struct MarchBodyResult {
     hit_local_frac: vec3<f32>,
 };
 
+// --- 26-Direction Cone-Safe 3-Rail Empty-Space Skipping Helpers ---
+
+const L1_RAIL_WORDS_RM: u32 = 5u;
+const L2_RAIL_WORDS_RM: u32 = 7u;
+
+struct RailRayInfo {
+    idx1: u32,
+    idx2: u32,
+    idx3: u32,
+    ax_a: u32,
+    ax_b: u32,
+    ax_c: u32,
+    inv_abs_rd: vec3<f32>,
+    sgn_pos: vec3<f32>,
+};
+
+fn dir_to_rail_idx(dx: i32, dy: i32, dz: i32) -> u32 {
+    let idx27 = u32((dz + 1) * 9 + (dy + 1) * 3 + (dx + 1));
+    return select(idx27, idx27 - 1u, idx27 > 13u);
+}
+
+fn build_rail_ray_info(rd: vec3<f32>) -> RailRayInfo {
+    let ax = abs(rd.x);
+    let ay = abs(rd.y);
+    let az = abs(rd.z);
+    var a: u32 = 0u;
+    var b: u32 = 1u;
+    var c: u32 = 2u;
+    if (ay > ax && ay >= az) {
+        a = 1u;
+        if (ax >= az) {
+            b = 0u;
+            c = 2u;
+        } else {
+            b = 2u;
+            c = 0u;
+        }
+    } else if (az > ax && az > ay) {
+        a = 2u;
+        if (ax >= ay) {
+            b = 0u;
+            c = 1u;
+        } else {
+            b = 1u;
+            c = 0u;
+        }
+    } else {
+        a = 0u;
+        if (ay >= az) {
+            b = 1u;
+            c = 2u;
+        } else {
+            b = 2u;
+            c = 1u;
+        }
+    }
+
+    let sx = select(-1, 1, rd.x >= 0.0);
+    let sy = select(-1, 1, rd.y >= 0.0);
+    let sz = select(-1, 1, rd.z >= 0.0);
+
+    let v1x = select(0, sx, a == 0u);
+    let v1y = select(0, sy, a == 1u);
+    let v1z = select(0, sz, a == 2u);
+    let v2x = v1x + select(0, sx, b == 0u);
+    let v2y = v1y + select(0, sy, b == 1u);
+    let v2z = v1z + select(0, sz, b == 2u);
+
+    let inv_abs_rd = vec3<f32>(
+        select(1e7, 1.0 / ax, ax > 1e-7),
+        select(1e7, 1.0 / ay, ay > 1e-7),
+        select(1e7, 1.0 / az, az > 1e-7),
+    );
+    let sgn_pos = vec3<f32>(
+        select(0.0, 1.0, rd.x >= 0.0),
+        select(0.0, 1.0, rd.y >= 0.0),
+        select(0.0, 1.0, rd.z >= 0.0),
+    );
+
+    return RailRayInfo(
+        dir_to_rail_idx(v1x, v1y, v1z),
+        dir_to_rail_idx(v2x, v2y, v2z),
+        dir_to_rail_idx(sx, sy, sz),
+        a,
+        b,
+        c,
+        inv_abs_rd,
+        sgn_pos,
+    );
+}
+
+fn read_l1_rail(page_slot: u32, dir_idx: u32) -> u32 {
+    let base = page_slot * L1_RAIL_WORDS_RM;
+    let bit_pos = dir_idx * 6u;
+    let w = bit_pos >> 5u;
+    let b = bit_pos & 31u;
+    var val = l1_rails[base + w] >> b;
+    if (b > 26u) {
+        val = val | (l1_rails[base + w + 1u] << (32u - b));
+    }
+    return val & 63u;
+}
+
+fn read_l2_rail(cell_slot: u32, dir_idx: u32) -> u32 {
+    let base = cell_slot * L2_RAIL_WORDS_RM;
+    let w = dir_idx >> 2u;
+    let shift = (dir_idx & 3u) * 8u;
+    return (l2_rails[base + w] >> shift) & 255u;
+}
+
+fn axis_comp(v: vec3<f32>, ax: u32) -> f32 {
+    if (ax == 0u) { return v.x; }
+    if (ax == 1u) { return v.y; }
+    return v.z;
+}
+
+/// Computes the exact maximum safe leap distance between the 3 bracketing cone-safe rails (v1, v2, v3).
+/// Degenerates identically to standard 1-cell DDA when r1 = r2 = r3 = 0.
+fn compute_3rail_jump(
+    local_p: vec3<f32>,
+    cell_size: f32,
+    rinfo: RailRayInfo,
+    r1: u32,
+    r2: u32,
+    r3: u32,
+) -> f32 {
+    let rem = mix(local_p, vec3<f32>(cell_size) - local_p, rinfo.sgn_pos);
+    let d_vec = select(
+        vec3<f32>(1e20),
+        max(rem, vec3<f32>(0.0)) * rinfo.inv_abs_rd,
+        rinfo.inv_abs_rd < vec3<f32>(1e6),
+    );
+    let step_vec = select(
+        vec3<f32>(1e20),
+        vec3<f32>(cell_size) * rinfo.inv_abs_rd,
+        rinfo.inv_abs_rd < vec3<f32>(1e6),
+    );
+    let da = axis_comp(d_vec, rinfo.ax_a);
+    let db = axis_comp(d_vec, rinfo.ax_b);
+    let dc = axis_comp(d_vec, rinfo.ax_c);
+    let sa = axis_comp(step_vec, rinfo.ax_a);
+    let sb = axis_comp(step_vec, rinfo.ax_b);
+    let sc = axis_comp(step_vec, rinfo.ax_c);
+
+    let r1f = f32(r1);
+    let r2f = f32(r2);
+    let r3f = f32(r3);
+
+    // Rail 1 (1D axis strip): stay within current b & c slab while leaping r1 cells along dominant axis a
+    let j1 = min(da + r1f * sa, min(db, dc));
+    // Rail 2 (2D plane square): stay within current c slab while leaping r2 cells across (a, b) plane
+    let db2 = select(1e20, db + r2f * sb, db < 1e18);
+    let j2 = min(min(da + r2f * sa, db2), dc);
+    // Rail 3 (3D octant cube): leap r3 cells freely across all 3 octant axes (a, b, c)
+    let db3 = select(1e20, db + r3f * sb, db < 1e18);
+    let dc3 = select(1e20, dc + r3f * sc, dc < 1e18);
+    let j3 = min(da + r3f * sa, min(db3, dc3));
+
+    return max(j1, max(j2, j3));
+}
+
 fn march_body_segment(
     rd: vec3<f32>,
     pixel_angle: f32,
@@ -1655,6 +1818,8 @@ fn march_body_segment(
     let body_radius = select(moons[best_idx].rel_pos_radius.w, planets[best_idx].rel_pos_radius.w, best_kind == 1u);
     let max_h = select(moons[best_idx].cam_frac_1m.w, planets[best_idx].cam_frac_1m.w, best_kind == 1u);
     let max_shell = max_h * 1.05 + 16.0;
+    let use_rails = (frame.counts.w & 2048u) == 0u;
+    let rail_info = build_rail_ray_info(rd);
 
     var t = t_init;
     var t_pre = t_pre_init;
@@ -1722,7 +1887,7 @@ fn march_body_segment(
                 let page_val = page_grids[k * PAGE_SLOTS_PER_LEVEL + tp.z * 4096u + tp.y * 64u + tp.x];
 
                 if (page_val == GPU_PAGE_EMPTY) {
-                    // L1 Macro-Page DDA: leap 64 voxels per step through verified empty space!
+                    // L1 Macro-Page 3-Rail Leap: jumps up to 64 macro-pages in a single step through verified empty space!
                     var t_cur = t;
                     for (var dda: u32 = 0u; dda < 16u; dda = dda + 1u) {
                         let rel_c = rd * t_cur - lmeta.rel_origin_voxel.xyz;
@@ -1731,11 +1896,21 @@ fn march_body_segment(
                         }
                         let pc = vec3<u32>(floor(rel_c / p_l));
                         let tpc = (pc + lmeta.origin_mod.xyz) & vec3<u32>(63u);
-                        if (page_grids[k * PAGE_SLOTS_PER_LEVEL + tpc.z * 4096u + tpc.y * 64u + tpc.x] != GPU_PAGE_EMPTY) {
+                        let p_slot = k * PAGE_SLOTS_PER_LEVEL + tpc.z * 4096u + tpc.y * 64u + tpc.x;
+                        if (page_grids[p_slot] != GPU_PAGE_EMPTY) {
                             break;
                         }
                         let local_in_page = rel_c - vec3<f32>(pc) * p_l;
-                        t_cur = t_cur + cell_exit_distance(local_in_page, rd, p_l) + max(s_l * 0.20, 1e-4);
+                        var jump_d: f32;
+                        if (use_rails) {
+                            let r1 = read_l1_rail(p_slot, rail_info.idx1);
+                            let r2 = read_l1_rail(p_slot, rail_info.idx2);
+                            let r3 = read_l1_rail(p_slot, rail_info.idx3);
+                            jump_d = compute_3rail_jump(local_in_page, p_l, rail_info, r1, r2, r3);
+                        } else {
+                            jump_d = cell_exit_distance(local_in_page, rd, p_l);
+                        }
+                        t_cur = t_cur + jump_d + max(s_l * 0.20, 1e-4);
                         cost = cost + 1u;
                         if (t_cur > t_limit || cost >= step_cost_cap) {
                             break;
@@ -1796,7 +1971,17 @@ fn march_body_segment(
 
                         if (cell_val == GPU_CELL_EMPTY) {
                             let local_in_cell = ip - vec3<f32>(cell_c) * b_l;
-                            t_sp = t_sp + cell_exit_distance(local_in_cell, rd, b_l) + cell_pad;
+                            var jump_d: f32;
+                            if (use_rails) {
+                                let c_slot = sub_base + cell_idx;
+                                let r1 = read_l2_rail(c_slot, rail_info.idx1);
+                                let r2 = read_l2_rail(c_slot, rail_info.idx2);
+                                let r3 = read_l2_rail(c_slot, rail_info.idx3);
+                                jump_d = compute_3rail_jump(local_in_cell, b_l, rail_info, r1, r2, r3);
+                            } else {
+                                jump_d = cell_exit_distance(local_in_cell, rd, b_l);
+                            }
+                            t_sp = t_sp + jump_d + cell_pad;
                             cost = cost + 1u;
                             sp_advanced = true;
                         } else if ((cell_val & GPU_CELL_UNBAKED_FLAG) != 0u) {

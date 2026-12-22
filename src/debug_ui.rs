@@ -951,9 +951,10 @@ impl DebugUi {
 
         // GPU stacked bar & legend
         if sm.gpu.supported {
-            let gpu_parts: [(&str, &str, f32); 7] = [
+            let gpu_parts: [(&str, &str, f32); 8] = [
                 ("PtrUpd", "#06b6d4", sm.gpu.update_pointers_ms),
                 ("Bake", "#10b981", sm.gpu.bake_bricks_ms),
+                ("Rails", "#ec4899", sm.gpu.propagate_rails_ms),
                 ("Raymarch", "#f97316", sm.gpu.raymarch_ms),
                 ("SubPix", "#eab308", sm.gpu.subpixel_ms),
                 ("BloomH", "#a855f7", sm.gpu.bloom_h_ms),
@@ -1024,8 +1025,9 @@ impl DebugUi {
             let mut y = h;
 
             if s.gpu.supported {
-                let segs: [(&str, f32); 5] = [
+                let segs: [(&str, f32); 6] = [
                     ("#f97316", s.gpu.raymarch_ms),
+                    ("#ec4899", s.gpu.propagate_rails_ms),
                     ("#10b981", s.gpu.bake_bricks_ms + s.gpu.update_pointers_ms),
                     ("#eab308", s.gpu.subpixel_ms),
                     ("#a855f7", s.gpu.bloom_h_ms + s.gpu.bloom_v_ms),

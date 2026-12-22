@@ -41,6 +41,7 @@ enum RunMode {
     DebugOnly,
     Full,
     Ablate,
+    Timeline,
 }
 
 impl RunMode {
@@ -123,6 +124,7 @@ struct CliArgs {
     update_golden: bool,
     anomaly_seq: bool,
     anomaly_window: usize,
+    duration_sec: u32,
 }
 
 fn parse_args() -> Result<CliArgs, String> {
@@ -142,6 +144,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut update_golden = false;
     let mut anomaly_seq = false;
     let mut anomaly_window = 5usize;
+    let mut duration_sec = 30u32;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -151,7 +154,8 @@ fn parse_args() -> Result<CliArgs, String> {
                     "Usage: perf_bench [OPTIONS]\n\
                      \n\
                      Options:\n\
-                       --mode <mode>          perf-only | visual-only | debug | full (default: full)\n\
+                       --mode <mode>          perf-only | visual-only | debug | full | ablate | timeline (default: full)\n\
+                       --duration <secs>      Active wall-clock seconds for --mode timeline (default: 30)\n\
                        --scenarios <list>     all, index (01), slug filter, or comma-separated filters\n\
                        --resolution <WxH>     Render resolution (default: 1280x720)\n\
                        --width <u32>          Render width in pixels (default: 1280)\n\
@@ -179,8 +183,16 @@ fn parse_args() -> Result<CliArgs, String> {
                     "debug" | "debug-only" => RunMode::DebugOnly,
                     "full" => RunMode::Full,
                     "ablate" | "ablation" => RunMode::Ablate,
+                    "timeline" => RunMode::Timeline,
                     other => return Err(format!("Unknown --mode '{other}'")),
                 };
+            }
+            "--duration" => {
+                let v = args.next().ok_or("--duration requires a value")?;
+                duration_sec = v
+                    .parse::<u32>()
+                    .map_err(|_| format!("Invalid --duration: {v}"))?
+                    .clamp(1, 600);
             }
             "--scenarios" | "--scenario" => {
                 let v = args.next().ok_or("--scenarios requires a value")?;
@@ -322,6 +334,7 @@ fn parse_args() -> Result<CliArgs, String> {
         update_golden,
         anomaly_seq,
         anomaly_window,
+        duration_sec,
     })
 }
 
@@ -376,6 +389,7 @@ struct TimingStats {
 struct GpuPassesAvg {
     update_pointers: f32,
     bake_bricks: f32,
+    propagate_rails: f32,
     raymarch: f32,
     subpixel: f32,
     bloom_h: f32,
@@ -817,6 +831,12 @@ fn scenario_priority_views(sc: DemoScenarioId) -> &'static [&'static str] {
             "mode_10_brick_error",
             "mode_23_layer_lod",
         ],
+        DemoScenarioId::RailStaticMangrove => &[
+            "mode_4_primary_steps",
+            "mode_6_dda_skips",
+            "mode_1_lod_level",
+            "mode_8_normals",
+        ],
     }
 }
 
@@ -949,6 +969,7 @@ fn glyph_3x5(c: char) -> [u8; 5] {
         '-' => [0b000, 0b000, 0b111, 0b000, 0b000],
         '|' => [0b010, 0b010, 0b010, 0b010, 0b010],
         ':' => [0b000, 0b010, 0b000, 0b010, 0b000],
+        '.' => [0b000, 0b000, 0b000, 0b000, 0b010],
         _ => [0b000, 0b000, 0b000, 0b000, 0b000],
     }
 }
@@ -1246,10 +1267,11 @@ fn print_perf_summary(report: &BenchmarkSuiteReport, adapter: &str, width: u32, 
 
     println!("\n--- Detailed GPU Pass Breakdown (avg ms) ---");
     println!(
-        "{:<24} {:>8} {:>8} {:>10} {:>8} {:>8} {:>8} {:>8} | {:>9}",
+        "{:<24} {:>8} {:>8} {:>8} {:>10} {:>8} {:>8} {:>8} {:>8} | {:>9}",
         "Scenario",
         "PtrUpd",
         "Bake",
+        "Rails",
         "Raymarch",
         "SubPix",
         "BloomH",
@@ -1257,13 +1279,14 @@ fn print_perf_summary(report: &BenchmarkSuiteReport, adapter: &str, width: u32, 
         "Comp",
         "GPU Total"
     );
-    println!("{}", "-".repeat(102));
+    println!("{}", "-".repeat(111));
     for s in &report.scenarios {
         println!(
-            "{:<24} {:>8.3} {:>8.3} {:>10.3} {:>8.3} {:>8.3} {:>8.3} {:>8.3} | {:>8.3}ms",
+            "{:<24} {:>8.3} {:>8.3} {:>8.3} {:>10.3} {:>8.3} {:>8.3} {:>8.3} {:>8.3} | {:>8.3}ms",
             s.id,
             s.gpu_update_pointers_avg_ms,
             s.gpu_bake_bricks_avg_ms,
+            s.gpu_propagate_rails_avg_ms,
             s.gpu_raymarch_avg_ms,
             s.gpu_subpixel_avg_ms,
             s.gpu_bloom_h_avg_ms,
@@ -1327,6 +1350,7 @@ fn scenario_to_perf_block(s: &ScenarioReport) -> UnifiedPerfBlock {
         gpu_passes_avg_ms: GpuPassesAvg {
             update_pointers: s.gpu_update_pointers_avg_ms,
             bake_bricks: s.gpu_bake_bricks_avg_ms,
+            propagate_rails: s.gpu_propagate_rails_avg_ms,
             raymarch: s.gpu_raymarch_avg_ms,
             subpixel: s.gpu_subpixel_avg_ms,
             bloom_h: s.gpu_bloom_h_avg_ms,
@@ -1705,6 +1729,525 @@ fn run_debug_pass(
     })
 }
 
+#[derive(Serialize)]
+struct TimelineSecondSample {
+    second: u32,
+    elapsed_active_sec: f32,
+    frames_in_sec: u32,
+    total_frames: u32,
+    window_fps: f32,
+    avg_frame_dt_ms: f32,
+    gpu_total_ms: f32,
+    gpu_update_pointers_ms: f32,
+    gpu_bake_bricks_ms: f32,
+    gpu_propagate_rails_ms: f32,
+    gpu_raymarch_ms: f32,
+    gpu_subpixel_ms: f32,
+    gpu_bloom_h_ms: f32,
+    gpu_bloom_v_ms: f32,
+    gpu_composite_ms: f32,
+    cpu_total_ms: f32,
+    cpu_physics_ms: f32,
+    cpu_clipmap_ms: f32,
+    cpu_pack_upload_ms: f32,
+    cpu_encode_submit_ms: f32,
+    bricks_baked_in_sec: u32,
+    bricks_freed_in_sec: u32,
+    atlas_used: u32,
+    rail_iterations: u32,
+    image: String,
+}
+
+#[derive(Serialize)]
+struct TimelineScenarioReport {
+    id: String,
+    label: String,
+    commit: String,
+    gpu: String,
+    driver: String,
+    resolution: [u32; 2],
+    resolution_scale: f32,
+    seed: u64,
+    duration_sec: u32,
+    total_frames: u32,
+    overall_avg_fps: f32,
+    active_levels_end: String,
+    contact_sheet: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    system_metrics: Option<SystemMetrics>,
+    seconds: Vec<TimelineSecondSample>,
+}
+
+#[derive(Default)]
+struct TimelineWindowAccum {
+    frames: u32,
+    elapsed_sec: f64,
+    frame_dt_ms: f64,
+    gpu_total_ms: f64,
+    gpu_ptr_ms: f64,
+    gpu_bake_ms: f64,
+    gpu_rails_ms: f64,
+    gpu_rm_ms: f64,
+    gpu_sp_ms: f64,
+    gpu_bh_ms: f64,
+    gpu_bv_ms: f64,
+    gpu_comp_ms: f64,
+    cpu_total_ms: f64,
+    cpu_phys_ms: f64,
+    cpu_clip_ms: f64,
+    cpu_pack_ms: f64,
+    cpu_enc_ms: f64,
+    bricks_baked: u32,
+    bricks_freed: u32,
+}
+
+impl TimelineWindowAccum {
+    fn avg(&self, sum: f64) -> f32 {
+        if self.frames == 0 {
+            0.0
+        } else {
+            (sum / self.frames as f64) as f32
+        }
+    }
+}
+
+fn stats_from_values(mut vals: Vec<f32>) -> TimingStats {
+    if vals.is_empty() {
+        return TimingStats {
+            avg: 0.0,
+            p50: 0.0,
+            p95: 0.0,
+            p99: 0.0,
+            max: 0.0,
+        };
+    }
+    vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let n = vals.len();
+    let avg = (vals.iter().map(|&v| v as f64).sum::<f64>() / n as f64) as f32;
+    let pct = |p: f32| -> f32 {
+        let idx = ((n.saturating_sub(1)) as f32 * p).round() as usize;
+        vals[idx.min(n - 1)]
+    };
+    TimingStats {
+        avg,
+        p50: pct(0.50),
+        p95: pct(0.95),
+        p99: pct(0.99),
+        max: vals[n - 1],
+    }
+}
+
+fn run_timeline_benchmark(
+    renderer: &mut WebGpuRenderer,
+    system: &mut SolarSystem,
+    args: &CliArgs,
+) -> Result<(), String> {
+    let mut hw_mon = HardwareMonitor::start();
+    let viewport_width = ((args.width as f64) / (args.scale as f64)).round() as u32;
+    let fixed_dt = 1.0 / 60.0;
+    let duration_sec = args.duration_sec.max(1);
+    let total_checkpoints = (duration_sec + 1) as usize; // sec 0..=duration_sec
+    let snap_w = args.width.min(960);
+    let snap_h = ((snap_w as f64) * (args.height as f64) / (args.width as f64))
+        .round()
+        .max(64.0) as u32;
+
+    let mut unified_scenarios: Vec<UnifiedScenarioReport> = Vec::with_capacity(args.scenarios.len());
+
+    for &sc in &args.scenarios {
+        let sc_dir = args.output_dir.join(sc.slug());
+        fs::create_dir_all(&sc_dir)
+            .map_err(|e| format!("Failed creating {}: {e}", sc_dir.display()))?;
+
+        let mut state = EngineState::from_system_surface(system);
+        state.set_resolution_scale(args.scale);
+        let mut clipmap = ClipmapManager::new();
+        let mut input = InputState::default();
+        let mut debug_state = DebugState::default();
+        let mut sim_time_sec = 0.0f32;
+        let mut last_gpu = GpuPassTimings::default();
+
+        sc.setup(&mut state, system, &mut clipmap);
+
+        let cols = 6usize.min(total_checkpoints).max(1);
+        let rows = total_checkpoints.div_ceil(cols).max(1);
+        let sheet = renderer.create_sheet_target(cols, rows, TILE_W, TILE_H);
+        let mut stamped_tiles: Vec<(usize, usize, String)> = Vec::with_capacity(total_checkpoints);
+
+        let mut samples: Vec<TimelineSecondSample> = Vec::with_capacity(total_checkpoints);
+        let mut win = TimelineWindowAccum::default();
+        let mut all_gpu_totals: Vec<f32> = Vec::with_capacity(duration_sec as usize * 90);
+        let mut all_cpu_totals: Vec<f32> = Vec::with_capacity(duration_sec as usize * 90);
+        let mut sum_ptr = 0.0f64;
+        let mut sum_bake = 0.0f64;
+        let mut sum_rails = 0.0f64;
+        let mut sum_rm = 0.0f64;
+        let mut sum_sp = 0.0f64;
+        let mut sum_bh = 0.0f64;
+        let mut sum_bv = 0.0f64;
+        let mut sum_comp = 0.0f64;
+        let mut sum_phys = 0.0f64;
+        let mut sum_c_cls = 0.0f64;
+        let mut sum_c_scr = 0.0f64;
+        let mut sum_c_scn = 0.0f64;
+        let mut sum_c_bit = 0.0f64;
+        let mut sum_pack = 0.0f64;
+        let mut sum_enc = 0.0f64;
+        let mut total_bricks_baked = 0u32;
+        let mut total_bricks_freed = 0u32;
+
+        let mut active_elapsed_sec = 0.0f64;
+        let mut next_sec = 0u32;
+        let mut total_frames = 0u32;
+
+        println!(
+            "\n=== TIMELINE BENCHMARK: {} ({}s @ {}x{} scale {:.2}x) ===",
+            sc.slug(),
+            duration_sec,
+            args.width,
+            args.height,
+            args.scale
+        );
+        println!(
+            "{:>3} {:>5} {:>6} {:>7} | {:>6} {:>6} {:>6} {:>7} {:>6} | {:>6} {:>7} {:>6}",
+            "Sec",
+            "Frm",
+            "FPS",
+            "GPUms",
+            "Ptr",
+            "Bake",
+            "Rails",
+            "Raym",
+            "Post",
+            "CPUms",
+            "Atlas",
+            "RailIt"
+        );
+        println!("{}", "-".repeat(94));
+
+        while next_sec <= duration_sec {
+            let t_frame0 = Instant::now();
+
+            let t_phys0 = now_ms();
+            sc.step_scenario(total_frames, fixed_dt, &mut state, &mut input, system);
+            let t_phys1 = now_ms();
+
+            debug_state.frame_index = debug_state.frame_index.wrapping_add(1);
+            let update = clipmap.update_with_forced_level(
+                state.position,
+                solar_sdf_engine::solar_system::quat_basis(state.orientation).forward,
+                state.horizontal_fov,
+                viewport_width,
+                state.resolution_scale,
+                system,
+                -1,
+            );
+            let (pack_ms, enc_ms) = renderer.render(
+                &state,
+                system,
+                &clipmap,
+                &update,
+                sim_time_sec,
+                &debug_state,
+                None,
+            );
+            sim_time_sec += fixed_dt as f32;
+
+            if let Some(gpu_t) = renderer.take_gpu_timings() {
+                last_gpu = gpu_t;
+            }
+            if let Some([free_top, _job_cnt, tot_baked, tot_freed]) = renderer.take_clipmap_stats()
+            {
+                clipmap.apply_gpu_stats(free_top, tot_baked, tot_freed);
+            }
+
+            let frame_sec = t_frame0.elapsed().as_secs_f64();
+            let frame_dt_ms = (frame_sec * 1000.0) as f32;
+            active_elapsed_sec += frame_sec;
+            total_frames += 1;
+
+            let cpu_phys = (t_phys1 - t_phys0) as f32;
+            let cpu_clip = clipmap.last_timings.total_ms();
+            let cpu_total = cpu_phys + cpu_clip + pack_ms + enc_ms;
+            let gpu_total = last_gpu.total_ms();
+
+            all_gpu_totals.push(gpu_total);
+            all_cpu_totals.push(cpu_total);
+            sum_ptr += last_gpu.update_pointers_ms as f64;
+            sum_bake += last_gpu.bake_bricks_ms as f64;
+            sum_rails += last_gpu.propagate_rails_ms as f64;
+            sum_rm += last_gpu.raymarch_ms as f64;
+            sum_sp += last_gpu.subpixel_ms as f64;
+            sum_bh += last_gpu.bloom_h_ms as f64;
+            sum_bv += last_gpu.bloom_v_ms as f64;
+            sum_comp += last_gpu.composite_ms as f64;
+            sum_phys += cpu_phys as f64;
+            sum_c_cls += clipmap.last_timings.classify_ms as f64;
+            sum_c_scr += clipmap.last_timings.scroll_ms as f64;
+            sum_c_scn += clipmap.last_timings.scan_ms as f64;
+            sum_c_bit += clipmap.last_timings.bitmask_ms as f64;
+            sum_pack += pack_ms as f64;
+            sum_enc += enc_ms as f64;
+
+            let baked = clipmap.bricks_baked_last_frame as u32;
+            let freed = clipmap.bricks_freed_last_frame as u32;
+            total_bricks_baked = total_bricks_baked.saturating_add(baked);
+            total_bricks_freed = total_bricks_freed.saturating_add(freed);
+
+            win.frames += 1;
+            win.elapsed_sec += frame_sec;
+            win.frame_dt_ms += frame_dt_ms as f64;
+            win.gpu_total_ms += gpu_total as f64;
+            win.gpu_ptr_ms += last_gpu.update_pointers_ms as f64;
+            win.gpu_bake_ms += last_gpu.bake_bricks_ms as f64;
+            win.gpu_rails_ms += last_gpu.propagate_rails_ms as f64;
+            win.gpu_rm_ms += last_gpu.raymarch_ms as f64;
+            win.gpu_sp_ms += last_gpu.subpixel_ms as f64;
+            win.gpu_bh_ms += last_gpu.bloom_h_ms as f64;
+            win.gpu_bv_ms += last_gpu.bloom_v_ms as f64;
+            win.gpu_comp_ms += last_gpu.composite_ms as f64;
+            win.cpu_total_ms += cpu_total as f64;
+            win.cpu_phys_ms += cpu_phys as f64;
+            win.cpu_clip_ms += cpu_clip as f64;
+            win.cpu_pack_ms += pack_ms as f64;
+            win.cpu_enc_ms += enc_ms as f64;
+            win.bricks_baked = win.bricks_baked.saturating_add(baked);
+            win.bricks_freed = win.bricks_freed.saturating_add(freed);
+
+            let should_capture = if next_sec == 0 {
+                true
+            } else {
+                active_elapsed_sec >= next_sec as f64
+            };
+
+            if should_capture {
+                // Stopwatch is NOT running here — PNG capture/resize/encode does not skew FPS.
+                let window_fps = if win.elapsed_sec > 1e-6 {
+                    (win.frames as f64 / win.elapsed_sec) as f32
+                } else {
+                    0.0
+                };
+                let avg_dt = win.avg(win.frame_dt_ms);
+                let g_tot = win.avg(win.gpu_total_ms);
+                let g_ptr = win.avg(win.gpu_ptr_ms);
+                let g_bake = win.avg(win.gpu_bake_ms);
+                let g_rail = win.avg(win.gpu_rails_ms);
+                let g_rm = win.avg(win.gpu_rm_ms);
+                let g_sp = win.avg(win.gpu_sp_ms);
+                let g_bh = win.avg(win.gpu_bh_ms);
+                let g_bv = win.avg(win.gpu_bv_ms);
+                let g_comp = win.avg(win.gpu_comp_ms);
+                let c_tot = win.avg(win.cpu_total_ms);
+                let c_phys = win.avg(win.cpu_phys_ms);
+                let c_clip = win.avg(win.cpu_clip_ms);
+                let c_pack = win.avg(win.cpu_pack_ms);
+                let c_enc = win.avg(win.cpu_enc_ms);
+                let atlas_used = clipmap.used_bricks();
+                let rail_iters = renderer.rail_iterations();
+
+                let rel_img = format!("{}/sec_{:02}.png", sc.slug(), next_sec);
+                let rgba_full = renderer.capture_frame_rgba8()?;
+                let mut rgba_snap = if snap_w == args.width && snap_h == args.height {
+                    rgba_full
+                } else {
+                    resize_rgba_nearest(&rgba_full, args.width, args.height, snap_w, snap_h)
+                };
+                let banner = format!(
+                    "S{:02} | {:.1}FPS | RM:{:.1} | RL:{:.1} | IT:{}",
+                    next_sec, window_fps, g_rm, g_rail, rail_iters
+                );
+                stamp_label(&mut rgba_snap, snap_w, snap_h, 6, 6, &banner);
+                save_png_rgba8(&args.output_dir.join(&rel_img), snap_w, snap_h, &rgba_snap)?;
+
+                let tile_idx = next_sec as usize;
+                let col = tile_idx % cols;
+                let row = tile_idx / cols;
+                renderer.blit_to_sheet(&sheet, col, row, TILE_W, TILE_H, tile_idx == 0);
+                stamped_tiles.push((
+                    col,
+                    row,
+                    format!("S{:02} {:.0}FPS R:{:.1}", next_sec, window_fps, g_rm),
+                ));
+
+                println!(
+                    "{:>3} {:>5} {:>6.1} {:>7.2} | {:>6.2} {:>6.2} {:>6.2} {:>7.2} {:>6.2} | {:>6.2} {:>7} {:>6}",
+                    next_sec,
+                    win.frames,
+                    window_fps,
+                    g_tot,
+                    g_ptr,
+                    g_bake,
+                    g_rail,
+                    g_rm,
+                    g_sp + g_bh + g_bv + g_comp,
+                    c_tot,
+                    atlas_used,
+                    rail_iters,
+                );
+
+                samples.push(TimelineSecondSample {
+                    second: next_sec,
+                    elapsed_active_sec: active_elapsed_sec as f32,
+                    frames_in_sec: win.frames,
+                    total_frames,
+                    window_fps,
+                    avg_frame_dt_ms: avg_dt,
+                    gpu_total_ms: g_tot,
+                    gpu_update_pointers_ms: g_ptr,
+                    gpu_bake_bricks_ms: g_bake,
+                    gpu_propagate_rails_ms: g_rail,
+                    gpu_raymarch_ms: g_rm,
+                    gpu_subpixel_ms: g_sp,
+                    gpu_bloom_h_ms: g_bh,
+                    gpu_bloom_v_ms: g_bv,
+                    gpu_composite_ms: g_comp,
+                    cpu_total_ms: c_tot,
+                    cpu_physics_ms: c_phys,
+                    cpu_clipmap_ms: c_clip,
+                    cpu_pack_upload_ms: c_pack,
+                    cpu_encode_submit_ms: c_enc,
+                    bricks_baked_in_sec: win.bricks_baked,
+                    bricks_freed_in_sec: win.bricks_freed,
+                    atlas_used,
+                    rail_iterations: rail_iters,
+                    image: rel_img,
+                });
+
+                win = TimelineWindowAccum::default();
+                next_sec += 1;
+            }
+        }
+
+        let cw = sheet.width;
+        let ch = sheet.height;
+        let mut sheet_rgba = renderer.read_sheet_rgba8(&sheet)?;
+        for (col, row, label) in &stamped_tiles {
+            stamp_label(
+                &mut sheet_rgba,
+                cw,
+                ch,
+                (*col as u32) * TILE_W + 4,
+                (*row as u32) * TILE_H + 4,
+                label,
+            );
+        }
+        let rel_sheet = format!("{}/contact_sheet.png", sc.slug());
+        save_png_rgba8(&args.output_dir.join(&rel_sheet), cw, ch, &sheet_rgba)?;
+
+        let sc_hw = hw_mon.finish_scenario_window();
+        let overall_avg_fps = if active_elapsed_sec > 1e-6 {
+            (total_frames as f64 / active_elapsed_sec) as f32
+        } else {
+            0.0
+        };
+        let n_f = total_frames.max(1) as f64;
+        let active_levels_end = clipmap.populated_level_summary();
+
+        let timeline_rep = TimelineScenarioReport {
+            id: sc.slug().to_string(),
+            label: sc.label().to_string(),
+            commit: git_short_sha(),
+            gpu: renderer.adapter_name().to_string(),
+            driver: renderer.adapter_driver().to_string(),
+            resolution: [args.width, args.height],
+            resolution_scale: args.scale,
+            seed: args.seed,
+            duration_sec,
+            total_frames,
+            overall_avg_fps,
+            active_levels_end: active_levels_end.clone(),
+            contact_sheet: rel_sheet.clone(),
+            system_metrics: Some(sc_hw.clone()),
+            seconds: samples,
+        };
+        let tl_json =
+            serde_json::to_string_pretty(&timeline_rep).expect("Serialize timeline.json");
+        save_json(&sc_dir.join("timeline.json"), &tl_json)?;
+
+        println!(
+            "Timeline complete: {} | {} frames in {:.2}s active | avg {:.1} FPS | {}",
+            sc.slug(),
+            total_frames,
+            active_elapsed_sec,
+            overall_avg_fps,
+            format_hw_summary(&sc_hw)
+        );
+
+        let perf_block = UnifiedPerfBlock {
+            avg_fps: overall_avg_fps,
+            gpu_total_ms: stats_from_values(all_gpu_totals),
+            gpu_passes_avg_ms: GpuPassesAvg {
+                update_pointers: (sum_ptr / n_f) as f32,
+                bake_bricks: (sum_bake / n_f) as f32,
+                propagate_rails: (sum_rails / n_f) as f32,
+                raymarch: (sum_rm / n_f) as f32,
+                subpixel: (sum_sp / n_f) as f32,
+                bloom_h: (sum_bh / n_f) as f32,
+                bloom_v: (sum_bv / n_f) as f32,
+                composite: (sum_comp / n_f) as f32,
+            },
+            cpu_total_ms: stats_from_values(all_cpu_totals),
+            cpu_stages_avg_ms: CpuStagesAvg {
+                physics: (sum_phys / n_f) as f32,
+                clipmap_classify: (sum_c_cls / n_f) as f32,
+                clipmap_scroll: (sum_c_scr / n_f) as f32,
+                clipmap_scan: (sum_c_scn / n_f) as f32,
+                clipmap_bitmask: (sum_c_bit / n_f) as f32,
+                pack_upload: (sum_pack / n_f) as f32,
+                encode_submit: (sum_enc / n_f) as f32,
+            },
+            bricks_baked_total: total_bricks_baked,
+            bricks_freed_total: total_bricks_freed,
+            atlas_used_end: clipmap.used_bricks(),
+            active_levels_end,
+            system_metrics: Some(sc_hw),
+        };
+
+        let visual_block = UnifiedVisualBlock {
+            status: "pass".to_string(),
+            keyframes_captured: total_checkpoints,
+            diff_mean: None,
+            diff_max: None,
+            solid_color_frames: 0,
+            temporal_delta_max: 0.0,
+            flicker_spikes: 0,
+            contact_sheet: rel_sheet,
+            diff_heatmap: None,
+            anomaly_grid: None,
+            anomaly_seq_dir: None,
+            anomaly_seq_frames: 0,
+        };
+
+        unified_scenarios.push(UnifiedScenarioReport {
+            id: sc.slug().to_string(),
+            label: sc.label().to_string(),
+            status: "pass".to_string(),
+            perf: Some(perf_block),
+            visual: Some(visual_block),
+            debug: None,
+        });
+    }
+
+    let suite_hw = hw_mon.finish_suite();
+    let unified = UnifiedReport {
+        meta: UnifiedMeta {
+            commit: git_short_sha(),
+            gpu: renderer.adapter_name().to_string(),
+            driver: renderer.adapter_driver().to_string(),
+            resolution: [args.width, args.height],
+            resolution_scale: args.scale,
+            seed: args.seed,
+            gpu_timestamps_supported: renderer.gpu_timestamps_supported(),
+            debug_profile: "timeline".to_string(),
+            system_metrics: Some(suite_hw),
+        },
+        scenarios: unified_scenarios,
+    };
+    let rep_json = serde_json::to_string_pretty(&unified).expect("Serialize timeline report.json");
+    save_json(&args.output_dir.join("report.json"), &rep_json)?;
+    Ok(())
+}
+
 fn main() {
     let args = match parse_args() {
         Ok(a) => a,
@@ -1742,6 +2285,14 @@ fn main() {
         resolved_profile
     );
 
+    if args.mode == RunMode::Timeline {
+        if let Err(e) = run_timeline_benchmark(&mut renderer, &mut system, &args) {
+            eprintln!("Timeline benchmark error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     if args.mode == RunMode::Ablate {
         #[derive(Serialize)]
         struct AblationPassResult {
@@ -1765,6 +2316,7 @@ fn main() {
             primary_total_ms: f32,
             prepass_savings_ms: f32,
             cost_over_240_ms: f32,
+            rails_savings_ms: f32,
         }
         #[derive(Serialize)]
         struct AblationReport {
@@ -1786,6 +2338,7 @@ fn main() {
             ("pure_primary", 1567),
             ("full_no_prepass", 256),
             ("full_cost240", 128),
+            ("full_no_rails", 2048),
         ];
 
         let viewport_width = ((args.width as f64) / (args.scale as f64)).round() as u32;
@@ -1898,6 +2451,7 @@ fn main() {
                 primary_total_ms: rm(7),
                 prepass_savings_ms: rm(8) - rm(0),
                 cost_over_240_ms: rm(0) - rm(9),
+                rails_savings_ms: rm(10) - rm(0),
                 passes,
             };
             results.push(res);
@@ -1914,7 +2468,7 @@ fn main() {
 
         println!("\n=== RAYMARCH STAGE ABLATION BREAKDOWN (ms, GPU timestamps) ===");
         println!(
-            "{:<24} {:>6} | {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} | {:>6} {:>6}",
+            "{:<24} {:>6} | {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} | {:>6} {:>6} {:>6}",
             "Scenario",
             "Full",
             "Prim",
@@ -1926,12 +2480,13 @@ fn main() {
             "GI",
             "Atmo",
             "PreSav",
-            ">240c"
+            ">240c",
+            "RlSav"
         );
-        println!("{}", "-".repeat(114));
+        println!("{}", "-".repeat(121));
         for r in &results {
             println!(
-                "{:<24} {:>6.2} | {:>6.2} {:>6.2} {:>6.2} {:>6.2} {:>6.2} {:>6.2} {:>6.2} {:>6.2} | {:>+6.2} {:>6.2}",
+                "{:<24} {:>6.2} | {:>6.2} {:>6.2} {:>6.2} {:>6.2} {:>6.2} {:>6.2} {:>6.2} {:>6.2} | {:>+6.2} {:>6.2} {:>+6.2}",
                 r.id,
                 r.passes[0].raymarch_ms,
                 r.primary_total_ms,
@@ -1944,6 +2499,7 @@ fn main() {
                 r.atmo_ms,
                 r.prepass_savings_ms,
                 r.cost_over_240_ms,
+                r.rails_savings_ms,
             );
         }
 

@@ -30,6 +30,7 @@ pub const TOTAL_MATERIALS_GPU: usize = (MAX_PLANETS_GPU + MAX_MOONS_GPU) * MATER
 
 pub const SDF_WGSL: &str = include_str!("shaders/sdf.wgsl");
 pub const BAKE_BRICK_WGSL: &str = include_str!("shaders/bake_brick.wgsl");
+pub const RAILS_WGSL: &str = include_str!("shaders/rails.wgsl");
 pub const RAYMARCH_WGSL: &str = include_str!("shaders/raymarch.wgsl");
 pub const SUBPIXEL_WGSL: &str = include_str!("shaders/subpixel.wgsl");
 pub const PREPARE_TAIL_WGSL: &str = r#"
@@ -1711,10 +1712,12 @@ mod gpu {
     const TAIL_RAY_STATE_BYTES: u64 = 48; // 3 x vec4<u32/f32> (100% lossless, <=95 MiB at 1080p)
     #[cfg(feature = "debug_vis")]
     const ATLAS_SLICE_BYTES: usize = (ATLAS_TEXEL_DIM as usize) * (ATLAS_TEXEL_DIM as usize) * 4; // 262,144 (Rgba8Snorm)
+    const L1_RAIL_WORDS: usize = 5; // 26 * 6 bits -> 5 u32 (20 B/page, 270 MiB per ping-pong buf)
+    const L2_RAIL_WORDS: usize = 7; // 26 * 8 bits -> 7 u32 (28 B/cell, 448 MiB per ping-pong buf)
     #[cfg(feature = "debug_vis")]
-    const TS_QUERY_COUNT: u32 = 20; // 10 passes x (begin, end)
+    const TS_QUERY_COUNT: u32 = 22; // 11 passes x (begin, end)
     #[cfg(feature = "debug_vis")]
-    const TS_BUF_BYTES: u64 = 256; // >= 20 * 8 = 160 bytes aligned
+    const TS_BUF_BYTES: u64 = 256; // >= 22 * 8 = 176 bytes aligned
 
     #[cfg(feature = "debug_vis")]
     struct GpuTimestampResources {
@@ -1821,6 +1824,14 @@ mod gpu {
         level_meta_buf: wgpu::Buffer,
         page_grid_buf: wgpu::Buffer,
         sub_page_buf: wgpu::Buffer,
+        l1_rails_a_buf: wgpu::Buffer,
+        l1_rails_b_buf: wgpu::Buffer,
+        l2_rails_a_buf: wgpu::Buffer,
+        l2_rails_b_buf: wgpu::Buffer,
+        #[allow(dead_code)]
+        active_sub_list_buf: wgpu::Buffer,
+        rail_state_buf: wgpu::Buffer,
+        l2_rails_indirect_buf: wgpu::Buffer,
         #[allow(dead_code)]
         sub_page_free_stack_buf: wgpu::Buffer,
         #[allow(dead_code)]
@@ -1886,9 +1897,11 @@ mod gpu {
         reset_alloc_pipeline: wgpu::ComputePipeline,
         prepare_frame_pipeline: wgpu::ComputePipeline,
         reclaim_pages_pipeline: wgpu::ComputePipeline,
+        clear_reclaimed_l1_rails_pipeline: wgpu::ComputePipeline,
         evict_offscreen_pipeline: wgpu::ComputePipeline,
         prepare_reclaim_sub_indirect_pipeline: wgpu::ComputePipeline,
         reclaim_sub_pages_pipeline: wgpu::ComputePipeline,
+        clear_reclaimed_l2_rails_pipeline: wgpu::ComputePipeline,
         prepare_caps_pipeline: wgpu::ComputePipeline,
         classify_pages_pipeline: wgpu::ComputePipeline,
         alloc_demand_pages_pipeline: wgpu::ComputePipeline,
@@ -1897,6 +1910,10 @@ mod gpu {
         classify_sub_pages_pipeline: wgpu::ComputePipeline,
         prepare_bake_indirect_pipeline: wgpu::ComputePipeline,
         bake_brick_pipeline: wgpu::ComputePipeline,
+        build_active_sub_pages_pipeline: wgpu::ComputePipeline,
+        prepare_l2_rails_indirect_pipeline: wgpu::ComputePipeline,
+        propagate_l1_rails_pipeline: wgpu::ComputePipeline,
+        propagate_l2_rails_pipeline: wgpu::ComputePipeline,
         prepass_pipeline: wgpu::RenderPipeline,
         raymarch_primary_pipeline: wgpu::ComputePipeline,
         prepare_tail_indirect_pipeline: wgpu::ComputePipeline,
@@ -1911,9 +1928,11 @@ mod gpu {
         reset_alloc_bg: wgpu::BindGroup,
         prepare_frame_bg: wgpu::BindGroup,
         reclaim_pages_bg: wgpu::BindGroup,
+        clear_reclaimed_l1_rails_bg: wgpu::BindGroup,
         evict_offscreen_bg: wgpu::BindGroup,
         prepare_reclaim_sub_indirect_bg: wgpu::BindGroup,
         reclaim_sub_pages_bg: wgpu::BindGroup,
+        clear_reclaimed_l2_rails_bg: wgpu::BindGroup,
         prepare_caps_bg: wgpu::BindGroup,
         classify_pages_bg: wgpu::BindGroup,
         alloc_demand_pages_bg: wgpu::BindGroup,
@@ -1922,8 +1941,15 @@ mod gpu {
         classify_sub_pages_bg: wgpu::BindGroup,
         prepare_bake_indirect_bg: wgpu::BindGroup,
         bake_brick_bg: wgpu::BindGroup,
+        build_active_sub_pages_bg: wgpu::BindGroup,
+        prepare_l2_rails_indirect_bg: wgpu::BindGroup,
+        propagate_l1_rails_bg_a_to_b: wgpu::BindGroup,
+        propagate_l1_rails_bg_b_to_a: wgpu::BindGroup,
+        propagate_l2_rails_bg_a_to_b: wgpu::BindGroup,
+        propagate_l2_rails_bg_b_to_a: wgpu::BindGroup,
         prepass_bg: wgpu::BindGroup,
-        raymarch_bg0: wgpu::BindGroup,
+        raymarch_bg0_a: wgpu::BindGroup,
+        raymarch_bg0_b: wgpu::BindGroup,
         raymarch_march_bg1: wgpu::BindGroup,
         raymarch_shade_bg1: wgpu::BindGroup,
         prepare_tail_bg: wgpu::BindGroup,
@@ -1932,6 +1958,8 @@ mod gpu {
         bloom_v_bg: wgpu::BindGroup,
         composite_bg: wgpu::BindGroup,
 
+        rail_current: u8,
+        rail_iterations: u32,
         raymarch_ablation_mask: u32,
 
         #[cfg(feature = "debug_vis")]
@@ -1983,6 +2011,9 @@ mod gpu {
             required_limits.max_buffer_size = required_limits
                 .max_buffer_size
                 .max(adapter_limits.max_buffer_size.min(2 * 1024 * 1024 * 1024));
+            required_limits.max_storage_buffer_binding_size = required_limits
+                .max_storage_buffer_binding_size
+                .max(adapter_limits.max_storage_buffer_binding_size.min(1024 * 1024 * 1024));
 
             let (device, queue) = adapter
                 .request_device(&wgpu::DeviceDescriptor {
@@ -2063,6 +2094,9 @@ mod gpu {
             required_limits.max_buffer_size = required_limits
                 .max_buffer_size
                 .max(adapter_limits.max_buffer_size.min(2 * 1024 * 1024 * 1024));
+            required_limits.max_storage_buffer_binding_size = required_limits
+                .max_storage_buffer_binding_size
+                .max(adapter_limits.max_storage_buffer_binding_size.min(1024 * 1024 * 1024));
 
             let (device, queue) = adapter
                 .request_device(&wgpu::DeviceDescriptor {
@@ -2155,13 +2189,17 @@ mod gpu {
             let planet_buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("PlanetsBuffer"),
                 size: (MAX_PLANETS_GPU * std::mem::size_of::<BodyGpu>()) as u64,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::UNIFORM
+                    | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
             let moon_buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("MoonsBuffer"),
                 size: (MAX_MOONS_GPU * std::mem::size_of::<BodyGpu>()) as u64,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::UNIFORM
+                    | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
             let material_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -2185,11 +2223,64 @@ mod gpu {
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            // L2 Sparse Sub-Page Pool: 16,384 x 8^3 u32 = 32.0 MB VRAM (zeroed = GPU_CELL_UNINIT)
+            // L2 Sparse Sub-Page Pool: 32,768 x 8^3 u32 = 64.0 MB VRAM (zeroed = GPU_CELL_UNINIT)
             let sub_page_buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("ClipmapSubPagesPool"),
                 size: (MAX_SUB_PAGES as usize * SUB_PAGE_SLOTS * std::mem::size_of::<u32>()) as u64,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            // 26-Direction Cone-Safe Ping-Pong Rail Buffers:
+            //   L1: 54 x 64^3 x 5 u32 = 270 MiB x 2 = 540 MiB
+            //   L2: 32,768 x 512 x 7 u32 = 448 MiB x 2 = 896 MiB
+            let l1_rail_bytes = (CLIPMAP_LEVELS
+                * PAGE_SLOTS_PER_LEVEL
+                * L1_RAIL_WORDS
+                * std::mem::size_of::<u32>()) as u64;
+            let l1_rails_a_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("L1RailsPingPongA"),
+                size: l1_rail_bytes,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let l1_rails_b_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("L1RailsPingPongB"),
+                size: l1_rail_bytes,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let l2_rail_bytes = (MAX_SUB_PAGES as usize
+                * SUB_PAGE_SLOTS
+                * L2_RAIL_WORDS
+                * std::mem::size_of::<u32>()) as u64;
+            let l2_rails_a_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("L2RailsPingPongA"),
+                size: l2_rail_bytes,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let l2_rails_b_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("L2RailsPingPongB"),
+                size: l2_rail_bytes,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let active_sub_list_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("RailActiveSubListBuf"),
+                size: (MAX_SUB_PAGES as usize * std::mem::size_of::<u32>()) as u64,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            });
+            let rail_state_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("RailStateAtomicBuf"),
+                size: 16,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let l2_rails_indirect_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("L2RailsIndirectDispatchBuf"),
+                size: 16,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT,
                 mapped_at_creation: false,
             });
             let sub_page_free_stack_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -2387,6 +2478,7 @@ mod gpu {
             let subpixel_src = format!("{SDF_WGSL}\n{SUBPIXEL_WGSL}");
 
             let bake_module = create_shader("BakeBrickShader", bake_src);
+            let rails_module = create_shader("RailsShader", RAILS_WGSL.to_string());
             let raymarch_module = create_shader("RaymarchShader", raymarch_src);
             let prepare_tail_module =
                 create_shader("PrepareTailIndirectShader", PREPARE_TAIL_WGSL.to_string());
@@ -2403,9 +2495,23 @@ mod gpu {
                     cache: None,
                 })
             };
+            let make_rail_compute = |label: &str, entry: &str| {
+                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some(label),
+                    layout: None,
+                    module: &rails_module,
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    cache: None,
+                })
+            };
             let reset_alloc_pipeline = make_compute("ResetAllocatorPipeline", "reset_allocator");
             let prepare_frame_pipeline = make_compute("PrepareFramePipeline", "prepare_frame");
             let reclaim_pages_pipeline = make_compute("ReclaimPagesPipeline", "reclaim_pages");
+            let clear_reclaimed_l1_rails_pipeline = make_rail_compute(
+                "ClearReclaimedL1RailsPipeline",
+                "clear_reclaimed_l1_rails",
+            );
             let evict_offscreen_pipeline =
                 make_compute("EvictOffscreenPipeline", "evict_offscreen_sub_pages");
             let prepare_reclaim_sub_indirect_pipeline = make_compute(
@@ -2414,6 +2520,10 @@ mod gpu {
             );
             let reclaim_sub_pages_pipeline =
                 make_compute("ReclaimSubPagesPipeline", "reclaim_sub_pages");
+            let clear_reclaimed_l2_rails_pipeline = make_rail_compute(
+                "ClearReclaimedL2RailsPipeline",
+                "clear_reclaimed_l2_rails",
+            );
             let prepare_caps_pipeline = make_compute("PrepareCapsPipeline", "prepare_caps");
             let classify_pages_pipeline = make_compute("ClassifyPagesPipeline", "classify_pages");
             let alloc_demand_pages_pipeline =
@@ -2429,6 +2539,18 @@ mod gpu {
             let prepare_bake_indirect_pipeline =
                 make_compute("PrepareBakeIndirectPipeline", "prepare_bake_indirect");
             let bake_brick_pipeline = make_compute("BakeBricksPipeline", "bake_bricks");
+            let build_active_sub_pages_pipeline = make_rail_compute(
+                "BuildActiveSubPagesPipeline",
+                "build_active_sub_pages",
+            );
+            let prepare_l2_rails_indirect_pipeline = make_rail_compute(
+                "PrepareL2RailsIndirectPipeline",
+                "prepare_l2_rails_indirect",
+            );
+            let propagate_l1_rails_pipeline =
+                make_rail_compute("PropagateL1RailsPipeline", "propagate_l1_rails");
+            let propagate_l2_rails_pipeline =
+                make_rail_compute("PropagateL2RailsPipeline", "propagate_l2_rails");
 
             let prepass_pipeline =
                 device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -2485,7 +2607,7 @@ mod gpu {
                             binding: 2,
                             visibility: wgpu::ShaderStages::COMPUTE,
                             ty: wgpu::BindingType::Buffer {
-                                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                                ty: wgpu::BufferBindingType::Uniform,
                                 has_dynamic_offset: false,
                                 min_binding_size: None,
                             },
@@ -2495,7 +2617,7 @@ mod gpu {
                             binding: 3,
                             visibility: wgpu::ShaderStages::COMPUTE,
                             ty: wgpu::BindingType::Buffer {
-                                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                                ty: wgpu::BufferBindingType::Uniform,
                                 has_dynamic_offset: false,
                                 min_binding_size: None,
                             },
@@ -2549,6 +2671,26 @@ mod gpu {
                         },
                         wgpu::BindGroupLayoutEntry {
                             binding: 10,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 11,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 12,
                             visibility: wgpu::ShaderStages::COMPUTE,
                             ty: wgpu::BindingType::Buffer {
                                 ty: wgpu::BufferBindingType::Storage { read_only: true },
@@ -3235,7 +3377,171 @@ mod gpu {
                 ],
             });
 
-            let raymarch_bg0 = Self::create_raymarch_bg0(
+            let clear_reclaimed_l1_rails_bg =
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("ClearReclaimedL1RailsBG"),
+                    layout: &clear_reclaimed_l1_rails_pipeline.get_bind_group_layout(0),
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: classify_params_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: reclaim_task_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 14,
+                            resource: l1_rails_a_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 15,
+                            resource: l1_rails_b_buf.as_entire_binding(),
+                        },
+                    ],
+                });
+            let clear_reclaimed_l2_rails_bg =
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("ClearReclaimedL2RailsBG"),
+                    layout: &clear_reclaimed_l2_rails_pipeline.get_bind_group_layout(0),
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 6,
+                            resource: reclaim_sub_queue_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 16,
+                            resource: l2_rails_a_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 17,
+                            resource: l2_rails_b_buf.as_entire_binding(),
+                        },
+                    ],
+                });
+            let build_active_sub_pages_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("BuildActiveSubPagesBG"),
+                layout: &build_active_sub_pages_pipeline.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: sub_page_meta_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: active_sub_list_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 8,
+                        resource: rail_state_buf.as_entire_binding(),
+                    },
+                ],
+            });
+            let prepare_l2_rails_indirect_bg =
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("PrepareL2RailsIndirectBG"),
+                    layout: &prepare_l2_rails_indirect_pipeline.get_bind_group_layout(0),
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 8,
+                            resource: rail_state_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 9,
+                            resource: l2_rails_indirect_buf.as_entire_binding(),
+                        },
+                    ],
+                });
+            let make_prop_l1_bg = |label: &str, l1_in: &wgpu::Buffer, l1_out: &wgpu::Buffer| {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some(label),
+                    layout: &propagate_l1_rails_pipeline.get_bind_group_layout(0),
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: level_meta_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: classify_params_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: page_grid_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 10,
+                            resource: l1_in.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 11,
+                            resource: l1_out.as_entire_binding(),
+                        },
+                    ],
+                })
+            };
+            let propagate_l1_rails_bg_a_to_b =
+                make_prop_l1_bg("PropagateL1RailsAtoB", &l1_rails_a_buf, &l1_rails_b_buf);
+            let propagate_l1_rails_bg_b_to_a =
+                make_prop_l1_bg("PropagateL1RailsBtoA", &l1_rails_b_buf, &l1_rails_a_buf);
+
+            let make_prop_l2_bg = |label: &str,
+                                   l1_fresh: &wgpu::Buffer,
+                                   l2_in: &wgpu::Buffer,
+                                   l2_out: &wgpu::Buffer| {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some(label),
+                    layout: &propagate_l2_rails_pipeline.get_bind_group_layout(0),
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: level_meta_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: page_grid_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: sub_page_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: sub_page_meta_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 7,
+                            resource: active_sub_list_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 10,
+                            resource: l1_fresh.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 12,
+                            resource: l2_in.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 13,
+                            resource: l2_out.as_entire_binding(),
+                        },
+                    ],
+                })
+            };
+            let propagate_l2_rails_bg_a_to_b = make_prop_l2_bg(
+                "PropagateL2RailsAtoB",
+                &l1_rails_b_buf,
+                &l2_rails_a_buf,
+                &l2_rails_b_buf,
+            );
+            let propagate_l2_rails_bg_b_to_a = make_prop_l2_bg(
+                "PropagateL2RailsBtoA",
+                &l1_rails_a_buf,
+                &l2_rails_b_buf,
+                &l2_rails_a_buf,
+            );
+
+            let raymarch_bg0_a = Self::create_raymarch_bg0(
                 &device,
                 &raymarch_bgl0,
                 &frame_buf,
@@ -3245,6 +3551,24 @@ mod gpu {
                 &level_meta_buf,
                 &page_grid_buf,
                 &sub_page_buf,
+                &l1_rails_a_buf,
+                &l2_rails_a_buf,
+                &brick_atlas_view,
+                &brick_sampler,
+                &prepass_view,
+            );
+            let raymarch_bg0_b = Self::create_raymarch_bg0(
+                &device,
+                &raymarch_bgl0,
+                &frame_buf,
+                &star_buf,
+                &planet_buf,
+                &moon_buf,
+                &level_meta_buf,
+                &page_grid_buf,
+                &sub_page_buf,
+                &l1_rails_b_buf,
+                &l2_rails_b_buf,
                 &brick_atlas_view,
                 &brick_sampler,
                 &prepass_view,
@@ -3728,6 +4052,8 @@ mod gpu {
                 queue,
                 width,
                 height,
+                rail_current: 0,
+                rail_iterations: 0,
                 raymarch_ablation_mask: 0,
                 frame_buf,
                 star_buf,
@@ -3738,6 +4064,13 @@ mod gpu {
                 level_meta_buf,
                 page_grid_buf,
                 sub_page_buf,
+                l1_rails_a_buf,
+                l1_rails_b_buf,
+                l2_rails_a_buf,
+                l2_rails_b_buf,
+                active_sub_list_buf,
+                rail_state_buf,
+                l2_rails_indirect_buf,
                 sub_page_free_stack_buf,
                 sub_page_meta_buf,
                 reclaim_sub_queue_buf,
@@ -3777,9 +4110,11 @@ mod gpu {
                 reset_alloc_pipeline,
                 prepare_frame_pipeline,
                 reclaim_pages_pipeline,
+                clear_reclaimed_l1_rails_pipeline,
                 evict_offscreen_pipeline,
                 prepare_reclaim_sub_indirect_pipeline,
                 reclaim_sub_pages_pipeline,
+                clear_reclaimed_l2_rails_pipeline,
                 prepare_caps_pipeline,
                 classify_pages_pipeline,
                 alloc_demand_pages_pipeline,
@@ -3788,6 +4123,10 @@ mod gpu {
                 classify_sub_pages_pipeline,
                 prepare_bake_indirect_pipeline,
                 bake_brick_pipeline,
+                build_active_sub_pages_pipeline,
+                prepare_l2_rails_indirect_pipeline,
+                propagate_l1_rails_pipeline,
+                propagate_l2_rails_pipeline,
                 prepass_pipeline,
                 raymarch_primary_pipeline,
                 prepare_tail_indirect_pipeline,
@@ -3800,9 +4139,11 @@ mod gpu {
                 reset_alloc_bg,
                 prepare_frame_bg,
                 reclaim_pages_bg,
+                clear_reclaimed_l1_rails_bg,
                 evict_offscreen_bg,
                 prepare_reclaim_sub_indirect_bg,
                 reclaim_sub_pages_bg,
+                clear_reclaimed_l2_rails_bg,
                 prepare_caps_bg,
                 classify_pages_bg,
                 alloc_demand_pages_bg,
@@ -3811,8 +4152,15 @@ mod gpu {
                 classify_sub_pages_bg,
                 prepare_bake_indirect_bg,
                 bake_brick_bg,
+                build_active_sub_pages_bg,
+                prepare_l2_rails_indirect_bg,
+                propagate_l1_rails_bg_a_to_b,
+                propagate_l1_rails_bg_b_to_a,
+                propagate_l2_rails_bg_a_to_b,
+                propagate_l2_rails_bg_b_to_a,
                 prepass_bg,
-                raymarch_bg0,
+                raymarch_bg0_a,
+                raymarch_bg0_b,
                 raymarch_march_bg1,
                 raymarch_shade_bg1,
                 prepare_tail_bg,
@@ -3886,6 +4234,8 @@ mod gpu {
             level_meta_buf: &wgpu::Buffer,
             page_grid_buf: &wgpu::Buffer,
             sub_page_buf: &wgpu::Buffer,
+            l1_rails_buf: &wgpu::Buffer,
+            l2_rails_buf: &wgpu::Buffer,
             brick_atlas_view: &wgpu::TextureView,
             brick_sampler: &wgpu::Sampler,
             prepass_view: &wgpu::TextureView,
@@ -3933,6 +4283,14 @@ mod gpu {
                     wgpu::BindGroupEntry {
                         binding: 10,
                         resource: sub_page_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 11,
+                        resource: l1_rails_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 12,
+                        resource: l2_rails_buf.as_entire_binding(),
                     },
                 ],
             })
@@ -4532,7 +4890,7 @@ mod gpu {
             let (pre_t, pre_v) = Self::create_prepass_target(&self.device, w, h);
             self.prepass_tex = pre_t;
             self.prepass_view = pre_v;
-            self.raymarch_bg0 = Self::create_raymarch_bg0(
+            self.raymarch_bg0_a = Self::create_raymarch_bg0(
                 &self.device,
                 &self.raymarch_bgl0,
                 &self.frame_buf,
@@ -4542,6 +4900,24 @@ mod gpu {
                 &self.level_meta_buf,
                 &self.page_grid_buf,
                 &self.sub_page_buf,
+                &self.l1_rails_a_buf,
+                &self.l2_rails_a_buf,
+                &self.brick_atlas_view,
+                &self.brick_sampler,
+                &self.prepass_view,
+            );
+            self.raymarch_bg0_b = Self::create_raymarch_bg0(
+                &self.device,
+                &self.raymarch_bgl0,
+                &self.frame_buf,
+                &self.star_buf,
+                &self.planet_buf,
+                &self.moon_buf,
+                &self.level_meta_buf,
+                &self.page_grid_buf,
+                &self.sub_page_buf,
+                &self.l1_rails_b_buf,
+                &self.l2_rails_b_buf,
                 &self.brick_atlas_view,
                 &self.brick_sampler,
                 &self.prepass_view,
@@ -4613,6 +4989,10 @@ mod gpu {
 
         pub fn set_raymarch_ablation_mask(&mut self, mask: u32) {
             self.raymarch_ablation_mask = mask;
+        }
+
+        pub fn rail_iterations(&self) -> u32 {
+            self.rail_iterations
         }
 
         pub fn take_clipmap_stats(&self) -> Option<[u32; 4]> {
@@ -4821,6 +5201,12 @@ mod gpu {
                     encoder.clear_buffer(&self.page_grid_buf, 0, None);
                     encoder.clear_buffer(&self.sub_page_buf, 0, None);
                     encoder.clear_buffer(&self.demand_buf, 0, None);
+                    encoder.clear_buffer(&self.l1_rails_a_buf, 0, None);
+                    encoder.clear_buffer(&self.l1_rails_b_buf, 0, None);
+                    encoder.clear_buffer(&self.l2_rails_a_buf, 0, None);
+                    encoder.clear_buffer(&self.l2_rails_b_buf, 0, None);
+                    self.rail_current = 0;
+                    self.rail_iterations = 0;
                     let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                         label: Some("ResetAllocatorPass"),
                         timestamp_writes: None,
@@ -4865,6 +5251,9 @@ mod gpu {
                         cpass.set_pipeline(&self.reclaim_pages_pipeline);
                         cpass.set_bind_group(0, &self.reclaim_pages_bg, &[]);
                         cpass.dispatch_workgroups(16, 16, 16 * (reclaim_count as u32));
+                        cpass.set_pipeline(&self.clear_reclaimed_l1_rails_pipeline);
+                        cpass.set_bind_group(0, &self.clear_reclaimed_l1_rails_bg, &[]);
+                        cpass.dispatch_workgroups(16, 16, 16 * (reclaim_count as u32));
                     }
                 }
 
@@ -4897,6 +5286,9 @@ mod gpu {
                         });
                         cpass.set_pipeline(&self.reclaim_sub_pages_pipeline);
                         cpass.set_bind_group(0, &self.reclaim_sub_pages_bg, &[]);
+                        cpass.dispatch_workgroups_indirect(&self.reclaim_sub_indirect_buf, 0);
+                        cpass.set_pipeline(&self.clear_reclaimed_l2_rails_pipeline);
+                        cpass.set_bind_group(0, &self.clear_reclaimed_l2_rails_bg, &[]);
                         cpass.dispatch_workgroups_indirect(&self.reclaim_sub_indirect_buf, 0);
                     }
                 }
@@ -5031,6 +5423,59 @@ mod gpu {
                         cpass.set_bind_group(0, &self.bake_brick_bg, &[]);
                         cpass.dispatch_workgroups_indirect(&self.bake_indirect_buf, 0);
                     }
+
+                    // 3a. 26-Direction Cone-Safe Cell Rail Propagation Pass (every frame on all active cells!)
+                    {
+                        encoder.clear_buffer(&self.rail_state_buf, 0, Some(16));
+                        #[cfg(feature = "debug_vis")]
+                        let rail_ts = if record_ts {
+                            self.debug.timestamps.as_ref().map(|ts| {
+                                wgpu::ComputePassTimestampWrites {
+                                    query_set: &ts.query_set,
+                                    beginning_of_pass_write_index: Some(20),
+                                    end_of_pass_write_index: Some(21),
+                                }
+                            })
+                        } else {
+                            None
+                        };
+                        #[cfg(not(feature = "debug_vis"))]
+                        let rail_ts = None;
+
+                        let l1_prop_bg = if self.rail_current == 0 {
+                            &self.propagate_l1_rails_bg_a_to_b
+                        } else {
+                            &self.propagate_l1_rails_bg_b_to_a
+                        };
+                        let l2_prop_bg = if self.rail_current == 0 {
+                            &self.propagate_l2_rails_bg_a_to_b
+                        } else {
+                            &self.propagate_l2_rails_bg_b_to_a
+                        };
+
+                        let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("PropagateRailsPass"),
+                            timestamp_writes: rail_ts,
+                        });
+                        cpass.set_pipeline(&self.build_active_sub_pages_pipeline);
+                        cpass.set_bind_group(0, &self.build_active_sub_pages_bg, &[]);
+                        cpass.dispatch_workgroups((MAX_SUB_PAGES as u32).div_ceil(64), 1, 1);
+
+                        cpass.set_pipeline(&self.prepare_l2_rails_indirect_pipeline);
+                        cpass.set_bind_group(0, &self.prepare_l2_rails_indirect_bg, &[]);
+                        cpass.dispatch_workgroups(1, 1, 1);
+
+                        cpass.set_pipeline(&self.propagate_l1_rails_pipeline);
+                        cpass.set_bind_group(0, l1_prop_bg, &[]);
+                        cpass.dispatch_workgroups(16, 16, 16 * (active_count as u32));
+
+                        cpass.set_pipeline(&self.propagate_l2_rails_pipeline);
+                        cpass.set_bind_group(0, l2_prop_bg, &[]);
+                        cpass.dispatch_workgroups_indirect(&self.l2_rails_indirect_buf, 0);
+
+                        self.rail_current ^= 1;
+                        self.rail_iterations = self.rail_iterations.saturating_add(1);
+                    }
                 }
 
                 // Clear lock-free demand buffer AFTER compute consumes previous frame's requests
@@ -5150,9 +5595,14 @@ mod gpu {
                 });
                 let gx = self.width.div_ceil(8);
                 let gy = self.height.div_ceil(8);
+                let rm_bg0 = if self.rail_current == 0 {
+                    &self.raymarch_bg0_a
+                } else {
+                    &self.raymarch_bg0_b
+                };
 
                 cpass.set_pipeline(&self.raymarch_primary_pipeline);
-                cpass.set_bind_group(0, &self.raymarch_bg0, &[]);
+                cpass.set_bind_group(0, rm_bg0, &[]);
                 cpass.set_bind_group(1, &self.raymarch_march_bg1, &[]);
                 cpass.dispatch_workgroups(gx, gy, 1);
 
@@ -5161,12 +5611,12 @@ mod gpu {
                 cpass.dispatch_workgroups(1, 1, 1);
 
                 cpass.set_pipeline(&self.raymarch_tail_pipeline);
-                cpass.set_bind_group(0, &self.raymarch_bg0, &[]);
+                cpass.set_bind_group(0, rm_bg0, &[]);
                 cpass.set_bind_group(1, &self.raymarch_march_bg1, &[]);
                 cpass.dispatch_workgroups_indirect(&self.tail_indirect_buf, 0);
 
                 cpass.set_pipeline(&self.raymarch_shade_pipeline);
-                cpass.set_bind_group(0, &self.raymarch_bg0, &[]);
+                cpass.set_bind_group(0, rm_bg0, &[]);
                 cpass.set_bind_group(1, &self.raymarch_shade_bg1, &[]);
                 cpass.dispatch_workgroups(gx, gy, 1);
             }
@@ -5511,6 +5961,11 @@ mod gpu {
                                         } else {
                                             0.0
                                         },
+                                        propagate_rails_ms: if did_classify {
+                                            diff_ms(20, 21)
+                                        } else {
+                                            0.0
+                                        },
                                         raymarch_ms: prepass_ms + diff_ms(8, 9),
                                         subpixel_ms: diff_ms(10, 11),
                                         bloom_h_ms: diff_ms(12, 13),
@@ -5622,6 +6077,7 @@ mod tests {
     #[test]
     fn all_wgsl_shaders_parse_and_validate_strictly() {
         validate_wgsl("bake_brick", &format!("{SDF_WGSL}\n{BAKE_BRICK_WGSL}"));
+        validate_wgsl("rails", RAILS_WGSL);
         validate_wgsl("raymarch", &format!("{SDF_WGSL}\n{RAYMARCH_WGSL}"));
         validate_wgsl("prepare_tail", PREPARE_TAIL_WGSL);
         validate_wgsl("subpixel", &format!("{SDF_WGSL}\n{SUBPIXEL_WGSL}"));

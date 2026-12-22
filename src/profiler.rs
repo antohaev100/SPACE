@@ -51,6 +51,7 @@ pub struct GpuPassTimings {
     pub supported: bool,
     pub update_pointers_ms: f32,
     pub bake_bricks_ms: f32,
+    pub propagate_rails_ms: f32,
     pub raymarch_ms: f32,
     pub subpixel_ms: f32,
     pub bloom_h_ms: f32,
@@ -63,6 +64,7 @@ impl GpuPassTimings {
     pub fn total_ms(&self) -> f32 {
         self.update_pointers_ms
             + self.bake_bricks_ms
+            + self.propagate_rails_ms
             + self.raymarch_ms
             + self.subpixel_ms
             + self.bloom_h_ms
@@ -163,6 +165,10 @@ impl FrameProfiler {
         );
         self.smooth.gpu.bake_bricks_ms =
             ema(self.smooth.gpu.bake_bricks_ms, sample.gpu.bake_bricks_ms);
+        self.smooth.gpu.propagate_rails_ms = ema(
+            self.smooth.gpu.propagate_rails_ms,
+            sample.gpu.propagate_rails_ms,
+        );
         self.smooth.gpu.raymarch_ms = ema(self.smooth.gpu.raymarch_ms, sample.gpu.raymarch_ms);
         self.smooth.gpu.subpixel_ms = ema(self.smooth.gpu.subpixel_ms, sample.gpu.subpixel_ms);
         self.smooth.gpu.bloom_h_ms = ema(self.smooth.gpu.bloom_h_ms, sample.gpu.bloom_h_ms);
@@ -199,9 +205,10 @@ pub enum DemoScenarioId {
     ProcgenMicroGround,
     ProcgenMangrove,
     ProcgenBasalt,
+    RailStaticMangrove,
 }
 
-pub const ALL_SCENARIOS: [DemoScenarioId; 18] = [
+pub const ALL_SCENARIOS: [DemoScenarioId; 19] = [
     DemoScenarioId::SpaceLook,
     DemoScenarioId::PlanetLookAnt,
     DemoScenarioId::PlanetLookSurface,
@@ -220,6 +227,7 @@ pub const ALL_SCENARIOS: [DemoScenarioId; 18] = [
     DemoScenarioId::ProcgenMicroGround,
     DemoScenarioId::ProcgenMangrove,
     DemoScenarioId::ProcgenBasalt,
+    DemoScenarioId::RailStaticMangrove,
 ];
 
 impl DemoScenarioId {
@@ -243,6 +251,7 @@ impl DemoScenarioId {
             Self::ProcgenMicroGround => "16_procgen_micro_ground",
             Self::ProcgenMangrove => "17_procgen_mangrove",
             Self::ProcgenBasalt => "18_procgen_basalt",
+            Self::RailStaticMangrove => "19_rail_static_mangrove",
         }
     }
 
@@ -266,6 +275,7 @@ impl DemoScenarioId {
             Self::ProcgenMicroGround => "16. ProcGen: Micro Ground & Grass",
             Self::ProcgenMangrove => "17. ProcGen: Coastal Mangrove Stand",
             Self::ProcgenBasalt => "18. ProcGen: Columnar Basalt Outcrops",
+            Self::RailStaticMangrove => "19. Static Rail Bench: Mangrove",
         }
     }
 
@@ -289,6 +299,7 @@ impl DemoScenarioId {
             Self::ProcgenMicroGround => 8,
             Self::ProcgenMangrove => 8,
             Self::ProcgenBasalt => 8,
+            Self::RailStaticMangrove => 8,
         }
     }
 
@@ -312,6 +323,7 @@ impl DemoScenarioId {
             Self::ProcgenMicroGround => 40,
             Self::ProcgenMangrove => 40,
             Self::ProcgenBasalt => 40,
+            Self::RailStaticMangrove => 40,
         }
     }
 
@@ -466,6 +478,10 @@ impl DemoScenarioId {
             Self::ProcgenBasalt => {
                 apply_procgen_basalt_pose(system, state, 0, self.warmup_frames(), self.measure_frames());
             }
+            Self::RailStaticMangrove => {
+                // Static standing-still, looking-still heavy coastal mangrove pose (mid-stand overview)
+                apply_procgen_mangrove_pose(system, state, 24, 8, 40);
+            }
         }
         clipmap.reset_all();
     }
@@ -522,7 +538,8 @@ impl DemoScenarioId {
             | Self::ProcgenTreesRocks
             | Self::ProcgenMicroGround
             | Self::ProcgenMangrove
-            | Self::ProcgenBasalt => {}
+            | Self::ProcgenBasalt
+            | Self::RailStaticMangrove => {}
         }
     }
 
@@ -587,6 +604,10 @@ impl DemoScenarioId {
             Self::ProcgenBasalt => {
                 input.clear_keys();
                 apply_procgen_basalt_pose(system, state, tick, self.warmup_frames(), self.measure_frames());
+            }
+            Self::RailStaticMangrove => {
+                // Standing completely still, looking completely still — zero camera movement or rotation.
+                input.clear_keys();
             }
             _ => {
                 self.drive_input(tick, input);
@@ -657,6 +678,8 @@ pub struct ScenarioReport {
     pub gpu_total: MetricSummary,
     pub gpu_update_pointers_avg_ms: f32,
     pub gpu_bake_bricks_avg_ms: f32,
+    #[serde(default)]
+    pub gpu_propagate_rails_avg_ms: f32,
     pub gpu_raymarch_avg_ms: f32,
     pub gpu_subpixel_avg_ms: f32,
     pub gpu_bloom_h_avg_ms: f32,
@@ -1815,6 +1838,7 @@ impl BenchmarkRunner {
         let gpu_ok = self.samples.iter().any(|s| s.gpu.supported);
         let g_ptr = avg(|s| s.gpu.update_pointers_ms);
         let g_bake = avg(|s| s.gpu.bake_bricks_ms);
+        let g_rails = avg(|s| s.gpu.propagate_rails_ms);
         let g_rm = avg(|s| s.gpu.raymarch_ms);
         let g_sp = avg(|s| s.gpu.subpixel_ms);
         let g_bh = avg(|s| s.gpu.bloom_h_ms);
@@ -1825,6 +1849,7 @@ impl BenchmarkRunner {
             let gpu_stages = [
                 ("update_pointers", g_ptr),
                 ("bake_bricks", g_bake),
+                ("propagate_rails", g_rails),
                 ("raymarch", g_rm),
                 ("subpixel", g_sp),
                 ("bloom_h", g_bh),
@@ -1874,6 +1899,7 @@ impl BenchmarkRunner {
             gpu_total,
             gpu_update_pointers_avg_ms: g_ptr,
             gpu_bake_bricks_avg_ms: g_bake,
+            gpu_propagate_rails_avg_ms: g_rails,
             gpu_raymarch_avg_ms: g_rm,
             gpu_subpixel_avg_ms: g_sp,
             gpu_bloom_h_avg_ms: g_bh,
