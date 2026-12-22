@@ -1404,7 +1404,6 @@ fn fs_prepass(in: VsOut) -> @location(0) f32 {
     );
 
     let pixel_angle = frame.pixel_angle_res_time.x;
-    let pixel_angle_q = pixel_angle * 3.2;
     // 2x2 bilinear-footprint lookup in Pass 1 guarantees every full-res pixel is <= 2.83 px from a prepass center
     let cone_slope = pixel_angle * 2.85;
     let occ_lo = frame.occupancy.x;
@@ -1485,13 +1484,14 @@ fn fs_prepass(in: VsOut) -> @location(0) f32 {
         let use_rails = (frame.counts.w & 2048u) == 0u;
         let rail_info = build_rail_ray_info(rd);
         var t = t_enter;
+        var t_prev = t_enter;
         var cost: u32 = 0u;
         var body_hit = false;
         var escaped = false;
 
         for (var iter: u32 = 0u; iter < 200u; iter = iter + 1u) {
             if (cost >= 420u) {
-                best_safe_t = min(best_safe_t, max(0.0, t - max(t * cone_slope * 1.6, 0.25)));
+                best_safe_t = min(best_safe_t, max(0.0, t_prev - max(t * cone_slope * 1.5, 0.25)));
                 body_hit = true;
                 break;
             }
@@ -1502,9 +1502,10 @@ fn fs_prepass(in: VsOut) -> @location(0) f32 {
             let p = rd * t;
             let r_cone = t * cone_slope;
 
-            let target_voxel = max(0.001, t * pixel_angle_q * 0.875);
+            // Match Pass-1 clipmap level selection so prepass hits the exact baked sub-pages & bricks!
+            let target_voxel = max(0.001, t * pixel_angle * 0.875);
             let cheb = max(abs(p.x), max(abs(p.y), abs(p.z)));
-            let min_s = max(target_voxel, cheb * (1.0 / 3200.0));
+            let min_s = max(target_voxel, cheb * (1.0 / 2900.0));
             let min_l = u32(clamp(floor(log2(min_s * 1000.0)), 0.0, 53.0));
 
             var k = next_populated_level(occ_lo, occ_hi, min_l);
@@ -1525,6 +1526,7 @@ fn fs_prepass(in: VsOut) -> @location(0) f32 {
 
                     if (page_val == GPU_PAGE_EMPTY) {
                         var t_cur = t;
+                        var t_cur_prev = t_prev;
                         for (var dda: u32 = 0u; dda < 16u; dda = dda + 1u) {
                             let rel_c = rd * t_cur - lmeta.rel_origin_voxel.xyz;
                             if (any(rel_c < vec3<f32>(0.0)) || any(rel_c >= vec3<f32>(grid_span))) {
@@ -1550,17 +1552,20 @@ fn fs_prepass(in: VsOut) -> @location(0) f32 {
                             } else {
                                 jump_d = cell_exit_distance(local_in_page, rd, p_l);
                             }
+                            t_cur_prev = t_cur;
                             t_cur = t_cur + jump_d + max(s_l * 0.20, 1e-4);
                             cost = cost + 1u;
                             if (t_cur > t_limit || cost >= 420u) {
                                 break;
                             }
                         }
+                        t_prev = t_cur_prev;
                         t = t_cur;
                         handled = true;
                         break;
                     } else if (page_val == GPU_PAGE_SOLID) {
-                        best_safe_t = min(best_safe_t, max(0.0, t - max(r_cone * 1.5, p_l * 0.75)));
+                        // Back off to last verified-empty t_prev (never subtract giant p_l * 0.75!)
+                        best_safe_t = min(best_safe_t, max(0.0, min(t_prev, t) - max(r_cone * 1.5, s_l * 1.5)));
                         body_hit = true;
                         handled = true;
                         break;
@@ -1571,13 +1576,14 @@ fn fs_prepass(in: VsOut) -> @location(0) f32 {
                         let inv_bl = 1.0 / b_l;
                         let cell_pad = max(s_l * 0.05, 1e-4);
                         var t_sp = t;
+                        var t_sp_prev = t_prev;
                         var sp_advanced = false;
 
                         for (var sp_step: u32 = 0u; sp_step < 16u; sp_step = sp_step + 1u) {
                             if (t_sp > t_limit || cost >= 420u) {
                                 break;
                             }
-                            if (sp_step > 0u && (t_sp * pixel_angle_q * 0.875) > s_l * 2.15) {
+                            if (sp_step > 0u && (t_sp * pixel_angle * 0.875) > s_l * 2.15) {
                                 break;
                             }
                             let ip = rd * t_sp - page_min;
@@ -1604,11 +1610,12 @@ fn fs_prepass(in: VsOut) -> @location(0) f32 {
                                 } else {
                                     jump_d = cell_exit_distance(local_in_cell, rd, b_l);
                                 }
+                                t_sp_prev = t_sp;
                                 t_sp = t_sp + jump_d + cell_pad;
                                 cost = cost + 1u;
                                 sp_advanced = true;
                             } else if (cell_val == GPU_CELL_SOLID) {
-                                best_safe_t = min(best_safe_t, max(0.0, t_sp - max(t_sp * cone_slope * 1.5, b_l * 0.75)));
+                                best_safe_t = min(best_safe_t, max(0.0, min(t_sp_prev, t_sp) - max(t_sp * cone_slope * 1.5, s_l * 1.5)));
                                 body_hit = true;
                                 sp_advanced = true;
                                 break;
@@ -1634,6 +1641,7 @@ fn fs_prepass(in: VsOut) -> @location(0) f32 {
                                         body_hit = true;
                                         break;
                                     }
+                                    t_sp_prev = t_b;
                                     let max_cell_step = cell_exit_distance(local_frac * b_l, rd, b_l) + cell_pad;
                                     let raw_step = select(
                                         max((d - rc * 0.75) * 0.85, max(s_l * 0.35, rc * 0.25)),
@@ -1660,6 +1668,7 @@ fn fs_prepass(in: VsOut) -> @location(0) f32 {
                         }
 
                         if (sp_advanced || body_hit) {
+                            t_prev = t_sp_prev;
                             t = t_sp;
                             handled = true;
                             break;
@@ -1675,7 +1684,7 @@ fn fs_prepass(in: VsOut) -> @location(0) f32 {
             if (!handled) {
                 if (in_any_clipmap) {
                     // Inside active clipmaps but unbaked surface cell: stop conservatively so Pass 1 emits demand
-                    best_safe_t = min(best_safe_t, max(0.0, t - max(r_cone * 1.6, target_voxel * 2.0)));
+                    best_safe_t = min(best_safe_t, max(0.0, min(t_prev, t) - max(r_cone * 1.5, target_voxel * 2.0)));
                     body_hit = true;
                     break;
                 } else {

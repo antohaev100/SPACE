@@ -2471,6 +2471,7 @@ fn main() {
 
                 // Freeze rail propagation so every mask is measured cleanly at RL=0.00ms!
                 renderer.set_freeze_rails(true);
+                let mut full_raw_rgba: Option<Vec<u8>> = None;
 
                 for &(cname, mask) in configs {
                     renderer.set_raymarch_ablation_mask(mask);
@@ -2539,6 +2540,35 @@ fn main() {
 
                     if matches!(cname, "full" | "full_no_prepass") {
                         if let Ok(mut rgba) = renderer.capture_frame_rgba8() {
+                            if cname == "full" {
+                                full_raw_rgba = Some(rgba.clone());
+                            } else if let Some(ref base) = full_raw_rgba {
+                                let (mean_d, max_d, heat) =
+                                    compare_images_and_heatmap(&rgba, base, args.width, args.height);
+                                let mut diff_px = 0u32;
+                                for c in rgba.chunks_exact(4).zip(base.chunks_exact(4)) {
+                                    let d = (c.0[0] as i32 - c.1[0] as i32)
+                                        .abs()
+                                        .max((c.0[1] as i32 - c.1[1] as i32).abs())
+                                        .max((c.0[2] as i32 - c.1[2] as i32).abs());
+                                    if d > 2 {
+                                        diff_px += 1;
+                                    }
+                                }
+                                eprintln!(
+                                    "  [Prepass visual check vs no_prepass] mean={:.5} max={:.4} diff_px(>2/255)={} ({:.3}%)",
+                                    mean_d,
+                                    max_d,
+                                    diff_px,
+                                    (diff_px as f32 / (args.width * args.height) as f32) * 100.0,
+                                );
+                                let _ = save_png_rgba8(
+                                    &sc_dir.join("prepass_diff_heatmap.png"),
+                                    args.width,
+                                    args.height,
+                                    &heat,
+                                );
+                            }
                             let banner = format!(
                                 "{} | {:.1}FPS | P1:{:.2} T2:{:.2} SH:{:.2} PRE:{:.2}",
                                 cname, avg_fps, prim_ms, tail_ms, shade_ms, pre_ms
