@@ -1884,6 +1884,10 @@ mod gpu {
         gbuf_buf: wgpu::Buffer,
         #[allow(dead_code)]
         brick_bake_frame_buf: wgpu::Buffer,
+        #[allow(dead_code)]
+        brick_mat_buf: wgpu::Buffer,
+        #[allow(dead_code)]
+        use_r8_atlas: bool,
         stats_readback_buf: Arc<wgpu::Buffer>,
         stats_in_flight: Arc<AtomicBool>,
         stats_result: Arc<Mutex<Option<[u32; 4]>>>,
@@ -2032,13 +2036,23 @@ mod gpu {
                 .map_err(|e| format!("WebGPU adapter unavailable in this browser: {e:?}"))?;
 
             #[cfg(feature = "debug_vis")]
-            let req_features = if adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+            let mut req_features = if adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
                 wgpu::Features::TIMESTAMP_QUERY
             } else {
                 wgpu::Features::empty()
             };
             #[cfg(not(feature = "debug_vis"))]
-            let req_features = wgpu::Features::empty();
+            let mut req_features = wgpu::Features::empty();
+            let use_r8_atlas = adapter
+                .features()
+                .contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
+                && adapter
+                    .get_texture_format_features(wgpu::TextureFormat::R8Snorm)
+                    .allowed_usages
+                    .contains(wgpu::TextureUsages::STORAGE_BINDING);
+            if use_r8_atlas {
+                req_features |= wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES;
+            }
 
             let adapter_limits = adapter.limits();
             let mut required_limits =
@@ -2089,7 +2103,7 @@ mod gpu {
             };
             surface.configure(&device, &config);
 
-            Self::init_common(device, queue, format, req_features, width, height, surface, config)
+            Self::init_common(device, queue, format, req_features, use_r8_atlas, width, height, surface, config)
         }
 
         #[cfg(not(target_arch = "wasm32"))]
@@ -2117,13 +2131,23 @@ mod gpu {
             };
 
             #[cfg(feature = "debug_vis")]
-            let req_features = if adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+            let mut req_features = if adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
                 wgpu::Features::TIMESTAMP_QUERY
             } else {
                 wgpu::Features::empty()
             };
             #[cfg(not(feature = "debug_vis"))]
-            let req_features = wgpu::Features::empty();
+            let mut req_features = wgpu::Features::empty();
+            let use_r8_atlas = adapter
+                .features()
+                .contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
+                && adapter
+                    .get_texture_format_features(wgpu::TextureFormat::R8Snorm)
+                    .allowed_usages
+                    .contains(wgpu::TextureUsages::STORAGE_BINDING);
+            if use_r8_atlas {
+                req_features |= wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES;
+            }
 
             let adapter_limits = adapter.limits();
             let mut required_limits =
@@ -2179,6 +2203,7 @@ mod gpu {
                 queue,
                 format,
                 req_features,
+                use_r8_atlas,
                 width,
                 height,
                 headless_tex,
@@ -2196,6 +2221,7 @@ mod gpu {
             queue: wgpu::Queue,
             format: wgpu::TextureFormat,
             #[allow(unused_variables)] req_features: wgpu::Features,
+            use_r8_atlas: bool,
             width: u32,
             height: u32,
             #[cfg(target_arch = "wasm32")] surface: wgpu::Surface<'static>,
@@ -2433,6 +2459,13 @@ mod gpu {
                 usage: wgpu::BufferUsages::STORAGE,
                 mapped_at_creation: false,
             });
+            // Packed 1 byte/brick dominant material_id for GI & shadow translucency (~0.94 MiB)
+            let brick_mat_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("BrickDominantMatId"),
+                size: ((ATLAS_MAX_BRICKS as usize).div_ceil(4) * std::mem::size_of::<u32>()) as u64,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            });
             let stats_readback_buf = Arc::new(device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("ClipmapStatsReadback"),
                 size: STATS_READBACK_BYTES,
@@ -2440,7 +2473,8 @@ mod gpu {
                 mapped_at_creation: false,
             }));
 
-            // 256 x 256 x 1024 rgba8snorm 3D Brick Atlas (131,072 bricks = 256 MB VRAM, direct textureStore)
+            // 512 x 512 x 1920 3D Brick Atlas (983,040 bricks):
+            // R8Snorm = 480 MiB VRAM (4x texture cache density!), Rgba8Snorm fallback = 1,920 MiB
             #[cfg(feature = "debug_vis")]
             let atlas_usage = wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::STORAGE_BINDING
@@ -2448,6 +2482,22 @@ mod gpu {
             #[cfg(not(feature = "debug_vis"))]
             let atlas_usage =
                 wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING;
+
+            let atlas_format = if use_r8_atlas {
+                wgpu::TextureFormat::R8Snorm
+            } else {
+                wgpu::TextureFormat::Rgba8Snorm
+            };
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let bpt: u64 = if use_r8_atlas { 1 } else { 4 };
+                let mib = ((ATLAS_TEXEL_DIM as u64)
+                    * (ATLAS_TEXEL_DIM as u64)
+                    * (ATLAS_TEXEL_DIM_Z as u64)
+                    * bpt) as f64
+                    / (1024.0 * 1024.0);
+                eprintln!("[Atlas] format={atlas_format:?} ({mib:.1} MiB) + brick_mat_buf=0.94 MiB");
+            }
 
             let brick_atlas_tex = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("BrickAtlas3D"),
@@ -2459,7 +2509,7 @@ mod gpu {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D3,
-                format: wgpu::TextureFormat::Rgba8Snorm,
+                format: atlas_format,
                 usage: atlas_usage,
                 view_formats: &[],
                 texture_binding_view_dimension: None,
@@ -2525,7 +2575,15 @@ mod gpu {
                     })
                 }
             };
-            let bake_src = format!("{SDF_WGSL}\n{BAKE_BRICK_WGSL}");
+            let bake_src_body = if use_r8_atlas {
+                BAKE_BRICK_WGSL.replace(
+                    "texture_storage_3d<rgba8snorm, write>",
+                    "texture_storage_3d<r8snorm, write>",
+                )
+            } else {
+                BAKE_BRICK_WGSL.to_string()
+            };
+            let bake_src = format!("{SDF_WGSL}\n{bake_src_body}");
             let raymarch_src = format!("{SDF_WGSL}\n{RAYMARCH_WGSL}");
             let subpixel_src = format!("{SDF_WGSL}\n{SUBPIXEL_WGSL}");
 
@@ -2831,6 +2889,16 @@ mod gpu {
                         },
                         wgpu::BindGroupLayoutEntry {
                             binding: 5,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 6,
                             visibility: wgpu::ShaderStages::COMPUTE,
                             ty: wgpu::BindingType::Buffer {
                                 ty: wgpu::BufferBindingType::Storage { read_only: true },
@@ -3431,6 +3499,10 @@ mod gpu {
                         binding: 12,
                         resource: brick_bake_frame_buf.as_entire_binding(),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 21,
+                        resource: brick_mat_buf.as_entire_binding(),
+                    },
                 ],
             });
 
@@ -3699,6 +3771,7 @@ mod gpu {
                 &gbuf_buf,
                 &hdr_view,
                 &material_buf,
+                &brick_mat_buf,
             );
             let prepare_tail_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("PrepareTailIndirectBG"),
@@ -4221,6 +4294,8 @@ mod gpu {
                 tail_indirect_buf,
                 gbuf_buf,
                 brick_bake_frame_buf,
+                brick_mat_buf,
+                use_r8_atlas,
                 stats_readback_buf,
                 stats_in_flight: Arc::new(AtomicBool::new(false)),
                 stats_result: Arc::new(Mutex::new(None)),
@@ -4475,6 +4550,7 @@ mod gpu {
             gbuf_buf: &wgpu::Buffer,
             hdr_view: &wgpu::TextureView,
             material_buf: &wgpu::Buffer,
+            brick_mat_buf: &wgpu::Buffer,
         ) -> wgpu::BindGroup {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("RaymarchShadeBG1"),
@@ -4491,6 +4567,10 @@ mod gpu {
                     wgpu::BindGroupEntry {
                         binding: 5,
                         resource: material_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: brick_mat_buf.as_entire_binding(),
                     },
                 ],
             })
@@ -5088,6 +5168,7 @@ mod gpu {
                 &self.gbuf_buf,
                 &self.hdr_view,
                 &self.material_buf,
+                &self.brick_mat_buf,
             );
 
             let (bh, bv, comp) = Self::create_post_bind_groups(
@@ -6186,7 +6267,9 @@ mod gpu {
                             buffer: &self.debug.atlas_slice_readback_buf,
                             layout: wgpu::TexelCopyBufferLayout {
                                 offset: 0,
-                                bytes_per_row: Some(ATLAS_TEXEL_DIM * 4),
+                                bytes_per_row: Some(
+                                    ATLAS_TEXEL_DIM * if self.use_r8_atlas { 1 } else { 4 },
+                                ),
                                 rows_per_image: Some(ATLAS_TEXEL_DIM),
                             },
                         },
@@ -6385,11 +6468,14 @@ mod gpu {
                 let slot = Arc::clone(&self.debug.slice_result);
                 let slice = buf.slice(..);
                 let buf_cb = Arc::clone(&buf);
+                let bpt: usize = if self.use_r8_atlas { 1 } else { 4 };
+                let slice_bytes = (ATLAS_TEXEL_DIM as usize) * (ATLAS_TEXEL_DIM as usize) * bpt;
                 slice.map_async(wgpu::MapMode::Read, move |res| {
                     if res.is_ok() {
                         if let Ok(mapped) = buf_cb.slice(..).get_mapped_range() {
+                            let valid = &mapped[..slice_bytes.min(mapped.len())];
                             let signed: Vec<i8> =
-                                mapped.chunks_exact(4).map(|px| px[0] as i8).collect();
+                                valid.chunks_exact(bpt).map(|px| px[0] as i8).collect();
                             if let Ok(mut guard) = slot.lock() {
                                 *guard = Some(signed);
                             }

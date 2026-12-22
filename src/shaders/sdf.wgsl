@@ -1837,6 +1837,57 @@ fn evaluate_single_body_sdf_and_mat_brick(body: BodyGpu, p: vec3<f32>, voxel_spa
     return vec2<f32>(d, f32(mat_id));
 }
 
+/// Evaluates the exact procedural MaterialPbr palette ID (0..63) at a surface point `p`
+/// without any signed-distance band gate (used once per hit pixel in shade & once per brick during bake).
+fn evaluate_surface_mat_id(body: BodyGpu, p: vec3<f32>, voxel_spacing: f32) -> u32 {
+    let cam_dist = body.ridge_dist.w;
+    var sph_delta: f32 = 0.0;
+    var d_sphere: f32;
+    if (cam_dist < 1.5e9) {
+        sph_delta = precise_sphere_delta(body, p);
+        d_sphere = body.radial_up_shell.w + sph_delta;
+    } else {
+        d_sphere = length(p - body.rel_pos_radius.xyz) - body.rel_pos_radius.w;
+    }
+    let max_h = body.cam_frac_1m.w;
+    let ocean_lvl = body.ocean_params.x;
+    let ocean_frac = body.ocean_params.y;
+    let wetness = body.ocean_params.z;
+    let has_ocean = wetness > 0.15 && ocean_frac > 0.02;
+
+    if (body.meta_u32.w == 5u) {
+        return classify_brick_material_id(body, p, 0.0, 0.0, false, voxel_spacing);
+    }
+
+    if (abs(d_sphere) >= max_h * 1.05 + 16.0 || max_h <= 0.0) {
+        if (max_h > 0.0) {
+            let r_up = body_radial_up(body, p);
+            let p_surf = body.rel_pos_radius.xyz + r_up * body.rel_pos_radius.w;
+            let macro_res = eval_macro_layers_gpu(body, p_surf, voxel_spacing);
+            let terrain_elev = clamp(macro_res.x, -max_h, max_h);
+            let is_ocean = has_ocean && (terrain_elev <= ocean_lvl + 1e-4);
+            return classify_brick_material_id(body, p_surf, terrain_elev, 0.0, is_ocean, voxel_spacing);
+        }
+        return 0u;
+    }
+
+    let d_land = evaluate_single_body_land_only(body, p, d_sphere, sph_delta, voxel_spacing);
+    let terrain_elev = d_sphere - d_land;
+    let d_terrain = select(d_land, min(d_land, d_sphere - ocean_lvl), has_ocean);
+    let pr = evaluate_body_props_ex(body, p, d_sphere, d_terrain, voxel_spacing, true);
+    let d = pr.x;
+    var prop_id = pr.y;
+    var is_ocean = false;
+    if (has_ocean) {
+        let d_ocean = d_sphere - ocean_lvl;
+        if (d_ocean <= d + 1e-4 && terrain_elev <= ocean_lvl + 1e-4 && prop_id < 0.5) {
+            is_ocean = true;
+            prop_id = 0.0;
+        }
+    }
+    return classify_brick_material_id(body, p, terrain_elev, prop_id, is_ocean, voxel_spacing);
+}
+
 fn evaluate_single_body_sdf(body: BodyGpu, p: vec3<f32>, voxel_spacing: f32) -> f32 {
     let cam_dist = body.ridge_dist.w;
     var sph_delta: f32 = 0.0;

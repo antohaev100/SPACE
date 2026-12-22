@@ -72,6 +72,7 @@ struct ClassifyParamsGpu {
 @group(0) @binding(18) var<storage, read_write> demand_buf: array<atomic<u32>>;
 @group(0) @binding(19) var<storage, read_write> reclaim_sub_indirect: array<u32>;
 @group(0) @binding(20) var<storage, read_write> classify_sub_indirect: array<u32>;
+@group(0) @binding(21) var<storage, read_write> brick_mat_id: array<atomic<u32>>;
 
 const PROACTIVE_PAGE_FLAG: u32 = 0x80000000u;
 
@@ -785,8 +786,14 @@ fn prepare_bake_indirect() {
     bake_indirect[3] = 0u;
 }
 
-/// Evaluates the procedural SDF + material_id across an 8x8x8 brick at seam-free i/7.0 boundary points
-/// and writes directly into the 256x256x1024 rgba8snorm 3D brick atlas via textureStore.
+var<workgroup> wg_best_abs_d: array<f32, 64>;
+var<workgroup> wg_best_pos: array<vec3<f32>, 64>;
+var<workgroup> wg_best_body_kind: array<u32, 64>;
+var<workgroup> wg_best_body_idx: array<u32, 64>;
+
+/// Evaluates the procedural SDF across an 8x8x8 brick at seam-free i/7.0 boundary points
+/// and writes directly into the 1-channel r8snorm (or fallback rgba8snorm) 3D brick atlas via textureStore.
+/// Also computes one dominant 8-bit surface material_id per brick for secondary GI / shadow translucency.
 @compute @workgroup_size(1, 8, 8)
 fn bake_bricks(
     @builtin(workgroup_id) wg_id: vec3<u32>,
@@ -795,9 +802,7 @@ fn bake_bricks(
     let job_idx = wg_id.x;
     let job = brick_jobs[job_idx];
     let brick_idx = job.job_meta.x;
-    if (brick_idx >= ATLAS_MAX_BRICKS) {
-        return;
-    }
+    let valid_brick = brick_idx < ATLAS_MAX_BRICKS;
 
     let cell_min = job.rel_min_voxel.xyz;
     let voxel_spacing = job.rel_min_voxel.w;
@@ -811,52 +816,107 @@ fn bake_bricks(
 
     let y = lid.y;
     let z = lid.z;
+    let tid = z * 8u + y;
 
-    if (y == 0u && z == 0u) {
-        brick_bake_frame[brick_idx] = classify_params.frame_index;
-    }
+    var local_best_abs: f32 = 1e30;
+    var local_best_p: vec3<f32> = cell_min + vec3<f32>(0.5 * brick_size);
+    var local_best_kind: u32 = body_kind;
+    var local_best_idx: u32 = body_idx;
 
-    let bx = brick_idx & 63u;
-    let by = (brick_idx >> 6u) & 63u;
-    let bz = brick_idx >> 12u;
-    let atlas_origin = vec3<u32>(bx * 8u, by * 8u, bz * 8u);
-
-    for (var x: u32 = 0u; x < 8u; x = x + 1u) {
-        let p = cell_min + vec3<f32>(f32(x), f32(y), f32(z)) * step_7;
-        var d: f32 = norm_range;
-        var mat_id: f32 = 0.0;
-
-        if (body_kind == 1u && body_idx < frame.counts.y) {
-            let res = evaluate_single_body_sdf_and_mat_brick(planets[body_idx], p, voxel_spacing);
-            d = res.x;
-            mat_id = res.y;
-        } else if (body_kind == 2u && body_idx < frame.counts.z) {
-            let res = evaluate_single_body_sdf_and_mat_brick(moons[body_idx], p, voxel_spacing);
-            d = res.x;
-            mat_id = res.y;
-        } else {
-            for (var i: u32 = 0u; i < frame.counts.y; i = i + 1u) {
-                let res = evaluate_single_body_sdf_and_mat_brick(planets[i], p, voxel_spacing);
-                if (res.x < d) {
-                    d = res.x;
-                    mat_id = res.y;
-                }
-            }
-            for (var i: u32 = 0u; i < frame.counts.z; i = i + 1u) {
-                let res = evaluate_single_body_sdf_and_mat_brick(moons[i], p, voxel_spacing);
-                if (res.x < d) {
-                    d = res.x;
-                    mat_id = res.y;
-                }
-            }
+    if (valid_brick) {
+        if (tid == 0u) {
+            brick_bake_frame[brick_idx] = classify_params.frame_index;
         }
 
-        let d_norm = clamp(d * inv_norm, -1.0, 1.0);
-        let mat_g = clamp(mat_id, 0.0, 127.0) * (1.0 / 127.0);
-        textureStore(
-            brick_atlas_storage,
-            atlas_origin + vec3<u32>(x, y, z),
-            vec4<f32>(d_norm, mat_g, 0.0, 1.0),
-        );
+        let bx = brick_idx & 63u;
+        let by = (brick_idx >> 6u) & 63u;
+        let bz = brick_idx >> 12u;
+        let atlas_origin = vec3<u32>(bx * 8u, by * 8u, bz * 8u);
+
+        for (var x: u32 = 0u; x < 8u; x = x + 1u) {
+            let p = cell_min + vec3<f32>(f32(x), f32(y), f32(z)) * step_7;
+            var d: f32 = norm_range;
+            var hit_kind: u32 = body_kind;
+            var hit_idx: u32 = body_idx;
+
+            if (body_kind == 1u && body_idx < frame.counts.y) {
+                d = evaluate_single_body_sdf_brick(planets[body_idx], p, voxel_spacing);
+            } else if (body_kind == 2u && body_idx < frame.counts.z) {
+                d = evaluate_single_body_sdf_brick(moons[body_idx], p, voxel_spacing);
+            } else {
+                for (var i: u32 = 0u; i < frame.counts.y; i = i + 1u) {
+                    let di = evaluate_single_body_sdf_brick(planets[i], p, voxel_spacing);
+                    if (di < d) {
+                        d = di;
+                        hit_kind = 1u;
+                        hit_idx = i;
+                    }
+                }
+                for (var i: u32 = 0u; i < frame.counts.z; i = i + 1u) {
+                    let di = evaluate_single_body_sdf_brick(moons[i], p, voxel_spacing);
+                    if (di < d) {
+                        d = di;
+                        hit_kind = 2u;
+                        hit_idx = i;
+                    }
+                }
+            }
+
+            let ad = abs(d);
+            if (ad < local_best_abs) {
+                local_best_abs = ad;
+                local_best_p = p;
+                local_best_kind = hit_kind;
+                local_best_idx = hit_idx;
+            }
+
+            let d_norm = clamp(d * inv_norm, -1.0, 1.0);
+            textureStore(
+                brick_atlas_storage,
+                atlas_origin + vec3<u32>(x, y, z),
+                vec4<f32>(d_norm, 0.0, 0.0, 1.0),
+            );
+        }
+    }
+
+    wg_best_abs_d[tid] = local_best_abs;
+    wg_best_pos[tid] = local_best_p;
+    wg_best_body_kind[tid] = local_best_kind;
+    wg_best_body_idx[tid] = local_best_idx;
+    workgroupBarrier();
+
+    if (tid == 0u && valid_brick) {
+        var best_abs: f32 = wg_best_abs_d[0];
+        var best_lane: u32 = 0u;
+        for (var i: u32 = 1u; i < 64u; i = i + 1u) {
+            let v = wg_best_abs_d[i];
+            if (v < best_abs) {
+                best_abs = v;
+                best_lane = i;
+            }
+        }
+        let bp = wg_best_pos[best_lane];
+        let bk = wg_best_body_kind[best_lane];
+        let bi = wg_best_body_idx[best_lane];
+        var dom_mat: u32 = 0u;
+        if (bk == 1u && bi < frame.counts.y) {
+            dom_mat = evaluate_surface_mat_id(planets[bi], bp, voxel_spacing);
+        } else if (bk == 2u && bi < frame.counts.z) {
+            dom_mat = evaluate_surface_mat_id(moons[bi], bp, voxel_spacing);
+        }
+
+        let word_idx = brick_idx >> 2u;
+        let shift = (brick_idx & 3u) * 8u;
+        let clear_mask = ~(0xFFu << shift);
+        let mat_byte = (dom_mat & 0xFFu) << shift;
+        var cur = atomicLoad(&brick_mat_id[word_idx]);
+        for (var attempt: u32 = 0u; attempt < 16u; attempt = attempt + 1u) {
+            let next = (cur & clear_mask) | mat_byte;
+            let res = atomicCompareExchangeWeak(&brick_mat_id[word_idx], cur, next);
+            if (res.exchanged) {
+                break;
+            }
+            cur = res.old_value;
+        }
     }
 }

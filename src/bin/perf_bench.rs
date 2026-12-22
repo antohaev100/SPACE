@@ -41,6 +41,7 @@ enum RunMode {
     DebugOnly,
     Full,
     Ablate,
+    Light,
     Timeline,
 }
 
@@ -183,6 +184,7 @@ fn parse_args() -> Result<CliArgs, String> {
                     "debug" | "debug-only" => RunMode::DebugOnly,
                     "full" => RunMode::Full,
                     "ablate" | "ablation" => RunMode::Ablate,
+                    "light" => RunMode::Light,
                     "timeline" => RunMode::Timeline,
                     other => return Err(format!("Unknown --mode '{other}'")),
                 };
@@ -2293,7 +2295,7 @@ fn main() {
         return;
     }
 
-    if args.mode == RunMode::Ablate {
+    if matches!(args.mode, RunMode::Ablate | RunMode::Light) {
         #[derive(Serialize)]
         struct AblationPassResult {
             name: String,
@@ -2390,14 +2392,18 @@ fn main() {
             ("full_no_rails", 2048),
         ];
 
+        let configs_light: &[(&str, u32)] = &[("full", 0)];
+
         let viewport_width = ((args.width as f64) / (args.scale as f64)).round() as u32;
         let fixed_dt = 1.0 / 60.0;
         let mut results: Vec<AblationScenarioResult> = Vec::new();
         let mut unified_scenarios: Vec<UnifiedScenarioReport> = Vec::new();
 
         for &sc in &args.scenarios {
-            eprintln!("=== Ablation profiling: {} ===", sc.slug());
-            let configs = if sc == DemoScenarioId::RailStaticMangrove {
+            eprintln!("=== {} profiling: {} ===", if args.mode == RunMode::Light { "Light" } else { "Ablation" }, sc.slug());
+            let configs = if args.mode == RunMode::Light {
+                configs_light
+            } else if sc == DemoScenarioId::RailStaticMangrove {
                 configs_rail_diag
             } else {
                 configs_default
@@ -2421,6 +2427,8 @@ fn main() {
 
                 sc.setup(&mut state, &mut system, &mut clipmap);
                 let mut zero_rail_streak = 0u32;
+                let mut warmup_bake_ms = 0.0f64;
+                let mut warmup_rails_ms = 0.0f64;
                 for wf in 0..260u32 {
                     debug_state.frame_index = debug_state.frame_index.wrapping_add(1);
                     let update = clipmap.update_with_forced_level(
@@ -2444,6 +2452,8 @@ fn main() {
                     sim_time_sec += fixed_dt as f32;
                     if let Some(gpu_t) = renderer.take_gpu_timings() {
                         last_gpu = gpu_t;
+                        warmup_bake_ms += gpu_t.bake_bricks_ms as f64;
+                        warmup_rails_ms += gpu_t.propagate_rails_ms as f64;
                     }
                     if let Some([free_top, _job_cnt, tot_baked, tot_freed]) =
                         renderer.take_clipmap_stats()
@@ -2457,10 +2467,12 @@ fn main() {
                         zero_rail_streak += 1;
                         if zero_rail_streak >= 4 {
                             eprintln!(
-                                "  [Steady-state converged at warmup frame {} | atlas={} | rail_iters={}]",
+                                "  [Steady-state converged at warmup frame {} | atlas={} | rail_iters={} | warmup_bake={:.1}ms | warmup_rails={:.1}ms]",
                                 wf + 1,
                                 clipmap.used_bricks(),
-                                renderer.rail_iterations()
+                                renderer.rail_iterations(),
+                                warmup_bake_ms,
+                                warmup_rails_ms,
                             );
                             break;
                         }
@@ -2602,10 +2614,11 @@ fn main() {
                 }
 
                 // Single-frame exact Pass-1 atomic work counters (gated on bit 16384u)
-                let counter_probes: &[(&str, u32)] = &[
-                    ("full", 16384),
-                    ("full_no_prepass", 256 | 16384),
-                ];
+                let counter_probes: &[(&str, u32)] = if args.mode == RunMode::Light {
+                    &[("full", 16384)]
+                } else {
+                    &[("full", 16384), ("full_no_prepass", 256 | 16384)]
+                };
                 let total_pixels = args.width * args.height;
                 let px_f = total_pixels as f32;
                 eprintln!("  --- Pass-1 Per-Pixel Work Counters ({} px) ---", total_pixels);

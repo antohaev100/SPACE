@@ -23,13 +23,14 @@ struct TailRayState {
     min_hit: vec4<u32>,   // x=bitcast<u32>(min_t), y=bitcast<u32>(min_eps), z=min_brick_idx, w=packed min_local_frac
 };
 
-// Group 1 bindings: march pipelines bind (0,1,2,3) [total 8 storage bufs]; shade binds (0,4,5) [total 6 storage bufs].
+// Group 1 bindings: march pipelines bind (0,1,2,3) [total 8 storage bufs]; shade binds (0,4,5,6) [total 7 storage bufs].
 @group(1) @binding(0) var<storage, read_write> gbuf: array<vec4<u32>>;
 @group(1) @binding(1) var<storage, read_write> tail_queue: array<TailRayState>;
 @group(1) @binding(2) var<storage, read_write> tail_state: array<atomic<u32>>;
 @group(1) @binding(3) var<storage, read_write> demand_buf: array<atomic<u32>>;
 @group(1) @binding(4) var hdr_out: texture_storage_2d<rgba16float, write>;
 @group(1) @binding(5) var<storage, read> materials: array<MaterialPbr>;
+@group(1) @binding(6) var<storage, read> brick_mat_id: array<u32>;
 
 fn pack_local_frac(v: vec3<f32>) -> u32 {
     let q = vec3<u32>(clamp(v, vec3<f32>(0.0), vec3<f32>(1.0)) * 1023.0 + 0.5);
@@ -113,15 +114,11 @@ fn sample_brick_sdf(brick_idx: u32, local_frac: vec3<f32>, voxel_spacing: f32) -
     return d_norm * (BRICK_NORM_RANGE_FACTOR * voxel_spacing);
 }
 
-/// Lossless nearest-texel read of the hard baked material ID stored in brick atlas `.g` channel.
-fn sample_brick_mat_id(brick_idx: u32, local_frac: vec3<f32>) -> u32 {
-    let bx = brick_idx & 63u;
-    let by = (brick_idx >> 6u) & 63u;
-    let bz = brick_idx >> 12u;
-    let local_i = vec3<u32>(clamp(floor(local_frac * 7.0 + 0.5), vec3<f32>(0.0), vec3<f32>(7.0)));
-    let coord = vec3<i32>(vec3<u32>(bx * 8u, by * 8u, bz * 8u) + local_i);
-    let g = textureLoad(brick_atlas, coord, 0).g;
-    return min(u32(floor(max(g, 0.0) * 127.0 + 0.5)), MATERIALS_PER_BODY - 1u);
+/// Reads the packed 8-bit dominant material ID for a brick (1 byte/brick, ~0.94 MiB total).
+fn sample_brick_mat_id(brick_idx: u32) -> u32 {
+    let word = brick_mat_id[brick_idx >> 2u];
+    let shift = (brick_idx & 3u) * 8u;
+    return min((word >> shift) & 0xFFu, MATERIALS_PER_BODY - 1u);
 }
 
 struct BrickSampleHit {
@@ -238,36 +235,32 @@ fn emit_brick_demand(sub_idx: u32, cell_idx: u32) {
     }
 }
 
-/// Looks up the baked material ID (0..63) for a clipmap brick hit (zero wrong-cell wrapping on boundary hits).
+/// Looks up the dominant baked material ID (0..63) for a clipmap brick hit.
 fn fetch_baked_mat_id(
     p: vec3<f32>,
     brick_idx: u32,
     level: u32,
-    hit_local_frac: vec3<f32>,
 ) -> u32 {
     var use_brick = brick_idx;
-    var local_frac = clamp(hit_local_frac, vec3<f32>(0.0), vec3<f32>(1.0));
     if (level < CLIPMAP_LEVELS) {
         let lu = lookup_sparse_brick(level, p);
         if (lu.found) {
             use_brick = lu.brick_idx;
-            local_frac = lu.local_frac;
         }
     }
-    return sample_brick_mat_id(use_brick, local_frac);
+    return sample_brick_mat_id(use_brick);
 }
 
-/// Looks up the baked MaterialPbr for a clipmap brick hit.
+/// Looks up the dominant baked MaterialPbr for a clipmap brick hit.
 fn fetch_baked_material(
     kind: u32,
     idx: u32,
     p: vec3<f32>,
     brick_idx: u32,
     level: u32,
-    hit_local_frac: vec3<f32>,
 ) -> MaterialPbr {
     let base = body_material_base(kind, idx);
-    let mat_id = fetch_baked_mat_id(p, brick_idx, level, hit_local_frac);
+    let mat_id = fetch_baked_mat_id(p, brick_idx, level);
     return materials[base + mat_id];
 }
 
@@ -597,7 +590,7 @@ fn trace_clipmap_secondary(
                             let d = sample_brick_sdf(brick_idx, local_frac, s_l);
                             let hit_eps = select(max(s_l * 0.22, start_voxel * 0.35), s_l * 0.12, fast_gi);
                             if (t_b >= min_safe_t && d <= hit_eps) {
-                                let mat_id = sample_brick_mat_id(brick_idx, local_frac);
+                                let mat_id = sample_brick_mat_id(brick_idx);
                                 var hit_n = safe_normalize_or(pb - body_center, -dir);
                                 if (!fast_gi) {
                                     hit_n = estimate_brick_normal_fast(brick_idx, local_frac, s_l, hit_n);
@@ -825,7 +818,7 @@ fn trace_shadow(
                             let d = sample_brick_sdf(brick_idx, local_frac, s_l);
                             if (t_b >= min_safe_t) {
                                 if (d < -s_l * 0.06) {
-                                    let mat_id = sample_brick_mat_id(brick_idx, local_frac);
+                                    let mat_id = sample_brick_mat_id(brick_idx);
                                     let opac = materials[palette_base + mat_id].rough_spec_opac_aniso.z;
                                     if (opac >= 0.94) {
                                         return mix(1.0, 0.04, shadow_fade) * ring_trans;
@@ -2448,7 +2441,8 @@ fn shade_ray_result(
         var hit_mat_id: u32 = 255u;
         if ((ablation & 8u) == 0u) {
             if (hit_brick_idx < ATLAS_MAX_BRICKS && hit_level < CLIPMAP_LEVELS) {
-                hit_mat_id = fetch_baked_mat_id(hit_p, hit_brick_idx, hit_level, hit_local_frac);
+                let mat_s = level_metas[hit_level].rel_origin_voxel.w;
+                hit_mat_id = min(evaluate_surface_mat_id(body, hit_p, mat_s), MATERIALS_PER_BODY - 1u);
                 pbr = materials[body_material_base(target_kind, target_idx) + hit_mat_id];
             } else {
                 pbr = material_from_surface_mat(evaluate_body_material(body, hit_p, normal, hit_voxel, t_hit));
