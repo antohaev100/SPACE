@@ -2368,7 +2368,7 @@ fn main() {
                 let mut sim_time_sec = 0.0f32;
                 let mut last_gpu = GpuPassTimings::default();
 
-                sc.setup_pose(&mut state, &mut system, &mut clipmap);
+                sc.setup(&mut state, &mut system, &mut clipmap);
                 let mut zero_rail_streak = 0u32;
                 for wf in 0..340u32 {
                     debug_state.frame_index = debug_state.frame_index.wrapping_add(1);
