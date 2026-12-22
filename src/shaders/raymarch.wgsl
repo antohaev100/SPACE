@@ -2917,7 +2917,8 @@ fn cs_raymarch_primary(
     let occ_hi = frame.occupancy.y;
     let ablation = frame.counts.w;
     let cost_cap = select(720u, 240u, (ablation & 128u) != 0u);
-    let fast_cap = min(FAST_PASS_COST_CAP, cost_cap);
+    let base_fast_cap = select(FAST_PASS_COST_CAP, 80u, (ablation & 8192u) != 0u);
+    let fast_cap = min(base_fast_cap, cost_cap);
 
     var nearest_star_t: f32 = 1e30;
     var hit_star_idx: u32 = 0xFFFFFFFFu;
@@ -3013,7 +3014,7 @@ fn cs_raymarch_primary(
                 0u,
                 fast_cap,
                 cost_cap,
-                cost_cap > fast_cap,
+                (cost_cap > fast_cap) && ((ablation & 4096u) == 0u),
                 1e30,
                 1.0,
                 t_enter,

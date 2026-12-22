@@ -2317,6 +2317,8 @@ fn main() {
             prepass_savings_ms: f32,
             cost_over_240_ms: f32,
             rails_savings_ms: f32,
+            tail_pass_ms: f32,
+            cap80_no_tail_savings_ms: f32,
         }
         #[derive(Serialize)]
         struct AblationReport {
@@ -2339,6 +2341,9 @@ fn main() {
             ("full_no_prepass", 256),
             ("full_cost240", 128),
             ("full_no_rails", 2048),
+            ("no_tail_pass", 4096),
+            ("cap80_no_tail", 12288),
+            ("no_tail_no_rails", 6144),
         ];
 
         let viewport_width = ((args.width as f64) / (args.scale as f64)).round() as u32;
@@ -2351,21 +2356,21 @@ fn main() {
             let mut passes = Vec::with_capacity(configs.len());
             let mut full_perf_block: Option<UnifiedPerfBlock> = None;
 
-            for &(cname, mask) in configs {
-                renderer.set_raymarch_ablation_mask(mask);
+            if sc == DemoScenarioId::RailStaticMangrove {
+                // Static scene: converge baking + rails ONCE, then measure every mask at true steady state!
+                let sc_dir = args.output_dir.join(sc.slug());
+                let _ = fs::create_dir_all(&sc_dir);
+                renderer.set_raymarch_ablation_mask(0);
                 let mut state = EngineState::from_system_surface(&system);
                 state.set_resolution_scale(args.scale);
                 let mut clipmap = ClipmapManager::new();
-                let mut input = InputState::default();
                 let mut debug_state = DebugState::default();
-                let mut bench = BenchmarkRunner::new();
                 let mut sim_time_sec = 0.0f32;
                 let mut last_gpu = GpuPassTimings::default();
 
-                bench.start(vec![sc], &mut state, &mut system, &mut clipmap);
-                while bench.active {
-                    let t_frame0 = now_ms();
-                    bench.step_active(fixed_dt, &mut state, &mut input, &mut system);
+                sc.setup_pose(&mut state, &mut system, &mut clipmap);
+                let mut zero_rail_streak = 0u32;
+                for wf in 0..340u32 {
                     debug_state.frame_index = debug_state.frame_index.wrapping_add(1);
                     let update = clipmap.update_with_forced_level(
                         state.position,
@@ -2376,7 +2381,7 @@ fn main() {
                         &system,
                         -1,
                     );
-                    let (pack_ms, enc_ms) = renderer.render(
+                    let _ = renderer.render(
                         &state,
                         &system,
                         &clipmap,
@@ -2394,48 +2399,195 @@ fn main() {
                     {
                         clipmap.apply_gpu_stats(free_top, tot_baked, tot_freed);
                     }
-                    let t_frame1 = now_ms();
-                    let sample = FrameTimings {
-                        frame_dt_ms: (t_frame1 - t_frame0) as f32,
-                        cpu_resize_ms: 0.0,
-                        cpu_physics_ms: 0.0,
-                        cpu_clipmap: clipmap.last_timings,
-                        cpu_pack_upload_ms: pack_ms,
-                        cpu_encode_submit_ms: enc_ms,
-                        cpu_hud_ms: 0.0,
-                        gpu: last_gpu,
-                        bricks_baked: clipmap.bricks_baked_last_frame as u32,
-                        bricks_freed: clipmap.bricks_freed_last_frame as u32,
-                        pointer_updates: update.reclaim_tasks.len() as u32,
-                    };
-                    bench.record_frame(
-                        sample,
-                        &mut state,
-                        &mut system,
-                        &mut clipmap,
-                        args.width,
-                        args.height,
-                    );
+                    if wf > 120
+                        && last_gpu.propagate_rails_ms == 0.0
+                        && clipmap.bricks_baked_last_frame == 0
+                    {
+                        zero_rail_streak += 1;
+                        if zero_rail_streak >= 8 {
+                            eprintln!(
+                                "  [Steady-state converged at warmup frame {} | atlas={} | rail_iters={}]",
+                                wf + 1,
+                                clipmap.used_bricks(),
+                                renderer.rail_iterations()
+                            );
+                            break;
+                        }
+                    } else {
+                        zero_rail_streak = 0;
+                    }
                 }
 
-                let json = bench.final_json.expect("Ablation perf JSON missing");
-                let suite: BenchmarkSuiteReport =
-                    serde_json::from_str(&json).expect("Failed parsing ablation JSON");
-                let rep = &suite.scenarios[0];
-                if mask == 0 {
-                    full_perf_block = Some(scenario_to_perf_block(rep));
+                for &(cname, mask) in configs {
+                    renderer.set_raymarch_ablation_mask(mask);
+                    // 4 settle frames + 30 measured frames
+                    let mut sum_rm = 0.0f64;
+                    let mut sum_gpu = 0.0f64;
+                    let mut sum_dt = 0.0f64;
+                    let mut sum_rails = 0.0f64;
+                    let mut n_meas = 0u32;
+                    for fi in 0..34u32 {
+                        let t0 = now_ms();
+                        debug_state.frame_index = debug_state.frame_index.wrapping_add(1);
+                        let update = clipmap.update_with_forced_level(
+                            state.position,
+                            solar_sdf_engine::solar_system::quat_basis(state.orientation).forward,
+                            state.horizontal_fov,
+                            viewport_width,
+                            state.resolution_scale,
+                            &system,
+                            -1,
+                        );
+                        let _ = renderer.render(
+                            &state,
+                            &system,
+                            &clipmap,
+                            &update,
+                            sim_time_sec,
+                            &debug_state,
+                            None,
+                        );
+                        sim_time_sec += fixed_dt as f32;
+                        if let Some(gpu_t) = renderer.take_gpu_timings() {
+                            last_gpu = gpu_t;
+                        }
+                        if let Some([free_top, _job_cnt, tot_baked, tot_freed]) =
+                            renderer.take_clipmap_stats()
+                        {
+                            clipmap.apply_gpu_stats(free_top, tot_baked, tot_freed);
+                        }
+                        let dt_ms = now_ms() - t0;
+                        if fi >= 4 {
+                            sum_rm += last_gpu.raymarch_ms as f64;
+                            sum_gpu += last_gpu.total_ms() as f64;
+                            sum_rails += last_gpu.propagate_rails_ms as f64;
+                            sum_dt += dt_ms;
+                            n_meas += 1;
+                        }
+                    }
+                    let rm_ms = (sum_rm / n_meas as f64) as f32;
+                    let gpu_ms = (sum_gpu / n_meas as f64) as f32;
+                    let rails_ms = (sum_rails / n_meas as f64) as f32;
+                    let avg_fps = (1000.0 / (sum_dt / n_meas as f64).max(0.01)) as f32;
+
+                    if matches!(
+                        cname,
+                        "full" | "no_tail_pass" | "cap80_no_tail" | "full_no_rails" | "no_tail_no_rails"
+                    ) {
+                        if let Ok(mut rgba) = renderer.capture_frame_rgba8() {
+                            let banner = format!(
+                                "{} | {:.1}FPS | RM:{:.2}ms | RL:{:.2}ms",
+                                cname, avg_fps, rm_ms, rails_ms
+                            );
+                            stamp_label(&mut rgba, args.width, args.height, 6, 6, &banner);
+                            let _ = save_png_rgba8(
+                                &sc_dir.join(format!("{}.png", cname)),
+                                args.width,
+                                args.height,
+                                &rgba,
+                            );
+                        }
+                    }
+
+                    eprintln!(
+                        "  {:<18} mask={:<5} | raymarch={:6.2}ms | rails={:5.2}ms | gpu_tot={:6.2}ms | fps={:5.1}",
+                        cname, mask, rm_ms, rails_ms, gpu_ms, avg_fps
+                    );
+                    passes.push(AblationPassResult {
+                        name: cname.to_string(),
+                        mask,
+                        raymarch_ms: rm_ms,
+                        gpu_total_ms: gpu_ms,
+                        avg_fps,
+                    });
                 }
-                eprintln!(
-                    "  {:<18} mask={:<3} | raymarch={:6.2}ms | gpu_tot={:6.2}ms | fps={:5.1}",
-                    cname, mask, rep.gpu_raymarch_avg_ms, rep.gpu_total.avg_ms, rep.avg_fps
-                );
-                passes.push(AblationPassResult {
-                    name: cname.to_string(),
-                    mask,
-                    raymarch_ms: rep.gpu_raymarch_avg_ms,
-                    gpu_total_ms: rep.gpu_total.avg_ms,
-                    avg_fps: rep.avg_fps,
-                });
+            } else {
+                for &(cname, mask) in configs {
+                    renderer.set_raymarch_ablation_mask(mask);
+                    let mut state = EngineState::from_system_surface(&system);
+                    state.set_resolution_scale(args.scale);
+                    let mut clipmap = ClipmapManager::new();
+                    let mut input = InputState::default();
+                    let mut debug_state = DebugState::default();
+                    let mut bench = BenchmarkRunner::new();
+                    let mut sim_time_sec = 0.0f32;
+                    let mut last_gpu = GpuPassTimings::default();
+
+                    bench.start(vec![sc], &mut state, &mut system, &mut clipmap);
+                    while bench.active {
+                        let t_frame0 = now_ms();
+                        bench.step_active(fixed_dt, &mut state, &mut input, &mut system);
+                        debug_state.frame_index = debug_state.frame_index.wrapping_add(1);
+                        let update = clipmap.update_with_forced_level(
+                            state.position,
+                            solar_sdf_engine::solar_system::quat_basis(state.orientation).forward,
+                            state.horizontal_fov,
+                            viewport_width,
+                            state.resolution_scale,
+                            &system,
+                            -1,
+                        );
+                        let (pack_ms, enc_ms) = renderer.render(
+                            &state,
+                            &system,
+                            &clipmap,
+                            &update,
+                            sim_time_sec,
+                            &debug_state,
+                            None,
+                        );
+                        sim_time_sec += fixed_dt as f32;
+                        if let Some(gpu_t) = renderer.take_gpu_timings() {
+                            last_gpu = gpu_t;
+                        }
+                        if let Some([free_top, _job_cnt, tot_baked, tot_freed]) =
+                            renderer.take_clipmap_stats()
+                        {
+                            clipmap.apply_gpu_stats(free_top, tot_baked, tot_freed);
+                        }
+                        let t_frame1 = now_ms();
+                        let sample = FrameTimings {
+                            frame_dt_ms: (t_frame1 - t_frame0) as f32,
+                            cpu_resize_ms: 0.0,
+                            cpu_physics_ms: 0.0,
+                            cpu_clipmap: clipmap.last_timings,
+                            cpu_pack_upload_ms: pack_ms,
+                            cpu_encode_submit_ms: enc_ms,
+                            cpu_hud_ms: 0.0,
+                            gpu: last_gpu,
+                            bricks_baked: clipmap.bricks_baked_last_frame as u32,
+                            bricks_freed: clipmap.bricks_freed_last_frame as u32,
+                            pointer_updates: update.reclaim_tasks.len() as u32,
+                        };
+                        bench.record_frame(
+                            sample,
+                            &mut state,
+                            &mut system,
+                            &mut clipmap,
+                            args.width,
+                            args.height,
+                        );
+                    }
+
+                    let json = bench.final_json.expect("Ablation perf JSON missing");
+                    let suite: BenchmarkSuiteReport =
+                        serde_json::from_str(&json).expect("Failed parsing ablation JSON");
+                    let rep = &suite.scenarios[0];
+                    if mask == 0 {
+                        full_perf_block = Some(scenario_to_perf_block(rep));
+                    }
+                    eprintln!(
+                        "  {:<18} mask={:<5} | raymarch={:6.2}ms | gpu_tot={:6.2}ms | fps={:5.1}",
+                        cname, mask, rep.gpu_raymarch_avg_ms, rep.gpu_total.avg_ms, rep.avg_fps
+                    );
+                    passes.push(AblationPassResult {
+                        name: cname.to_string(),
+                        mask,
+                        raymarch_ms: rep.gpu_raymarch_avg_ms,
+                        gpu_total_ms: rep.gpu_total.avg_ms,
+                        avg_fps: rep.avg_fps,
+                    });
+                }
             }
 
             let rm = |idx: usize| passes[idx].raymarch_ms;
@@ -2452,6 +2604,8 @@ fn main() {
                 prepass_savings_ms: rm(8) - rm(0),
                 cost_over_240_ms: rm(0) - rm(9),
                 rails_savings_ms: rm(10) - rm(0),
+                tail_pass_ms: rm(0) - rm(11),
+                cap80_no_tail_savings_ms: rm(0) - rm(12),
                 passes,
             };
             results.push(res);
@@ -2468,7 +2622,7 @@ fn main() {
 
         println!("\n=== RAYMARCH STAGE ABLATION BREAKDOWN (ms, GPU timestamps) ===");
         println!(
-            "{:<24} {:>6} | {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} | {:>6} {:>6} {:>6}",
+            "{:<24} {:>6} | {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} | {:>6} {:>6} {:>6} {:>6} {:>6}",
             "Scenario",
             "Full",
             "Prim",
@@ -2481,12 +2635,14 @@ fn main() {
             "Atmo",
             "PreSav",
             ">240c",
-            "RlSav"
+            "RlSav",
+            "Tail2",
+            "Cap80"
         );
-        println!("{}", "-".repeat(121));
+        println!("{}", "-".repeat(136));
         for r in &results {
             println!(
-                "{:<24} {:>6.2} | {:>6.2} {:>6.2} {:>6.2} {:>6.2} {:>6.2} {:>6.2} {:>6.2} {:>6.2} | {:>+6.2} {:>6.2} {:>+6.2}",
+                "{:<24} {:>6.2} | {:>6.2} {:>6.2} {:>6.2} {:>6.2} {:>6.2} {:>6.2} {:>6.2} {:>6.2} | {:>+6.2} {:>6.2} {:>+6.2} {:>6.2} {:>6.2}",
                 r.id,
                 r.passes[0].raymarch_ms,
                 r.primary_total_ms,
@@ -2500,6 +2656,8 @@ fn main() {
                 r.prepass_savings_ms,
                 r.cost_over_240_ms,
                 r.rails_savings_ms,
+                r.tail_pass_ms,
+                r.cap80_no_tail_savings_ms,
             );
         }
 
