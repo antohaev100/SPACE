@@ -2298,14 +2298,45 @@ fn main() {
         struct AblationPassResult {
             name: String,
             mask: u32,
+            prepass_ms: f32,
+            primary_ms: f32,
+            tail_ms: f32,
+            shade_ms: f32,
             raymarch_ms: f32,
+            rails_ms: f32,
             gpu_total_ms: f32,
             avg_fps: f32,
+        }
+        #[derive(Serialize)]
+        struct Pass1CounterSnapshot {
+            label: String,
+            mask: u32,
+            total_pixels: u32,
+            tail_rays: u32,
+            tail_rays_pct: f32,
+            sky_early_skips: u32,
+            sky_early_skips_pct: f32,
+            brick_hits: u32,
+            brick_hits_pct: f32,
+            cost_cap_exits: u32,
+            cost_cap_exits_pct: f32,
+            outer_iters_per_px: f32,
+            level_fallbacks_per_px: f32,
+            sp_loops_per_px: f32,
+            l1_empty_steps_per_px: f32,
+            l2_empty_steps_per_px: f32,
+            brick_cells_per_px: f32,
+            brick_sdf_samples_per_px: f32,
+            samples_per_brick_cell: f32,
+            analytic_evals_total: u32,
+            prepass_restarts_total: u32,
+            raw: [u32; 16],
         }
         #[derive(Serialize)]
         struct AblationScenarioResult {
             id: String,
             passes: Vec<AblationPassResult>,
+            pass1_counters: Vec<Pass1CounterSnapshot>,
             atmo_ms: f32,
             gi_ms: f32,
             reflections_ms: f32,
@@ -2319,6 +2350,7 @@ fn main() {
             rails_savings_ms: f32,
             tail_pass_ms: f32,
             cap80_no_tail_savings_ms: f32,
+            slim_primary_savings_ms: f32,
         }
         #[derive(Serialize)]
         struct AblationReport {
@@ -2329,7 +2361,7 @@ fn main() {
             scenarios: Vec<AblationScenarioResult>,
         }
 
-        let configs: &[(&str, u32)] = &[
+        let configs_default: &[(&str, u32)] = &[
             ("full", 0),
             ("no_atmo", 1),
             ("no_atmo_gi", 1025),
@@ -2346,6 +2378,23 @@ fn main() {
             ("no_tail_no_rails", 6144),
         ];
 
+        let configs_rail_diag: &[(&str, u32)] = &[
+            ("full", 0),
+            ("slim_primary", 32768),
+            ("slim_no_tail", 32768 | 4096),
+            ("slim_cap80", 32768 | 4096 | 8192),
+            ("no_tail_pass", 4096),
+            ("cap80_no_tail", 4096 | 8192),
+            ("pure_primary", 1567),
+            ("slim_pure_primary", 32768 | 1567),
+            ("full_no_prepass", 256),
+            ("slim_no_prepass", 32768 | 256),
+            ("full_cost240", 128),
+            ("full_no_rails", 2048),
+            ("slim_no_rails", 32768 | 2048),
+            ("no_tail_no_rails", 6144),
+        ];
+
         let viewport_width = ((args.width as f64) / (args.scale as f64)).round() as u32;
         let fixed_dt = 1.0 / 60.0;
         let mut results: Vec<AblationScenarioResult> = Vec::new();
@@ -2353,13 +2402,20 @@ fn main() {
 
         for &sc in &args.scenarios {
             eprintln!("=== Ablation profiling: {} ===", sc.slug());
+            let configs = if sc == DemoScenarioId::RailStaticMangrove {
+                configs_rail_diag
+            } else {
+                configs_default
+            };
             let mut passes = Vec::with_capacity(configs.len());
+            let mut pass1_counters: Vec<Pass1CounterSnapshot> = Vec::new();
             let mut full_perf_block: Option<UnifiedPerfBlock> = None;
 
             if sc == DemoScenarioId::RailStaticMangrove {
-                // Static scene: converge baking + rails ONCE, then measure every mask at true steady state!
+                // Static scene: converge baking + rails ONCE, freeze rails, then measure every mask cleanly at RL=0.00ms!
                 let sc_dir = args.output_dir.join(sc.slug());
                 let _ = fs::create_dir_all(&sc_dir);
+                renderer.set_freeze_rails(false);
                 renderer.set_raymarch_ablation_mask(0);
                 let mut state = EngineState::from_system_surface(&system);
                 state.set_resolution_scale(args.scale);
@@ -2418,9 +2474,16 @@ fn main() {
                     }
                 }
 
+                // Freeze rail propagation so every mask is measured cleanly at RL=0.00ms!
+                renderer.set_freeze_rails(true);
+
                 for &(cname, mask) in configs {
                     renderer.set_raymarch_ablation_mask(mask);
                     // 4 settle frames + 30 measured frames
+                    let mut sum_pre = 0.0f64;
+                    let mut sum_prim = 0.0f64;
+                    let mut sum_tail = 0.0f64;
+                    let mut sum_shade = 0.0f64;
                     let mut sum_rm = 0.0f64;
                     let mut sum_gpu = 0.0f64;
                     let mut sum_dt = 0.0f64;
@@ -2458,6 +2521,10 @@ fn main() {
                         }
                         let dt_ms = now_ms() - t0;
                         if fi >= 4 {
+                            sum_pre += last_gpu.prepass_ms as f64;
+                            sum_prim += last_gpu.raymarch_primary_ms as f64;
+                            sum_tail += last_gpu.raymarch_tail_ms as f64;
+                            sum_shade += last_gpu.raymarch_shade_ms as f64;
                             sum_rm += last_gpu.raymarch_ms as f64;
                             sum_gpu += last_gpu.total_ms() as f64;
                             sum_rails += last_gpu.propagate_rails_ms as f64;
@@ -2465,19 +2532,24 @@ fn main() {
                             n_meas += 1;
                         }
                     }
-                    let rm_ms = (sum_rm / n_meas as f64) as f32;
-                    let gpu_ms = (sum_gpu / n_meas as f64) as f32;
-                    let rails_ms = (sum_rails / n_meas as f64) as f32;
-                    let avg_fps = (1000.0 / (sum_dt / n_meas as f64).max(0.01)) as f32;
+                    let inv_n = 1.0 / (n_meas as f64);
+                    let pre_ms = (sum_pre * inv_n) as f32;
+                    let prim_ms = (sum_prim * inv_n) as f32;
+                    let tail_ms = (sum_tail * inv_n) as f32;
+                    let shade_ms = (sum_shade * inv_n) as f32;
+                    let rm_ms = (sum_rm * inv_n) as f32;
+                    let gpu_ms = (sum_gpu * inv_n) as f32;
+                    let rails_ms = (sum_rails * inv_n) as f32;
+                    let avg_fps = (1000.0 / (sum_dt * inv_n).max(0.01)) as f32;
 
                     if matches!(
                         cname,
-                        "full" | "no_tail_pass" | "cap80_no_tail" | "full_no_rails" | "no_tail_no_rails"
+                        "full" | "slim_primary" | "slim_no_tail" | "slim_cap80"
                     ) {
                         if let Ok(mut rgba) = renderer.capture_frame_rgba8() {
                             let banner = format!(
-                                "{} | {:.1}FPS | RM:{:.2}ms | RL:{:.2}ms",
-                                cname, avg_fps, rm_ms, rails_ms
+                                "{} | {:.1}FPS | P1:{:.2} T2:{:.2} SH:{:.2} PRE:{:.2}",
+                                cname, avg_fps, prim_ms, tail_ms, shade_ms, pre_ms
                             );
                             stamp_label(&mut rgba, args.width, args.height, 6, 6, &banner);
                             let _ = save_png_rgba8(
@@ -2490,17 +2562,105 @@ fn main() {
                     }
 
                     eprintln!(
-                        "  {:<18} mask={:<5} | raymarch={:6.2}ms | rails={:5.2}ms | gpu_tot={:6.2}ms | fps={:5.1}",
-                        cname, mask, rm_ms, rails_ms, gpu_ms, avg_fps
+                        "  {:<18} | PRE={:4.2} P1={:5.2} T2={:4.2} SH={:4.2} | RM={:5.2} RL={:4.2} | GPU={:5.2} | {:5.1} FPS",
+                        cname, pre_ms, prim_ms, tail_ms, shade_ms, rm_ms, rails_ms, gpu_ms, avg_fps
                     );
                     passes.push(AblationPassResult {
                         name: cname.to_string(),
                         mask,
+                        prepass_ms: pre_ms,
+                        primary_ms: prim_ms,
+                        tail_ms,
+                        shade_ms,
                         raymarch_ms: rm_ms,
+                        rails_ms,
                         gpu_total_ms: gpu_ms,
                         avg_fps,
                     });
                 }
+
+                // Single-frame exact Pass-1 atomic work counters (gated on bit 16384u)
+                let counter_probes: &[(&str, u32)] = &[
+                    ("full", 16384),
+                    ("slim_primary", 32768 | 16384),
+                    ("slim_cap80", 32768 | 4096 | 8192 | 16384),
+                    ("slim_no_rails", 32768 | 2048 | 16384),
+                ];
+                let total_pixels = args.width * args.height;
+                let px_f = total_pixels as f32;
+                eprintln!("  --- Pass-1 Per-Pixel Work Counters ({} px) ---", total_pixels);
+                for &(label, cmask) in counter_probes {
+                    renderer.set_raymarch_ablation_mask(cmask);
+                    debug_state.frame_index = debug_state.frame_index.wrapping_add(1);
+                    let update = clipmap.update_with_forced_level(
+                        state.position,
+                        solar_sdf_engine::solar_system::quat_basis(state.orientation).forward,
+                        state.horizontal_fov,
+                        viewport_width,
+                        state.resolution_scale,
+                        &system,
+                        -1,
+                    );
+                    let _ = renderer.render(
+                        &state,
+                        &system,
+                        &clipmap,
+                        &update,
+                        sim_time_sec,
+                        &debug_state,
+                        None,
+                    );
+                    if let Ok(raw) = renderer.read_ray_counters() {
+                        let snap = Pass1CounterSnapshot {
+                            label: label.to_string(),
+                            mask: cmask,
+                            total_pixels,
+                            tail_rays: raw[0],
+                            tail_rays_pct: (raw[0] as f32 / px_f) * 100.0,
+                            sky_early_skips: raw[15],
+                            sky_early_skips_pct: (raw[15] as f32 / px_f) * 100.0,
+                            brick_hits: raw[11],
+                            brick_hits_pct: (raw[11] as f32 / px_f) * 100.0,
+                            cost_cap_exits: raw[14],
+                            cost_cap_exits_pct: (raw[14] as f32 / px_f) * 100.0,
+                            outer_iters_per_px: raw[4] as f32 / px_f,
+                            level_fallbacks_per_px: raw[5] as f32 / px_f,
+                            sp_loops_per_px: raw[13] as f32 / px_f,
+                            l1_empty_steps_per_px: raw[6] as f32 / px_f,
+                            l2_empty_steps_per_px: raw[7] as f32 / px_f,
+                            brick_cells_per_px: raw[12] as f32 / px_f,
+                            brick_sdf_samples_per_px: raw[8] as f32 / px_f,
+                            samples_per_brick_cell: if raw[12] > 0 {
+                                raw[8] as f32 / raw[12] as f32
+                            } else {
+                                0.0
+                            },
+                            analytic_evals_total: raw[9],
+                            prepass_restarts_total: raw[10],
+                            raw,
+                        };
+                        eprintln!(
+                            "  [{:<14}] tail={:5.2}% sky={:4.1}% hits={:5.1}% cap={:5.2}% | outer={:5.2}/px fallbk={:5.2}/px sp={:5.2}/px | L1e={:5.2}/px L2e={:5.2}/px | brkCells={:5.2}/px sdfSamp={:6.2}/px ({:4.2}/cell) | analytic={} preRestart={}",
+                            snap.label,
+                            snap.tail_rays_pct,
+                            snap.sky_early_skips_pct,
+                            snap.brick_hits_pct,
+                            snap.cost_cap_exits_pct,
+                            snap.outer_iters_per_px,
+                            snap.level_fallbacks_per_px,
+                            snap.sp_loops_per_px,
+                            snap.l1_empty_steps_per_px,
+                            snap.l2_empty_steps_per_px,
+                            snap.brick_cells_per_px,
+                            snap.brick_sdf_samples_per_px,
+                            snap.samples_per_brick_cell,
+                            snap.analytic_evals_total,
+                            snap.prepass_restarts_total,
+                        );
+                        pass1_counters.push(snap);
+                    }
+                }
+                renderer.set_freeze_rails(false);
             } else {
                 for &(cname, mask) in configs {
                     renderer.set_raymarch_ablation_mask(mask);
@@ -2583,30 +2743,76 @@ fn main() {
                     passes.push(AblationPassResult {
                         name: cname.to_string(),
                         mask,
+                        prepass_ms: 0.0,
+                        primary_ms: 0.0,
+                        tail_ms: 0.0,
+                        shade_ms: 0.0,
                         raymarch_ms: rep.gpu_raymarch_avg_ms,
+                        rails_ms: 0.0,
                         gpu_total_ms: rep.gpu_total.avg_ms,
                         avg_fps: rep.avg_fps,
                     });
                 }
             }
 
-            let rm = |idx: usize| passes[idx].raymarch_ms;
+            let find_rm = |name: &str| -> f32 {
+                passes
+                    .iter()
+                    .find(|p| p.name == name)
+                    .map(|p| p.raymarch_ms)
+                    .unwrap_or(0.0)
+            };
+            let full_rm = find_rm("full");
             let res = AblationScenarioResult {
                 id: sc.slug().to_string(),
-                atmo_ms: rm(0) - rm(1),
-                gi_ms: rm(1) - rm(2),
-                reflections_ms: rm(2) - rm(3),
-                ao_ms: rm(3) - rm(4),
-                shadows_ms: rm(4) - rm(5),
-                material_ms: rm(5) - rm(6),
-                normals_ms: rm(6) - rm(7),
-                primary_total_ms: rm(7),
-                prepass_savings_ms: rm(8) - rm(0),
-                cost_over_240_ms: rm(0) - rm(9),
-                rails_savings_ms: rm(10) - rm(0),
-                tail_pass_ms: rm(0) - rm(11),
-                cap80_no_tail_savings_ms: rm(0) - rm(12),
+                atmo_ms: if passes.iter().any(|p| p.name == "no_atmo") {
+                    full_rm - find_rm("no_atmo")
+                } else {
+                    0.0
+                },
+                gi_ms: if passes.iter().any(|p| p.name == "no_atmo_gi") {
+                    find_rm("no_atmo") - find_rm("no_atmo_gi")
+                } else {
+                    0.0
+                },
+                reflections_ms: if passes.iter().any(|p| p.name == "no_atmo_gi_refl") {
+                    find_rm("no_atmo_gi") - find_rm("no_atmo_gi_refl")
+                } else {
+                    0.0
+                },
+                ao_ms: if passes.iter().any(|p| p.name == "no_gi_refl_ao") {
+                    find_rm("no_atmo_gi_refl") - find_rm("no_gi_refl_ao")
+                } else {
+                    0.0
+                },
+                shadows_ms: if passes.iter().any(|p| p.name == "no_lighting") {
+                    find_rm("no_gi_refl_ao") - find_rm("no_lighting")
+                } else {
+                    0.0
+                },
+                material_ms: if passes.iter().any(|p| p.name == "no_mat") {
+                    find_rm("no_lighting") - find_rm("no_mat")
+                } else {
+                    0.0
+                },
+                normals_ms: if passes.iter().any(|p| p.name == "no_mat") {
+                    find_rm("no_mat") - find_rm("pure_primary")
+                } else {
+                    0.0
+                },
+                primary_total_ms: find_rm("pure_primary"),
+                prepass_savings_ms: find_rm("full_no_prepass") - full_rm,
+                cost_over_240_ms: full_rm - find_rm("full_cost240"),
+                rails_savings_ms: find_rm("full_no_rails") - full_rm,
+                tail_pass_ms: full_rm - find_rm("no_tail_pass"),
+                cap80_no_tail_savings_ms: full_rm - find_rm("cap80_no_tail"),
+                slim_primary_savings_ms: if passes.iter().any(|p| p.name == "slim_primary") {
+                    full_rm - find_rm("slim_primary")
+                } else {
+                    0.0
+                },
                 passes,
+                pass1_counters,
             };
             results.push(res);
             unified_scenarios.push(UnifiedScenarioReport {
@@ -2622,42 +2828,35 @@ fn main() {
 
         println!("\n=== RAYMARCH STAGE ABLATION BREAKDOWN (ms, GPU timestamps) ===");
         println!(
-            "{:<24} {:>6} | {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} | {:>6} {:>6} {:>6} {:>6} {:>6}",
+            "{:<24} {:>6} | {:>6} {:>6} {:>6} {:>6} | {:>6} {:>6} {:>6} {:>6} {:>6}",
             "Scenario",
             "Full",
-            "Prim",
-            "Norm",
-            "Mat",
-            "Shd",
-            "AO",
-            "Refl",
-            "GI",
-            "Atmo",
+            "Pre",
+            "Prim1",
+            "Tail2",
+            "Shade",
             "PreSav",
             ">240c",
             "RlSav",
-            "Tail2",
-            "Cap80"
+            "NoT2",
+            "SlimSv"
         );
-        println!("{}", "-".repeat(136));
+        println!("{}", "-".repeat(106));
         for r in &results {
+            let p0 = &r.passes[0];
             println!(
-                "{:<24} {:>6.2} | {:>6.2} {:>6.2} {:>6.2} {:>6.2} {:>6.2} {:>6.2} {:>6.2} {:>6.2} | {:>+6.2} {:>6.2} {:>+6.2} {:>6.2} {:>6.2}",
+                "{:<24} {:>6.2} | {:>6.2} {:>6.2} {:>6.2} {:>6.2} | {:>+6.2} {:>6.2} {:>+6.2} {:>6.2} {:>+6.2}",
                 r.id,
-                r.passes[0].raymarch_ms,
-                r.primary_total_ms,
-                r.normals_ms,
-                r.material_ms,
-                r.shadows_ms,
-                r.ao_ms,
-                r.reflections_ms,
-                r.gi_ms,
-                r.atmo_ms,
+                p0.raymarch_ms,
+                p0.prepass_ms,
+                p0.primary_ms,
+                p0.tail_ms,
+                p0.shade_ms,
                 r.prepass_savings_ms,
                 r.cost_over_240_ms,
                 r.rails_savings_ms,
                 r.tail_pass_ms,
-                r.cap80_no_tail_savings_ms,
+                r.slim_primary_savings_ms,
             );
         }
 

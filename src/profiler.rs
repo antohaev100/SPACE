@@ -52,6 +52,10 @@ pub struct GpuPassTimings {
     pub update_pointers_ms: f32,
     pub bake_bricks_ms: f32,
     pub propagate_rails_ms: f32,
+    pub prepass_ms: f32,
+    pub raymarch_primary_ms: f32,
+    pub raymarch_tail_ms: f32,
+    pub raymarch_shade_ms: f32,
     pub raymarch_ms: f32,
     pub subpixel_ms: f32,
     pub bloom_h_ms: f32,
@@ -168,6 +172,17 @@ impl FrameProfiler {
         self.smooth.gpu.propagate_rails_ms = ema(
             self.smooth.gpu.propagate_rails_ms,
             sample.gpu.propagate_rails_ms,
+        );
+        self.smooth.gpu.prepass_ms = ema(self.smooth.gpu.prepass_ms, sample.gpu.prepass_ms);
+        self.smooth.gpu.raymarch_primary_ms = ema(
+            self.smooth.gpu.raymarch_primary_ms,
+            sample.gpu.raymarch_primary_ms,
+        );
+        self.smooth.gpu.raymarch_tail_ms =
+            ema(self.smooth.gpu.raymarch_tail_ms, sample.gpu.raymarch_tail_ms);
+        self.smooth.gpu.raymarch_shade_ms = ema(
+            self.smooth.gpu.raymarch_shade_ms,
+            sample.gpu.raymarch_shade_ms,
         );
         self.smooth.gpu.raymarch_ms = ema(self.smooth.gpu.raymarch_ms, sample.gpu.raymarch_ms);
         self.smooth.gpu.subpixel_ms = ema(self.smooth.gpu.subpixel_ms, sample.gpu.subpixel_ms);

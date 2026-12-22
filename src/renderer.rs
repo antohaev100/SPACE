@@ -32,6 +32,7 @@ pub const SDF_WGSL: &str = include_str!("shaders/sdf.wgsl");
 pub const BAKE_BRICK_WGSL: &str = include_str!("shaders/bake_brick.wgsl");
 pub const RAILS_WGSL: &str = include_str!("shaders/rails.wgsl");
 pub const RAYMARCH_WGSL: &str = include_str!("shaders/raymarch.wgsl");
+pub const RAYMARCH_PRIMARY_SLIM_WGSL: &str = include_str!("shaders/raymarch_primary_slim.wgsl");
 pub const SUBPIXEL_WGSL: &str = include_str!("shaders/subpixel.wgsl");
 pub const PREPARE_TAIL_WGSL: &str = r#"
 const MAX_TAIL_RAYS_LIMIT: u32 = 4194304u;
@@ -1727,9 +1728,9 @@ mod gpu {
     // Even iteration budget >= 63 (L1 full 64^3 span) + 16 (2x L2 sub-page hops) so both A & B reach identical fixed points
     const RAIL_CONVERGE_ITERS: u16 = 80;
     #[cfg(feature = "debug_vis")]
-    const TS_QUERY_COUNT: u32 = 22; // 11 passes x (begin, end)
+    const TS_QUERY_COUNT: u32 = 26; // 13 passes x (begin, end)
     #[cfg(feature = "debug_vis")]
-    const TS_BUF_BYTES: u64 = 256; // >= 22 * 8 = 176 bytes aligned
+    const TS_BUF_BYTES: u64 = 256; // >= 26 * 8 = 208 bytes aligned
 
     #[cfg(feature = "debug_vis")]
     struct GpuTimestampResources {
@@ -1867,6 +1868,8 @@ mod gpu {
         #[allow(dead_code)]
         tail_queue_buf: wgpu::Buffer,
         tail_state_buf: wgpu::Buffer,
+        #[cfg(not(target_arch = "wasm32"))]
+        tail_state_readback_buf: wgpu::Buffer,
         tail_indirect_buf: wgpu::Buffer,
         #[allow(dead_code)]
         gbuf_buf: wgpu::Buffer,
@@ -1932,6 +1935,7 @@ mod gpu {
         propagate_l2_rails_pipeline: wgpu::ComputePipeline,
         prepass_pipeline: wgpu::RenderPipeline,
         raymarch_primary_pipeline: wgpu::ComputePipeline,
+        raymarch_primary_slim_pipeline: wgpu::ComputePipeline,
         prepare_tail_indirect_pipeline: wgpu::ComputePipeline,
         raymarch_tail_pipeline: wgpu::ComputePipeline,
         raymarch_shade_pipeline: wgpu::ComputePipeline,
@@ -1980,6 +1984,7 @@ mod gpu {
         rail_level_budget: [u16; CLIPMAP_LEVELS],
         prev_active_levels_mask: u64,
         raymarch_ablation_mask: u32,
+        freeze_rails: bool,
 
         #[cfg(feature = "debug_vis")]
         debug: DebugGpuResources,
@@ -2389,8 +2394,17 @@ mod gpu {
             let tail_queue_buf = Self::create_tail_queue_buffer(&device, width, height);
             let tail_state_buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("RaymarchTailStateBuf"),
-                size: 16,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                size: 64,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            #[cfg(not(target_arch = "wasm32"))]
+            let tail_state_readback_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("RaymarchTailStateReadback"),
+                size: 64,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
                 mapped_at_creation: false,
             });
             let tail_indirect_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -2505,6 +2519,10 @@ mod gpu {
             let bake_module = create_shader("BakeBrickShader", bake_src);
             let rails_module = create_shader("RailsShader", RAILS_WGSL.to_string());
             let raymarch_module = create_shader("RaymarchShader", raymarch_src);
+            let raymarch_primary_slim_module = create_shader(
+                "RaymarchPrimarySlimShader",
+                RAYMARCH_PRIMARY_SLIM_WGSL.to_string(),
+            );
             let prepare_tail_module =
                 create_shader("PrepareTailIndirectShader", PREPARE_TAIL_WGSL.to_string());
             let subpixel_module = create_shader("SubpixelBloomShader", subpixel_src);
@@ -2831,6 +2849,16 @@ mod gpu {
                     layout: Some(&raymarch_march_layout),
                     module: &raymarch_module,
                     entry_point: Some("cs_raymarch_primary"),
+                    compilation_options: Default::default(),
+                    cache: None,
+                });
+
+            let raymarch_primary_slim_pipeline =
+                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("RaymarchPrimarySlimComputePipeline"),
+                    layout: Some(&raymarch_march_layout),
+                    module: &raymarch_primary_slim_module,
+                    entry_point: Some("cs_raymarch_primary_slim"),
                     compilation_options: Default::default(),
                     cache: None,
                 });
@@ -4098,6 +4126,7 @@ mod gpu {
                 rail_level_budget: [0; CLIPMAP_LEVELS],
                 prev_active_levels_mask: 0,
                 raymarch_ablation_mask: 0,
+                freeze_rails: false,
                 frame_buf,
                 star_buf,
                 planet_buf,
@@ -4130,6 +4159,8 @@ mod gpu {
                 bake_indirect_buf,
                 tail_queue_buf,
                 tail_state_buf,
+                #[cfg(not(target_arch = "wasm32"))]
+                tail_state_readback_buf,
                 tail_indirect_buf,
                 gbuf_buf,
                 brick_bake_frame_buf,
@@ -4176,6 +4207,7 @@ mod gpu {
                 propagate_l2_rails_pipeline,
                 prepass_pipeline,
                 raymarch_primary_pipeline,
+                raymarch_primary_slim_pipeline,
                 prepare_tail_indirect_pipeline,
                 raymarch_tail_pipeline,
                 raymarch_shade_pipeline,
@@ -5039,6 +5071,59 @@ mod gpu {
             self.raymarch_ablation_mask = mask;
         }
 
+        pub fn set_freeze_rails(&mut self, freeze: bool) {
+            self.freeze_rails = freeze;
+        }
+
+        /// Reads back the 16-word `tail_state_buf` (tail count + Pass-1 work counters) synchronously.
+        /// Call ONLY during diagnostic counter inspection (not during timed loops).
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn read_ray_counters(&self) -> Result<[u32; 16], String> {
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("RayCountersReadbackEncoder"),
+                });
+            encoder.copy_buffer_to_buffer(
+                &self.tail_state_buf,
+                0,
+                &self.tail_state_readback_buf,
+                0,
+                64,
+            );
+            self.queue.submit(std::iter::once(encoder.finish()));
+
+            let status = Arc::new(Mutex::new(None::<Result<(), wgpu::BufferAsyncError>>));
+            let st_cb = Arc::clone(&status);
+            self.tail_state_readback_buf
+                .slice(..)
+                .map_async(wgpu::MapMode::Read, move |res| {
+                    if let Ok(mut g) = st_cb.lock() {
+                        *g = Some(res);
+                    }
+                });
+            let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+
+            match status.lock().ok().and_then(|mut g| g.take()) {
+                Some(Ok(())) => {}
+                Some(Err(e)) => return Err(format!("Counter map_async error: {e:?}")),
+                None => return Err("Counter map_async did not complete".to_string()),
+            }
+
+            let mut out = [0u32; 16];
+            {
+                let mapped = self
+                    .tail_state_readback_buf
+                    .slice(..)
+                    .get_mapped_range()
+                    .map_err(|e| format!("Failed to map counters: {e:?}"))?;
+                let words: &[u32] = bytemuck::cast_slice(&mapped[..64]);
+                out.copy_from_slice(&words[..16]);
+            }
+            self.tail_state_readback_buf.unmap();
+            Ok(out)
+        }
+
         pub fn rail_iterations(&self) -> u32 {
             self.rail_iterations
         }
@@ -5298,7 +5383,7 @@ mod gpu {
                     }
                 }
             }
-            let did_rails = did_classify && rail_l1_count > 0;
+            let did_rails = did_classify && rail_l1_count > 0 && !self.freeze_rails;
 
             #[cfg(feature = "debug_vis")]
             let t_enc0 = now_ms();
@@ -5699,30 +5784,10 @@ mod gpu {
                 }
             } else {
                 // Wavefront 3-Stage Compute Raymarcher (Split Traversal + Compacted Tail + Screen-Coherent Shade):
-                // 4a (cs_raymarch_primary): low-register 8x8 traversal -> gbuf + tile-coherent tail_queue.
-                // 4b (cs_prepare_tail_indirect): turns tail_state[0] into indirect dispatch dims.
-                // 4c (cs_raymarch_tail): low-register 64-lane dense compacted tail traversal -> gbuf.
-                // 4d (cs_raymarch_shade): 100% screen-coherent 8x8 PBR/shadow/AO/atmo shading -> hdr_out.
-                encoder.clear_buffer(&self.tail_state_buf, 0, Some(16));
-                #[cfg(feature = "debug_vis")]
-                let rm_ts = if record_ts {
-                    self.debug.timestamps.as_ref().map(|ts| {
-                        wgpu::ComputePassTimestampWrites {
-                            query_set: &ts.query_set,
-                            beginning_of_pass_write_index: Some(8),
-                            end_of_pass_write_index: Some(9),
-                        }
-                    })
-                } else {
-                    None
-                };
-                #[cfg(not(feature = "debug_vis"))]
-                let rm_ts = None;
-
-                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("RaymarchWavefrontComputePass"),
-                    timestamp_writes: rm_ts,
-                });
+                // 4a (cs_raymarch_primary / slim): 8x8 traversal -> gbuf + tail_queue [timestamps 8..9].
+                // 4b+4c (cs_prepare_tail_indirect + cs_raymarch_tail): compacted tail -> gbuf [timestamps 22..23].
+                // 4d (cs_raymarch_shade): 100% screen-coherent 8x8 PBR/shadow/AO/atmo -> hdr_out [timestamps 24..25].
+                encoder.clear_buffer(&self.tail_state_buf, 0, Some(64));
                 let gx = self.width.div_ceil(8);
                 let gy = self.height.div_ceil(8);
                 let rm_bg0 = if self.rail_current == 0 {
@@ -5731,24 +5796,91 @@ mod gpu {
                     &self.raymarch_bg0_b
                 };
 
-                cpass.set_pipeline(&self.raymarch_primary_pipeline);
-                cpass.set_bind_group(0, rm_bg0, &[]);
-                cpass.set_bind_group(1, &self.raymarch_march_bg1, &[]);
-                cpass.dispatch_workgroups(gx, gy, 1);
+                {
+                    #[cfg(feature = "debug_vis")]
+                    let prim_ts = if record_ts {
+                        self.debug.timestamps.as_ref().map(|ts| {
+                            wgpu::ComputePassTimestampWrites {
+                                query_set: &ts.query_set,
+                                beginning_of_pass_write_index: Some(8),
+                                end_of_pass_write_index: Some(9),
+                            }
+                        })
+                    } else {
+                        None
+                    };
+                    #[cfg(not(feature = "debug_vis"))]
+                    let prim_ts = None;
 
-                cpass.set_pipeline(&self.prepare_tail_indirect_pipeline);
-                cpass.set_bind_group(0, &self.prepare_tail_bg, &[]);
-                cpass.dispatch_workgroups(1, 1, 1);
+                    let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("RaymarchPrimaryPass"),
+                        timestamp_writes: prim_ts,
+                    });
+                    if (self.raymarch_ablation_mask & 32768) != 0 {
+                        cpass.set_pipeline(&self.raymarch_primary_slim_pipeline);
+                    } else {
+                        cpass.set_pipeline(&self.raymarch_primary_pipeline);
+                    }
+                    cpass.set_bind_group(0, rm_bg0, &[]);
+                    cpass.set_bind_group(1, &self.raymarch_march_bg1, &[]);
+                    cpass.dispatch_workgroups(gx, gy, 1);
+                }
 
-                cpass.set_pipeline(&self.raymarch_tail_pipeline);
-                cpass.set_bind_group(0, rm_bg0, &[]);
-                cpass.set_bind_group(1, &self.raymarch_march_bg1, &[]);
-                cpass.dispatch_workgroups_indirect(&self.tail_indirect_buf, 0);
+                {
+                    #[cfg(feature = "debug_vis")]
+                    let tail_ts = if record_ts {
+                        self.debug.timestamps.as_ref().map(|ts| {
+                            wgpu::ComputePassTimestampWrites {
+                                query_set: &ts.query_set,
+                                beginning_of_pass_write_index: Some(22),
+                                end_of_pass_write_index: Some(23),
+                            }
+                        })
+                    } else {
+                        None
+                    };
+                    #[cfg(not(feature = "debug_vis"))]
+                    let tail_ts = None;
 
-                cpass.set_pipeline(&self.raymarch_shade_pipeline);
-                cpass.set_bind_group(0, rm_bg0, &[]);
-                cpass.set_bind_group(1, &self.raymarch_shade_bg1, &[]);
-                cpass.dispatch_workgroups(gx, gy, 1);
+                    let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("RaymarchTailPass"),
+                        timestamp_writes: tail_ts,
+                    });
+                    cpass.set_pipeline(&self.prepare_tail_indirect_pipeline);
+                    cpass.set_bind_group(0, &self.prepare_tail_bg, &[]);
+                    cpass.dispatch_workgroups(1, 1, 1);
+
+                    cpass.set_pipeline(&self.raymarch_tail_pipeline);
+                    cpass.set_bind_group(0, rm_bg0, &[]);
+                    cpass.set_bind_group(1, &self.raymarch_march_bg1, &[]);
+                    cpass.dispatch_workgroups_indirect(&self.tail_indirect_buf, 0);
+                }
+
+                {
+                    #[cfg(feature = "debug_vis")]
+                    let shade_ts = if record_ts {
+                        self.debug.timestamps.as_ref().map(|ts| {
+                            wgpu::ComputePassTimestampWrites {
+                                query_set: &ts.query_set,
+                                beginning_of_pass_write_index: Some(24),
+                                end_of_pass_write_index: Some(25),
+                            }
+                        })
+                    } else {
+                        None
+                    };
+                    #[cfg(not(feature = "debug_vis"))]
+                    let shade_ts = None;
+
+                    let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("RaymarchShadePass"),
+                        timestamp_writes: shade_ts,
+                    });
+                    cpass.set_pipeline(&self.raymarch_shade_pipeline);
+                    cpass.set_bind_group(0, rm_bg0, &[]);
+                    cpass.set_bind_group(1, &self.raymarch_shade_bg1, &[]);
+                    cpass.dispatch_workgroups(gx, gy, 1);
+                }
             }
 
             // 5. Sub-Pixel Dot Pass (additive into Linear HDR target)
@@ -6091,6 +6223,17 @@ mod gpu {
                                         0.0
                                     };
                                     let prepass_ms = if did_prepass { diff_ms(18, 19) } else { 0.0 };
+                                    let raymarch_primary_ms = diff_ms(8, 9);
+                                    let raymarch_tail_ms = if run_debug_raymarch {
+                                        0.0
+                                    } else {
+                                        diff_ms(22, 23)
+                                    };
+                                    let raymarch_shade_ms = if run_debug_raymarch {
+                                        0.0
+                                    } else {
+                                        diff_ms(24, 25)
+                                    };
                                     let gpu_t = GpuPassTimings {
                                         supported: true,
                                         update_pointers_ms: reclaim_ms + classify_ms,
@@ -6104,7 +6247,14 @@ mod gpu {
                                         } else {
                                             0.0
                                         },
-                                        raymarch_ms: prepass_ms + diff_ms(8, 9),
+                                        prepass_ms,
+                                        raymarch_primary_ms,
+                                        raymarch_tail_ms,
+                                        raymarch_shade_ms,
+                                        raymarch_ms: prepass_ms
+                                            + raymarch_primary_ms
+                                            + raymarch_tail_ms
+                                            + raymarch_shade_ms,
                                         subpixel_ms: diff_ms(10, 11),
                                         bloom_h_ms: diff_ms(12, 13),
                                         bloom_v_ms: diff_ms(14, 15),
@@ -6217,6 +6367,7 @@ mod tests {
         validate_wgsl("bake_brick", &format!("{SDF_WGSL}\n{BAKE_BRICK_WGSL}"));
         validate_wgsl("rails", RAILS_WGSL);
         validate_wgsl("raymarch", &format!("{SDF_WGSL}\n{RAYMARCH_WGSL}"));
+        validate_wgsl("raymarch_primary_slim", RAYMARCH_PRIMARY_SLIM_WGSL);
         validate_wgsl("prepare_tail", PREPARE_TAIL_WGSL);
         validate_wgsl("subpixel", &format!("{SDF_WGSL}\n{SUBPIXEL_WGSL}"));
 

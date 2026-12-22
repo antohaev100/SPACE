@@ -1889,6 +1889,7 @@ fn march_body_segment(
     min_brick_init: u32,
     min_level_init: u32,
     min_lfrac_init: vec3<f32>,
+    record_stats: bool,
 ) -> MarchBodyResult {
     let body_center = select(moons[best_idx].rel_pos_radius.xyz, planets[best_idx].rel_pos_radius.xyz, best_kind == 1u);
     let body_radius = select(moons[best_idx].rel_pos_radius.w, planets[best_idx].rel_pos_radius.w, best_kind == 1u);
@@ -1921,16 +1922,29 @@ fn march_body_segment(
     var demands_emitted: u32 = 0u;
     let can_pre_restart = (cost_init == 0u) && (t_pre > t_enter);
 
+    var c_outer: u32 = 0u;
+    var c_fallbacks: u32 = 0u;
+    var c_l1_empty: u32 = 0u;
+    var c_l2_empty: u32 = 0u;
+    var c_brick_samples: u32 = 0u;
+    var c_analytic: u32 = 0u;
+    var c_pre_restart: u32 = 0u;
+    var c_brick_cells: u32 = 0u;
+    var c_sp_loops: u32 = 0u;
+    var c_cap_exits: u32 = 0u;
+
     for (var iter: u32 = 0u; iter < 300u; iter = iter + 1u) {
         if (t > t_limit) {
             break;
         }
         if (cost >= step_cost_cap) {
+            c_cap_exits = c_cap_exits + 1u;
             if (allow_defer && cost < hard_cost_cap) {
                 deferred = true;
             }
             break;
         }
+        c_outer = c_outer + 1u;
         let p = rd * t;
 
         // Exact True <= 1 px/sample LOD formula (Spec v0.3 §2.4): step_7(L) = 8/7 * s(L) <= t * pixel_angle
@@ -1986,6 +2000,7 @@ fn march_body_segment(
                         } else {
                             jump_d = cell_exit_distance(local_in_page, rd, p_l);
                         }
+                        c_l1_empty = c_l1_empty + 1u;
                         t_cur = t_cur + jump_d + max(s_l * 0.20, 1e-4);
                         cost = cost + 1u;
                         if (t_cur > t_limit || cost >= step_cost_cap) {
@@ -2008,6 +2023,7 @@ fn march_body_segment(
                     if (iter == 0u && can_pre_restart && t_pre > t_enter) {
                         t_pre = t_enter;
                         t = t_enter;
+                        c_pre_restart = c_pre_restart + 1u;
                         prev_was_analytic = false;
                         air_clearance = 0.0;
                         handled_by_clipmap = true;
@@ -2020,6 +2036,7 @@ fn march_body_segment(
                 } else if (page_val >= GPU_PAGE_SUB_OFFSET) {
                     // Unified L2 Sub-Page Inner Loop: traverse adjacent empty & baked bricks inside this 8^3
                     // macro-page without bouncing back to L1 page_grids, log2(), or eval_target_sph_pair!
+                    c_sp_loops = c_sp_loops + 1u;
                     let sub_idx = page_val - GPU_PAGE_SUB_OFFSET;
                     let sub_base = sub_idx * SUB_PAGE_SLOTS;
                     let page_min = lmeta.rel_origin_voxel.xyz + vec3<f32>(page_c) * p_l;
@@ -2057,6 +2074,7 @@ fn march_body_segment(
                             } else {
                                 jump_d = cell_exit_distance(local_in_cell, rd, b_l);
                             }
+                            c_l2_empty = c_l2_empty + 1u;
                             t_sp = t_sp + jump_d + cell_pad;
                             cost = cost + 1u;
                             sp_advanced = true;
@@ -2071,6 +2089,7 @@ fn march_body_segment(
                             if (iter == 0u && sp_step == 0u && can_pre_restart && t_pre > t_enter) {
                                 t_pre = t_enter;
                                 t_sp = t_enter;
+                                c_pre_restart = c_pre_restart + 1u;
                                 sp_restarted = true;
                                 break;
                             }
@@ -2082,6 +2101,7 @@ fn march_body_segment(
                         } else if (cell_val >= GPU_CELL_BRICK_OFFSET && cell_val < GPU_CELL_UNBAKED_FLAG) {
                             // Inner-brick mini-march with Keinert (2014) safe over-relaxation:
                             // proves zero skipped thin surfaces via sphere-overlap rollback (d + prev_d >= prev_step).
+                            c_brick_cells = c_brick_cells + 1u;
                             let brick_idx = cell_val - GPU_CELL_BRICK_OFFSET;
                             let cell_min = page_min + vec3<f32>(cell_c) * b_l;
                             var t_b = t_sp;
@@ -2094,10 +2114,12 @@ fn march_body_segment(
                                     break;
                                 }
                                 cost = cost + 2u;
+                                c_brick_samples = c_brick_samples + 1u;
                                 let d = sample_brick_sdf(brick_idx, local_frac, s_l);
                                 if (iter == 0u && sp_step == 0u && bs == 0u && can_pre_restart && t_pre > t_enter && d < 0.0) {
                                     t_pre = t_enter;
                                     t_b = t_enter;
+                                    c_pre_restart = c_pre_restart + 1u;
                                     sp_restarted = true;
                                     break;
                                 }
@@ -2114,6 +2136,7 @@ fn march_body_segment(
                                     if (d < -brick_eps * 1.5) {
                                         let lf2 = (rd * th_b - cell_min) * inv_bl;
                                         if (all(lf2 >= vec3<f32>(0.0)) && all(lf2 < vec3<f32>(1.0))) {
+                                            c_brick_samples = c_brick_samples + 1u;
                                             let d2 = sample_brick_sdf(brick_idx, lf2, s_l);
                                             th_b = max(0.0, th_b + d2 * 0.85);
                                         }
@@ -2176,6 +2199,7 @@ fn march_body_segment(
                     }
                 }
             }
+            c_fallbacks = c_fallbacks + 1u;
             k = next_populated_level(occ_lo, occ_hi, k + 1u);
         }
 
@@ -2198,6 +2222,7 @@ fn march_body_segment(
                 cost = cost + 4u;
                 t = t + max(target_voxel * 12.0, 0.25);
             } else {
+                c_analytic = c_analytic + 1u;
                 let sph_pair = eval_target_sph_pair(best_kind, best_idx, p);
                 let d_sph = sph_pair.x;
                 let r_dot = dot(rd, p - body_center);
@@ -2287,6 +2312,22 @@ fn march_body_segment(
         hit_brick_idx = min_brick_idx;
         hit_level = min_level;
         hit_local_frac = min_local_frac;
+    }
+
+    if (record_stats) {
+        atomicAdd(&tail_state[4], c_outer);
+        atomicAdd(&tail_state[5], c_fallbacks);
+        atomicAdd(&tail_state[6], c_l1_empty);
+        atomicAdd(&tail_state[7], c_l2_empty);
+        atomicAdd(&tail_state[8], c_brick_samples);
+        atomicAdd(&tail_state[9], c_analytic);
+        atomicAdd(&tail_state[10], c_pre_restart);
+        if (hit_surface) {
+            atomicAdd(&tail_state[11], 1u);
+        }
+        atomicAdd(&tail_state[12], c_brick_cells);
+        atomicAdd(&tail_state[13], c_sp_loops);
+        atomicAdd(&tail_state[14], c_cap_exits);
     }
 
     return MarchBodyResult(
@@ -2979,6 +3020,10 @@ fn cs_raymarch_primary(
 
         var skip_mask_planets: u32 = 0u;
         var skip_mask_moons: u32 = 0u;
+        let record_stats = (ablation & 16384u) != 0u;
+        if (t_pre > 1e19 && record_stats) {
+            atomicAdd(&tail_state[15], 1u);
+        }
         let max_attempts = select(3u, 0u, t_pre > 1e19);
         for (var attempt: u32 = 0u; attempt < max_attempts; attempt = attempt + 1u) {
             let pick = pick_nearest_body(rd, pixel_angle, nearest_star_t, skip_mask_planets, skip_mask_moons);
@@ -3021,6 +3066,7 @@ fn cs_raymarch_primary(
                 0xFFFFFFFFu,
                 CLIPMAP_LEVELS,
                 vec3<f32>(0.5),
+                record_stats,
             );
 
             if (res.deferred) {
@@ -3190,6 +3236,7 @@ fn cs_raymarch_tail(@builtin(global_invocation_id) gid: vec3<u32>) {
         st.min_hit.z,
         saved_min_level,
         unpack_local_frac(st.min_hit.w),
+        false,
     );
     if (res0.hit_surface) {
         hit_surface = true;
@@ -3238,6 +3285,7 @@ fn cs_raymarch_tail(@builtin(global_invocation_id) gid: vec3<u32>) {
                 0xFFFFFFFFu,
                 CLIPMAP_LEVELS,
                 vec3<f32>(0.5),
+                false,
             );
             if (res_next.hit_surface) {
                 hit_surface = true;
