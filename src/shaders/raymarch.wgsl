@@ -520,9 +520,9 @@ fn trace_clipmap_secondary(
                         let local_in_page = rel_c - vec3<f32>(pc) * p_l;
                         var jump_d: f32;
                         if (use_rails) {
-                            let r1 = read_l1_rail(p_slot, rail_info.idx1);
-                            let r2 = read_l1_rail(p_slot, rail_info.idx2);
-                            let r3 = read_l1_rail(p_slot, rail_info.idx3);
+                            let r1 = read_l1_rail(lmeta.origin_mod.w, tpc, rail_info.idx1);
+                            let r2 = read_l1_rail(lmeta.origin_mod.w, tpc, rail_info.idx2);
+                            let r3 = read_l1_rail(lmeta.origin_mod.w, tpc, rail_info.idx3);
                             jump_d = compute_3rail_jump(local_in_page, p_l, rail_info, r1, r2, r3);
                         } else {
                             jump_d = cell_exit_distance(local_in_page, dir, p_l);
@@ -560,9 +560,9 @@ fn trace_clipmap_secondary(
                             let local_in_cell = ip - vec3<f32>(cc) * b_l;
                             var jump_d: f32;
                             if (use_rails) {
-                                let r1 = read_l2_rail(c_slot, rail_info.idx1);
-                                let r2 = read_l2_rail(c_slot, rail_info.idx2);
-                                let r3 = read_l2_rail(c_slot, rail_info.idx3);
+                                let r1 = read_l2_rail(sub_idx, cc, rail_info.idx1);
+                                let r2 = read_l2_rail(sub_idx, cc, rail_info.idx2);
+                                let r3 = read_l2_rail(sub_idx, cc, rail_info.idx3);
                                 jump_d = compute_3rail_jump(local_in_cell, b_l, rail_info, r1, r2, r3);
                             } else {
                                 jump_d = cell_exit_distance(local_in_cell, dir, b_l);
@@ -748,9 +748,9 @@ fn trace_shadow(
                         let local_in_page = rel_c - vec3<f32>(pc) * p_l;
                         var jump_d: f32;
                         if (use_rails) {
-                            let r1 = read_l1_rail(p_slot, rail_info.idx1);
-                            let r2 = read_l1_rail(p_slot, rail_info.idx2);
-                            let r3 = read_l1_rail(p_slot, rail_info.idx3);
+                            let r1 = read_l1_rail(lmeta.origin_mod.w, tpc, rail_info.idx1);
+                            let r2 = read_l1_rail(lmeta.origin_mod.w, tpc, rail_info.idx2);
+                            let r3 = read_l1_rail(lmeta.origin_mod.w, tpc, rail_info.idx3);
                             jump_d = compute_3rail_jump(local_in_page, p_l, rail_info, r1, r2, r3);
                         } else {
                             jump_d = cell_exit_distance(local_in_page, light_dir, p_l);
@@ -788,9 +788,9 @@ fn trace_shadow(
                             let local_in_cell = ip - vec3<f32>(cc) * b_l;
                             var jump_d: f32;
                             if (use_rails) {
-                                let r1 = read_l2_rail(c_slot, rail_info.idx1);
-                                let r2 = read_l2_rail(c_slot, rail_info.idx2);
-                                let r3 = read_l2_rail(c_slot, rail_info.idx3);
+                                let r1 = read_l2_rail(sub_idx, cc, rail_info.idx1);
+                                let r2 = read_l2_rail(sub_idx, cc, rail_info.idx2);
+                                let r3 = read_l2_rail(sub_idx, cc, rail_info.idx3);
                                 jump_d = compute_3rail_jump(local_in_cell, b_l, rail_info, r1, r2, r3);
                             } else {
                                 jump_d = cell_exit_distance(local_in_cell, light_dir, b_l);
@@ -1534,9 +1534,9 @@ fn fs_prepass(in: VsOut) -> @location(0) f32 {
                             let local_in_page = rel_c - vec3<f32>(pc) * p_l;
                             var jump_d: f32;
                             if (use_rails) {
-                                let raw_r1 = read_l1_rail(p_slot, rail_info.idx1);
-                                let raw_r2 = read_l1_rail(p_slot, rail_info.idx2);
-                                let raw_r3 = read_l1_rail(p_slot, rail_info.idx3);
+                                let raw_r1 = read_l1_rail(lmeta.origin_mod.w, tpc, rail_info.idx1);
+                                let raw_r2 = read_l1_rail(lmeta.origin_mod.w, tpc, rail_info.idx2);
+                                let raw_r3 = read_l1_rail(lmeta.origin_mod.w, tpc, rail_info.idx3);
                                 let trim = select(0u, 1u, (t_cur * cone_slope) > p_l * 0.45);
                                 let r1 = select(0u, raw_r1 - trim, raw_r1 > trim);
                                 let r2 = select(0u, raw_r2 - trim, raw_r2 > trim);
@@ -1591,10 +1591,9 @@ fn fs_prepass(in: VsOut) -> @location(0) f32 {
                                 let local_in_cell = ip - vec3<f32>(cell_c) * b_l;
                                 var jump_d: f32;
                                 if (use_rails) {
-                                    let c_slot = sub_base + cell_idx;
-                                    let raw_r1 = read_l2_rail(c_slot, rail_info.idx1);
-                                    let raw_r2 = read_l2_rail(c_slot, rail_info.idx2);
-                                    let raw_r3 = read_l2_rail(c_slot, rail_info.idx3);
+                                    let raw_r1 = read_l2_rail(sub_idx, cell_c, rail_info.idx1);
+                                    let raw_r2 = read_l2_rail(sub_idx, cell_c, rail_info.idx2);
+                                    let raw_r3 = read_l2_rail(sub_idx, cell_c, rail_info.idx3);
                                     let trim = select(0u, 1u, (t_sp * cone_slope) > b_l * 0.45);
                                     let r1 = select(0u, raw_r1 - trim, raw_r1 > trim);
                                     let r2 = select(0u, raw_r2 - trim, raw_r2 > trim);
@@ -1733,8 +1732,10 @@ struct MarchBodyResult {
 
 // --- 26-Direction Cone-Safe 3-Rail Empty-Space Skipping Helpers ---
 
-const L1_RAIL_WORDS_RM: u32 = 5u;
-const L2_RAIL_WORDS_RM: u32 = 7u;
+const L1_RAIL_SLOTS_RM: u32 = 24u;
+const L1_WORDS_PER_SLOT_RM: u32 = 32768u;
+const MAX_SUB_PAGES_RM: u32 = 32768u;
+const L2_WORDS_PER_SUB_RM: u32 = 64u;
 
 struct RailRayInfo {
     idx1: u32,
@@ -1822,23 +1823,32 @@ fn build_rail_ray_info(rd: vec3<f32>) -> RailRayInfo {
     );
 }
 
-fn read_l1_rail(page_slot: u32, dir_idx: u32) -> u32 {
-    let base = page_slot * L1_RAIL_WORDS_RM;
-    let bit_pos = dir_idx * 6u;
-    let w = bit_pos >> 5u;
-    let b = bit_pos & 31u;
-    var val = l1_rails[base + w] >> b;
-    if (b > 26u) {
-        val = val | (l1_rails[base + w + 1u] << (32u - b));
-    }
-    return val & 63u;
+fn l1_swizzle_cell(tpx: u32, tpy: u32, tpz: u32) -> u32 {
+    let b_idx = ((tpz >> 2u) << 8u) | ((tpy >> 2u) << 4u) | (tpx >> 2u);
+    let l_idx = ((tpz & 3u) << 4u) | ((tpy & 3u) << 2u) | (tpx & 3u);
+    return (b_idx << 6u) | l_idx;
 }
 
-fn read_l2_rail(cell_slot: u32, dir_idx: u32) -> u32 {
-    let base = cell_slot * L2_RAIL_WORDS_RM;
-    let w = dir_idx >> 2u;
-    let shift = (dir_idx & 3u) * 8u;
-    return (l2_rails[base + w] >> shift) & 255u;
+fn l2_swizzle_cell(cx: u32, cy: u32, cz: u32) -> u32 {
+    let oct = ((cz >> 2u) << 2u) | ((cy >> 2u) << 1u) | (cx >> 2u);
+    let l_idx = ((cz & 3u) << 4u) | ((cy & 3u) << 2u) | (cx & 3u);
+    return (oct << 6u) | l_idx;
+}
+
+fn read_l1_rail(rail_slot_p1: u32, tpc: vec3<u32>, dir_idx: u32) -> u32 {
+    if (rail_slot_p1 == 0u) {
+        return 0u;
+    }
+    let rail_slot = rail_slot_p1 - 1u;
+    let cell = l1_swizzle_cell(tpc.x, tpc.y, tpc.z);
+    let word = (dir_idx * L1_RAIL_SLOTS_RM + rail_slot) * L1_WORDS_PER_SLOT_RM + (cell >> 3u);
+    return (l1_rails[word] >> ((cell & 7u) * 4u)) & 15u;
+}
+
+fn read_l2_rail(sub_idx: u32, cc: vec3<u32>, dir_idx: u32) -> u32 {
+    let cell = l2_swizzle_cell(cc.x, cc.y, cc.z);
+    let word = (dir_idx * MAX_SUB_PAGES_RM + sub_idx) * L2_WORDS_PER_SUB_RM + (cell >> 3u);
+    return (l2_rails[word] >> ((cell & 7u) * 4u)) & 15u;
 }
 
 fn axis_comp(v: vec3<f32>, ax: u32) -> f32 {
@@ -2017,9 +2027,9 @@ fn march_body_segment(
                         let local_in_page = rel_c - vec3<f32>(pc) * p_l;
                         var jump_d: f32;
                         if (use_rails) {
-                            let r1 = read_l1_rail(p_slot, rail_info.idx1);
-                            let r2 = read_l1_rail(p_slot, rail_info.idx2);
-                            let r3 = read_l1_rail(p_slot, rail_info.idx3);
+                            let r1 = read_l1_rail(lmeta.origin_mod.w, tpc, rail_info.idx1);
+                            let r2 = read_l1_rail(lmeta.origin_mod.w, tpc, rail_info.idx2);
+                            let r3 = read_l1_rail(lmeta.origin_mod.w, tpc, rail_info.idx3);
                             jump_d = compute_3rail_jump(local_in_page, p_l, rail_info, r1, r2, r3);
                         } else {
                             jump_d = cell_exit_distance(local_in_page, rd, p_l);
@@ -2090,10 +2100,9 @@ fn march_body_segment(
                             let local_in_cell = ip - vec3<f32>(cell_c) * b_l;
                             var jump_d: f32;
                             if (use_rails) {
-                                let c_slot = sub_base + cell_idx;
-                                let r1 = read_l2_rail(c_slot, rail_info.idx1);
-                                let r2 = read_l2_rail(c_slot, rail_info.idx2);
-                                let r3 = read_l2_rail(c_slot, rail_info.idx3);
+                                let r1 = read_l2_rail(sub_idx, cell_c, rail_info.idx1);
+                                let r2 = read_l2_rail(sub_idx, cell_c, rail_info.idx2);
+                                let r3 = read_l2_rail(sub_idx, cell_c, rail_info.idx3);
                                 jump_d = compute_3rail_jump(local_in_cell, b_l, rail_info, r1, r2, r3);
                             } else {
                                 jump_d = cell_exit_distance(local_in_cell, rd, b_l);

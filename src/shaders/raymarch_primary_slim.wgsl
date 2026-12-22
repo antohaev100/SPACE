@@ -100,8 +100,10 @@ const DEMAND_BRICK_LIST_OFF: u32 = 151560u;
 
 const MAX_TAIL_RAYS_LIMIT: u32 = 2796202u;
 const FAST_PASS_COST_CAP: u32 = 200u;
-const L1_RAIL_WORDS_RM: u32 = 5u;
-const L2_RAIL_WORDS_RM: u32 = 7u;
+const L1_RAIL_SLOTS_RM: u32 = 24u;
+const L1_WORDS_PER_SLOT_RM: u32 = 32768u;
+const MAX_SUB_PAGES_RM: u32 = 32768u;
+const L2_WORDS_PER_SUB_RM: u32 = 64u;
 
 @group(0) @binding(0) var<uniform> frame: FrameUniforms;
 @group(0) @binding(1) var<uniform> stars: array<StarGpu, 32>;
@@ -337,23 +339,32 @@ fn build_rail_ray_info(rd: vec3<f32>) -> RailRayInfo {
     );
 }
 
-fn read_l1_rail(page_slot: u32, dir_idx: u32) -> u32 {
-    let base = page_slot * L1_RAIL_WORDS_RM;
-    let bit_pos = dir_idx * 6u;
-    let w = bit_pos >> 5u;
-    let b = bit_pos & 31u;
-    var val = l1_rails[base + w] >> b;
-    if (b > 26u) {
-        val = val | (l1_rails[base + w + 1u] << (32u - b));
-    }
-    return val & 63u;
+fn l1_swizzle_cell(tpx: u32, tpy: u32, tpz: u32) -> u32 {
+    let b_idx = ((tpz >> 2u) << 8u) | ((tpy >> 2u) << 4u) | (tpx >> 2u);
+    let l_idx = ((tpz & 3u) << 4u) | ((tpy & 3u) << 2u) | (tpx & 3u);
+    return (b_idx << 6u) | l_idx;
 }
 
-fn read_l2_rail(cell_slot: u32, dir_idx: u32) -> u32 {
-    let base = cell_slot * L2_RAIL_WORDS_RM;
-    let w = dir_idx >> 2u;
-    let shift = (dir_idx & 3u) * 8u;
-    return (l2_rails[base + w] >> shift) & 255u;
+fn l2_swizzle_cell(cx: u32, cy: u32, cz: u32) -> u32 {
+    let oct = ((cz >> 2u) << 2u) | ((cy >> 2u) << 1u) | (cx >> 2u);
+    let l_idx = ((cz & 3u) << 4u) | ((cy & 3u) << 2u) | (cx & 3u);
+    return (oct << 6u) | l_idx;
+}
+
+fn read_l1_rail(rail_slot_p1: u32, tpc: vec3<u32>, dir_idx: u32) -> u32 {
+    if (rail_slot_p1 == 0u) {
+        return 0u;
+    }
+    let rail_slot = rail_slot_p1 - 1u;
+    let cell = l1_swizzle_cell(tpc.x, tpc.y, tpc.z);
+    let word = (dir_idx * L1_RAIL_SLOTS_RM + rail_slot) * L1_WORDS_PER_SLOT_RM + (cell >> 3u);
+    return (l1_rails[word] >> ((cell & 7u) * 4u)) & 15u;
+}
+
+fn read_l2_rail(sub_idx: u32, cc: vec3<u32>, dir_idx: u32) -> u32 {
+    let cell = l2_swizzle_cell(cc.x, cc.y, cc.z);
+    let word = (dir_idx * MAX_SUB_PAGES_RM + sub_idx) * L2_WORDS_PER_SUB_RM + (cell >> 3u);
+    return (l2_rails[word] >> ((cell & 7u) * 4u)) & 15u;
 }
 
 fn axis_comp(v: vec3<f32>, ax: u32) -> f32 {
@@ -597,6 +608,8 @@ fn march_clipmap_slim(
     var c_sp_loops: u32 = 0u;
     var c_cap_exits: u32 = 0u;
 
+    var empty_climb_l: u32 = 0u;
+
     for (var iter: u32 = 0u; iter < 300u; iter = iter + 1u) {
         if (t > t_limit) {
             break;
@@ -616,7 +629,11 @@ fn march_clipmap_slim(
         let min_s = max(target_voxel, cheb * (1.0 / 2900.0));
         let min_l = u32(clamp(floor(log2(min_s * 1000.0)), 0.0, 53.0));
 
-        var k = next_populated_level(occ_lo, occ_hi, min_l);
+        var k = next_populated_level(occ_lo, occ_hi, max(min_l, empty_climb_l));
+        if (k >= CLIPMAP_LEVELS && empty_climb_l > min_l) {
+            empty_climb_l = 0u;
+            k = next_populated_level(occ_lo, occ_hi, min_l);
+        }
         var handled_by_clipmap = false;
         var in_any_clipmap = false;
         var demanded_this_step = false;
@@ -636,8 +653,16 @@ fn march_clipmap_slim(
                 let tp = (page_c + lmeta.origin_mod.xyz) & vec3<u32>(63u);
                 let page_val = page_grids[k * PAGE_SLOTS_PER_LEVEL + tp.z * 4096u + tp.y * 64u + tp.x];
 
+                // If we climbed to a coarser level in open air and it is no longer empty, drop back to exact min_l!
+                if (page_val != GPU_PAGE_EMPTY && empty_climb_l > min_l) {
+                    empty_climb_l = 0u;
+                    k = next_populated_level(occ_lo, occ_hi, min_l);
+                    continue;
+                }
+
                 if (page_val == GPU_PAGE_EMPTY) {
                     var t_cur = t;
+                    let l1_slot_p1 = lmeta.origin_mod.w;
                     for (var dda: u32 = 0u; dda < 16u; dda = dda + 1u) {
                         let rel_c = rd * t_cur - lmeta.rel_origin_voxel.xyz;
                         if (any(rel_c < vec3<f32>(0.0)) || any(rel_c >= vec3<f32>(grid_span))) {
@@ -647,14 +672,15 @@ fn march_clipmap_slim(
                         let tpc = (pc + lmeta.origin_mod.xyz) & vec3<u32>(63u);
                         let p_slot = k * PAGE_SLOTS_PER_LEVEL + tpc.z * 4096u + tpc.y * 64u + tpc.x;
                         if (page_grids[p_slot] != GPU_PAGE_EMPTY) {
+                            empty_climb_l = 0u;
                             break;
                         }
                         let local_in_page = rel_c - vec3<f32>(pc) * p_l;
                         var jump_d: f32;
                         if (use_rails) {
-                            let r1 = read_l1_rail(p_slot, rail_info.idx1);
-                            let r2 = read_l1_rail(p_slot, rail_info.idx2);
-                            let r3 = read_l1_rail(p_slot, rail_info.idx3);
+                            let r1 = read_l1_rail(l1_slot_p1, tpc, rail_info.idx1);
+                            let r2 = read_l1_rail(l1_slot_p1, tpc, rail_info.idx2);
+                            let r3 = read_l1_rail(l1_slot_p1, tpc, rail_info.idx3);
                             jump_d = compute_3rail_jump(local_in_page, p_l, rail_info, r1, r2, r3);
                         } else {
                             jump_d = fast_cell_exit(local_in_page, p_l, rail_info);
@@ -663,6 +689,11 @@ fn march_clipmap_slim(
                         t_cur = t_cur + jump_d + max(s_l * 0.20, 1e-4);
                         cost = cost + 1u;
                         if (t_cur > t_limit || cost >= step_cost_cap) {
+                            break;
+                        }
+                        // EXIT_TO_PARENT: saturated open-air leap climbs immediately to k+1 (2x wider stride)!
+                        if (use_rails && jump_d >= p_l * 12.0 && (k + 1u) < CLIPMAP_LEVELS) {
+                            empty_climb_l = k + 1u;
                             break;
                         }
                     }
@@ -717,10 +748,9 @@ fn march_clipmap_slim(
                             let local_in_cell = ip - vec3<f32>(cell_c) * b_l;
                             var jump_d: f32;
                             if (use_rails) {
-                                let c_slot = sub_base + cell_idx;
-                                let r1 = read_l2_rail(c_slot, rail_info.idx1);
-                                let r2 = read_l2_rail(c_slot, rail_info.idx2);
-                                let r3 = read_l2_rail(c_slot, rail_info.idx3);
+                                let r1 = read_l2_rail(sub_idx, cell_c, rail_info.idx1);
+                                let r2 = read_l2_rail(sub_idx, cell_c, rail_info.idx2);
+                                let r3 = read_l2_rail(sub_idx, cell_c, rail_info.idx3);
                                 jump_d = compute_3rail_jump(local_in_cell, b_l, rail_info, r1, r2, r3);
                             } else {
                                 jump_d = fast_cell_exit(local_in_cell, b_l, rail_info);
@@ -855,6 +885,10 @@ fn march_clipmap_slim(
         }
 
         if (!handled_by_clipmap) {
+            if (empty_climb_l > min_l) {
+                empty_climb_l = 0u;
+                continue;
+            }
             if (in_any_clipmap) {
                 if (saw_solid) {
                     hit_surface = true;
@@ -1458,6 +1492,8 @@ fn fs_prepass_slim(in: VsOut) -> @location(0) f32 {
         var body_hit = false;
         var escaped = false;
 
+        var empty_climb_l: u32 = 0u;
+
         for (var iter: u32 = 0u; iter < 200u; iter = iter + 1u) {
             if (cost >= 420u) {
                 best_safe_t = min(best_safe_t, max(0.0, t_prev - max(t * cone_slope * 1.5, 0.25)));
@@ -1476,7 +1512,11 @@ fn fs_prepass_slim(in: VsOut) -> @location(0) f32 {
             let min_s = max(target_voxel, cheb * (1.0 / 2900.0));
             let min_l = u32(clamp(floor(log2(min_s * 1000.0)), 0.0, 53.0));
 
-            var k = next_populated_level(occ_lo, occ_hi, min_l);
+            var k = next_populated_level(occ_lo, occ_hi, max(min_l, empty_climb_l));
+            if (k >= CLIPMAP_LEVELS && empty_climb_l > min_l) {
+                empty_climb_l = 0u;
+                k = next_populated_level(occ_lo, occ_hi, min_l);
+            }
             var handled = false;
             var in_any_clipmap = false;
             while (k < CLIPMAP_LEVELS) {
@@ -1492,9 +1532,16 @@ fn fs_prepass_slim(in: VsOut) -> @location(0) f32 {
                     let tp = (page_c + lmeta.origin_mod.xyz) & vec3<u32>(63u);
                     let page_val = page_grids[k * PAGE_SLOTS_PER_LEVEL + tp.z * 4096u + tp.y * 64u + tp.x];
 
+                    if (page_val != GPU_PAGE_EMPTY && empty_climb_l > min_l) {
+                        empty_climb_l = 0u;
+                        k = next_populated_level(occ_lo, occ_hi, min_l);
+                        continue;
+                    }
+
                     if (page_val == GPU_PAGE_EMPTY) {
                         var t_cur = t;
                         var t_cur_prev = t_prev;
+                        let l1_slot_p1 = lmeta.origin_mod.w;
                         for (var dda: u32 = 0u; dda < 16u; dda = dda + 1u) {
                             let rel_c = rd * t_cur - lmeta.rel_origin_voxel.xyz;
                             if (any(rel_c < vec3<f32>(0.0)) || any(rel_c >= vec3<f32>(grid_span))) {
@@ -1504,14 +1551,15 @@ fn fs_prepass_slim(in: VsOut) -> @location(0) f32 {
                             let tpc = (pc + lmeta.origin_mod.xyz) & vec3<u32>(63u);
                             let p_slot = k * PAGE_SLOTS_PER_LEVEL + tpc.z * 4096u + tpc.y * 64u + tpc.x;
                             if (page_grids[p_slot] != GPU_PAGE_EMPTY) {
+                                empty_climb_l = 0u;
                                 break;
                             }
                             let local_in_page = rel_c - vec3<f32>(pc) * p_l;
                             var jump_d: f32;
                             if (use_rails) {
-                                let raw_r1 = read_l1_rail(p_slot, rail_info.idx1);
-                                let raw_r2 = read_l1_rail(p_slot, rail_info.idx2);
-                                let raw_r3 = read_l1_rail(p_slot, rail_info.idx3);
+                                let raw_r1 = read_l1_rail(l1_slot_p1, tpc, rail_info.idx1);
+                                let raw_r2 = read_l1_rail(l1_slot_p1, tpc, rail_info.idx2);
+                                let raw_r3 = read_l1_rail(l1_slot_p1, tpc, rail_info.idx3);
                                 let trim = select(0u, 1u, (t_cur * cone_slope) > p_l * 0.45);
                                 let r1 = select(0u, raw_r1 - trim, raw_r1 > trim);
                                 let r2 = select(0u, raw_r2 - trim, raw_r2 > trim);
@@ -1524,6 +1572,10 @@ fn fs_prepass_slim(in: VsOut) -> @location(0) f32 {
                             t_cur = t_cur + jump_d + max(s_l * 0.20, 1e-4);
                             cost = cost + 1u;
                             if (t_cur > t_limit || cost >= 420u) {
+                                break;
+                            }
+                            if (use_rails && jump_d >= p_l * 12.0 && (k + 1u) < CLIPMAP_LEVELS) {
+                                empty_climb_l = k + 1u;
                                 break;
                             }
                         }
@@ -1565,10 +1617,9 @@ fn fs_prepass_slim(in: VsOut) -> @location(0) f32 {
                                 let local_in_cell = ip - vec3<f32>(cell_c) * b_l;
                                 var jump_d: f32;
                                 if (use_rails) {
-                                    let c_slot = sub_base + cell_idx;
-                                    let raw_r1 = read_l2_rail(c_slot, rail_info.idx1);
-                                    let raw_r2 = read_l2_rail(c_slot, rail_info.idx2);
-                                    let raw_r3 = read_l2_rail(c_slot, rail_info.idx3);
+                                    let raw_r1 = read_l2_rail(sub_idx, cell_c, rail_info.idx1);
+                                    let raw_r2 = read_l2_rail(sub_idx, cell_c, rail_info.idx2);
+                                    let raw_r3 = read_l2_rail(sub_idx, cell_c, rail_info.idx3);
                                     let trim = select(0u, 1u, (t_sp * cone_slope) > b_l * 0.45);
                                     let r1 = select(0u, raw_r1 - trim, raw_r1 > trim);
                                     let r2 = select(0u, raw_r2 - trim, raw_r2 > trim);
@@ -1648,6 +1699,10 @@ fn fs_prepass_slim(in: VsOut) -> @location(0) f32 {
                 break;
             }
             if (!handled) {
+                if (empty_climb_l > min_l) {
+                    empty_climb_l = 0u;
+                    continue;
+                }
                 if (!in_any_clipmap) {
                     let d_sph = length(p - body_center) - body_radius;
                     if (d_sph > max_shell + r_cone * 1.2 && dot(rd, p - body_center) > 0.0) {
