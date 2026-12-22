@@ -1,7 +1,9 @@
-// Standalone Zero-SDF Slim Pass-1 Primary Traversal Compute Shader
+// Standalone Zero-SDF Slim Pass-1 & Pass-2 Clipmap Traversal Compute Shaders
 // NOT concatenated with sdf.wgsl -> minimal register footprint, maximum SM occupancy,
-// and ZERO workgroupBarrier() tile stalls (direct atomic append to tail_queue).
-// Any orbital ray outside active clipmaps defers cleanly to Pass 2 (cs_raymarch_tail).
+// and ZERO workgroupBarrier() stalls.
+// Both cs_raymarch_primary_slim (Pass 1) and cs_raymarch_tail_slim (Pass 2) live here.
+// Any ray that exits all active clipmaps (!in_any_clipmap, e.g. orbital/distant moon)
+// pushes cleanly to the back of tail_queue (tail_state[1]) for cs_raymarch_tail_analytic.
 
 struct FrameUniforms {
     cam_right_tan_half_fov: vec4<f32>,
@@ -49,6 +51,23 @@ struct TailRayState {
     px_masks: vec4<u32>,
     t_state: vec4<f32>,
     min_hit: vec4<u32>,
+};
+
+struct MarchSlimResult {
+    hit_surface: bool,
+    deferred_clipmap: bool,
+    deferred_analytic: bool,
+    t: f32,
+    cost: u32,
+    min_d: f32,
+    min_eps: f32,
+    min_t: f32,
+    min_brick_idx: u32,
+    min_level: u32,
+    min_local_frac: vec3<f32>,
+    hit_brick_idx: u32,
+    hit_level: u32,
+    hit_local_frac: vec3<f32>,
 };
 
 const CLIPMAP_LEVELS: u32 = 54u;
@@ -110,6 +129,11 @@ fn hash_mix(h_in: u32) -> u32 {
 fn pack_local_frac(v: vec3<f32>) -> u32 {
     let q = vec3<u32>(clamp(v, vec3<f32>(0.0), vec3<f32>(1.0)) * 1023.0 + 0.5);
     return (q.x & 1023u) | ((q.y & 1023u) << 10u) | ((q.z & 1023u) << 20u);
+}
+
+fn unpack_local_frac(p: u32) -> vec3<f32> {
+    let q = vec3<u32>(p & 1023u, (p >> 10u) & 1023u, (p >> 20u) & 1023u);
+    return vec3<f32>(q) * (1.0 / 1023.0);
 }
 
 fn next_populated_level(occ_lo: u32, occ_hi: u32, start_level: u32) -> u32 {
@@ -478,6 +502,424 @@ fn pack_gbuf_hit(
     return vec4<u32>(0u, 0xFFFFFFFFu, 0u, 0u);
 }
 
+fn pack_tail_state(
+    px: vec2<u32>,
+    skip_planets: u32,
+    skip_moons: u32,
+    best_kind: u32,
+    best_idx: u32,
+    attempt: u32,
+    cost: u32,
+    min_level: u32,
+    hit_star_idx: u32,
+    t: f32,
+    t_limit: f32,
+    nearest_star_t: f32,
+    min_d: f32,
+    min_t: f32,
+    min_eps: f32,
+    min_brick_idx: u32,
+    min_local_frac: vec3<f32>,
+) -> TailRayState {
+    let px_packed = (px.y << 16u) | (px.x & 0xFFFFu);
+    let star_packed = select(hit_star_idx & 0x3Fu, 63u, hit_star_idx == 0xFFFFFFFFu);
+    let meta_packed = (best_idx & 0x3Fu)
+        | ((best_kind & 0x3u) << 6u)
+        | ((attempt & 0x3u) << 8u)
+        | ((min(cost, 1023u) & 0x3FFu) << 10u)
+        | ((min(min_level, 63u) & 0x3Fu) << 20u)
+        | (star_packed << 26u);
+    return TailRayState(
+        vec4<u32>(px_packed, skip_planets, skip_moons, meta_packed),
+        vec4<f32>(t, t_limit, nearest_star_t, min_d),
+        vec4<u32>(
+            bitcast<u32>(min_t),
+            bitcast<u32>(min_eps),
+            min_brick_idx,
+            pack_local_frac(min_local_frac),
+        ),
+    );
+}
+
+fn march_clipmap_slim(
+    rd: vec3<f32>,
+    rail_info: RailRayInfo,
+    pixel_angle: f32,
+    occ_lo: u32,
+    occ_hi: u32,
+    use_rails: bool,
+    t_enter: f32,
+    t_limit: f32,
+    t_init: f32,
+    t_pre_init: f32,
+    cost_init: u32,
+    step_cost_cap: u32,
+    hard_cost_cap: u32,
+    allow_defer_clipmap: bool,
+    allow_defer_analytic: bool,
+    min_d_init: f32,
+    min_eps_init: f32,
+    min_t_init: f32,
+    min_brick_init: u32,
+    min_level_init: u32,
+    min_lfrac_init: vec3<f32>,
+    record_stats: bool,
+) -> MarchSlimResult {
+    var t = t_init;
+    var t_pre_cur = t_pre_init;
+    let can_pre_restart = (cost_init == 0u) && (t_pre_cur > t_enter);
+    var cost = cost_init;
+    var hit_surface = false;
+    var deferred_clipmap = false;
+    var deferred_analytic = false;
+    var demands_emitted: u32 = 0u;
+
+    var t_hit: f32 = 1e30;
+    var hit_brick_idx: u32 = 0xFFFFFFFFu;
+    var hit_level: u32 = CLIPMAP_LEVELS;
+    var hit_local_frac = vec3<f32>(0.5);
+
+    var min_d = min_d_init;
+    var min_eps = min_eps_init;
+    var min_t = min_t_init;
+    var min_brick_idx = min_brick_init;
+    var min_level = min_level_init;
+    var min_local_frac = min_lfrac_init;
+
+    var c_outer: u32 = 0u;
+    var c_fallbacks: u32 = 0u;
+    var c_l1_empty: u32 = 0u;
+    var c_l2_empty: u32 = 0u;
+    var c_brick_samples: u32 = 0u;
+    var c_analytic: u32 = 0u;
+    var c_pre_restart: u32 = 0u;
+    var c_brick_cells: u32 = 0u;
+    var c_sp_loops: u32 = 0u;
+    var c_cap_exits: u32 = 0u;
+
+    for (var iter: u32 = 0u; iter < 300u; iter = iter + 1u) {
+        if (t > t_limit) {
+            break;
+        }
+        if (cost >= step_cost_cap) {
+            c_cap_exits = c_cap_exits + 1u;
+            if (allow_defer_clipmap && cost < hard_cost_cap) {
+                deferred_clipmap = true;
+            }
+            break;
+        }
+        c_outer = c_outer + 1u;
+        let p = rd * t;
+
+        let target_voxel = max(0.001, t * pixel_angle * 0.875);
+        let cheb = max(abs(p.x), max(abs(p.y), abs(p.z)));
+        let min_s = max(target_voxel, cheb * (1.0 / 2900.0));
+        let min_l = u32(clamp(floor(log2(min_s * 1000.0)), 0.0, 53.0));
+
+        var k = next_populated_level(occ_lo, occ_hi, min_l);
+        var handled_by_clipmap = false;
+        var in_any_clipmap = false;
+        var demanded_this_step = false;
+        var saw_solid = false;
+        var solid_level: u32 = CLIPMAP_LEVELS;
+
+        while (k < CLIPMAP_LEVELS) {
+            let lmeta = level_metas[k];
+            let s_l = lmeta.rel_origin_voxel.w;
+            let b_l = s_l * 8.0;
+            let p_l = s_l * 64.0;
+            let grid_span = p_l * 64.0;
+            let rel = p - lmeta.rel_origin_voxel.xyz;
+            if (all(rel >= vec3<f32>(0.0)) && all(rel < vec3<f32>(grid_span))) {
+                in_any_clipmap = true;
+                let page_c = vec3<u32>(floor(rel / p_l));
+                let tp = (page_c + lmeta.origin_mod.xyz) & vec3<u32>(63u);
+                let page_val = page_grids[k * PAGE_SLOTS_PER_LEVEL + tp.z * 4096u + tp.y * 64u + tp.x];
+
+                if (page_val == GPU_PAGE_EMPTY) {
+                    var t_cur = t;
+                    for (var dda: u32 = 0u; dda < 16u; dda = dda + 1u) {
+                        let rel_c = rd * t_cur - lmeta.rel_origin_voxel.xyz;
+                        if (any(rel_c < vec3<f32>(0.0)) || any(rel_c >= vec3<f32>(grid_span))) {
+                            break;
+                        }
+                        let pc = vec3<u32>(floor(rel_c / p_l));
+                        let tpc = (pc + lmeta.origin_mod.xyz) & vec3<u32>(63u);
+                        let p_slot = k * PAGE_SLOTS_PER_LEVEL + tpc.z * 4096u + tpc.y * 64u + tpc.x;
+                        if (page_grids[p_slot] != GPU_PAGE_EMPTY) {
+                            break;
+                        }
+                        let local_in_page = rel_c - vec3<f32>(pc) * p_l;
+                        var jump_d: f32;
+                        if (use_rails) {
+                            let r1 = read_l1_rail(p_slot, rail_info.idx1);
+                            let r2 = read_l1_rail(p_slot, rail_info.idx2);
+                            let r3 = read_l1_rail(p_slot, rail_info.idx3);
+                            jump_d = compute_3rail_jump(local_in_page, p_l, rail_info, r1, r2, r3);
+                        } else {
+                            jump_d = fast_cell_exit(local_in_page, p_l, rail_info);
+                        }
+                        c_l1_empty = c_l1_empty + 1u;
+                        t_cur = t_cur + jump_d + max(s_l * 0.20, 1e-4);
+                        cost = cost + 1u;
+                        if (t_cur > t_limit || cost >= step_cost_cap) {
+                            break;
+                        }
+                    }
+                    t = t_cur;
+                    handled_by_clipmap = true;
+                    break;
+                } else if (page_val == GPU_PAGE_SURFACE_UNALLOC) {
+                    if (!demanded_this_step && demands_emitted < 6u) {
+                        emit_page_demand(k, tp);
+                        demanded_this_step = true;
+                        demands_emitted = demands_emitted + 1u;
+                    }
+                } else if (page_val == GPU_PAGE_SOLID) {
+                    if (iter == 0u && can_pre_restart && t_pre_cur > t_enter) {
+                        t_pre_cur = t_enter;
+                        t = t_enter;
+                        c_pre_restart = c_pre_restart + 1u;
+                        handled_by_clipmap = true;
+                        break;
+                    }
+                    if (!saw_solid) {
+                        saw_solid = true;
+                        solid_level = k;
+                    }
+                } else if (page_val >= GPU_PAGE_SUB_OFFSET) {
+                    c_sp_loops = c_sp_loops + 1u;
+                    let sub_idx = page_val - GPU_PAGE_SUB_OFFSET;
+                    let sub_base = sub_idx * SUB_PAGE_SLOTS;
+                    let page_min = lmeta.rel_origin_voxel.xyz + vec3<f32>(page_c) * p_l;
+                    let inv_bl = 1.0 / b_l;
+                    let cell_pad = max(s_l * 0.05, 1e-4);
+                    var t_sp = t;
+                    var sp_advanced = false;
+                    var sp_restarted = false;
+
+                    for (var sp_step: u32 = 0u; sp_step < 20u; sp_step = sp_step + 1u) {
+                        if (t_sp > t_limit || cost >= step_cost_cap) {
+                            break;
+                        }
+                        if (sp_step > 0u && (t_sp * pixel_angle * 0.875) > s_l * 2.15) {
+                            break;
+                        }
+                        let ip = rd * t_sp - page_min;
+                        if (any(ip < vec3<f32>(0.0)) || any(ip >= vec3<f32>(p_l))) {
+                            break;
+                        }
+                        let cell_c = min(vec3<u32>(floor(ip * inv_bl)), vec3<u32>(7u));
+                        let cell_idx = cell_c.z * 64u + cell_c.y * 8u + cell_c.x;
+                        let cell_val = sub_pages[sub_base + cell_idx];
+
+                        if (cell_val == GPU_CELL_EMPTY) {
+                            let local_in_cell = ip - vec3<f32>(cell_c) * b_l;
+                            var jump_d: f32;
+                            if (use_rails) {
+                                let c_slot = sub_base + cell_idx;
+                                let r1 = read_l2_rail(c_slot, rail_info.idx1);
+                                let r2 = read_l2_rail(c_slot, rail_info.idx2);
+                                let r3 = read_l2_rail(c_slot, rail_info.idx3);
+                                jump_d = compute_3rail_jump(local_in_cell, b_l, rail_info, r1, r2, r3);
+                            } else {
+                                jump_d = fast_cell_exit(local_in_cell, b_l, rail_info);
+                            }
+                            c_l2_empty = c_l2_empty + 1u;
+                            t_sp = t_sp + jump_d + cell_pad;
+                            cost = cost + 1u;
+                            sp_advanced = true;
+                        } else if ((cell_val & GPU_CELL_UNBAKED_FLAG) != 0u) {
+                            if (!demanded_this_step && demands_emitted < 6u) {
+                                emit_brick_demand(sub_idx, cell_idx);
+                                demanded_this_step = true;
+                                demands_emitted = demands_emitted + 1u;
+                            }
+                            break;
+                        } else if (cell_val == GPU_CELL_SOLID) {
+                            if (iter == 0u && sp_step == 0u && can_pre_restart && t_pre_cur > t_enter) {
+                                t_pre_cur = t_enter;
+                                t_sp = t_enter;
+                                c_pre_restart = c_pre_restart + 1u;
+                                sp_restarted = true;
+                                break;
+                            }
+                            if (!sp_advanced && !saw_solid) {
+                                saw_solid = true;
+                                solid_level = k;
+                            }
+                            break;
+                        } else if (cell_val >= GPU_CELL_BRICK_OFFSET && cell_val < GPU_CELL_UNBAKED_FLAG) {
+                            c_brick_cells = c_brick_cells + 1u;
+                            let brick_idx = cell_val - GPU_CELL_BRICK_OFFSET;
+                            let cell_min = page_min + vec3<f32>(cell_c) * b_l;
+                            var t_b = t_sp;
+                            var prev_d_b: f32 = 0.0;
+                            var prev_step_b: f32 = 0.0;
+                            var omega: f32 = 1.35;
+                            for (var bs: u32 = 0u; bs < 10u; bs = bs + 1u) {
+                                let local_frac = (rd * t_b - cell_min) * inv_bl;
+                                if (any(local_frac < vec3<f32>(0.0)) || any(local_frac >= vec3<f32>(1.0))) {
+                                    break;
+                                }
+                                cost = cost + 2u;
+                                c_brick_samples = c_brick_samples + 1u;
+                                let d = sample_brick_sdf(brick_idx, local_frac, s_l);
+                                if (iter == 0u && sp_step == 0u && bs == 0u && can_pre_restart && t_pre_cur > t_enter && d < 0.0) {
+                                    t_pre_cur = t_enter;
+                                    t_b = t_enter;
+                                    c_pre_restart = c_pre_restart + 1u;
+                                    sp_restarted = true;
+                                    break;
+                                }
+                                if (prev_step_b > 0.0 && (d + prev_d_b) < prev_step_b) {
+                                    t_b = t_b - (prev_step_b - prev_d_b);
+                                    prev_step_b = 0.0;
+                                    omega = 0.92;
+                                    continue;
+                                }
+                                let eps_b = max(0.0005, max(0.001, t_b * pixel_angle * 0.875) * 0.55);
+                                let brick_eps = max(eps_b, s_l * 0.14);
+                                if (d < brick_eps) {
+                                    var th_b = max(0.0, t_b + min(d, 0.0) * 0.90);
+                                    if (d < -brick_eps * 1.5) {
+                                        let lf2 = (rd * th_b - cell_min) * inv_bl;
+                                        if (all(lf2 >= vec3<f32>(0.0)) && all(lf2 < vec3<f32>(1.0))) {
+                                            c_brick_samples = c_brick_samples + 1u;
+                                            let d2 = sample_brick_sdf(brick_idx, lf2, s_l);
+                                            th_b = max(0.0, th_b + d2 * 0.85);
+                                        }
+                                    }
+                                    hit_surface = true;
+                                    t_hit = th_b;
+                                    hit_brick_idx = brick_idx;
+                                    hit_level = k;
+                                    hit_local_frac = clamp((rd * th_b - cell_min) * inv_bl, vec3<f32>(0.0), vec3<f32>(1.0));
+                                    break;
+                                }
+                                if (d < min_d) {
+                                    min_d = d;
+                                    min_eps = brick_eps;
+                                    min_t = t_b;
+                                    min_brick_idx = brick_idx;
+                                    min_level = k;
+                                    min_local_frac = clamp(local_frac, vec3<f32>(0.0), vec3<f32>(1.0));
+                                }
+                                let max_cell_step = fast_cell_exit(local_frac * b_l, b_l, rail_info) + cell_pad;
+                                let cur_omega = select(min(omega, 1.18), omega, d > s_l * 0.65);
+                                let step_d = max(d * cur_omega, brick_eps * 0.72);
+                                if (step_d >= max_cell_step) {
+                                    let safe_step = max(d * 0.96, brick_eps * 0.72);
+                                    if (safe_step >= max_cell_step) {
+                                        t_b = t_b + max_cell_step;
+                                        break;
+                                    }
+                                    t_b = t_b + safe_step;
+                                    prev_step_b = 0.0;
+                                    prev_d_b = d;
+                                    if (t_b > t_limit || cost >= step_cost_cap) {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                t_b = t_b + step_d;
+                                prev_step_b = step_d;
+                                prev_d_b = d;
+                                if (t_b > t_limit || cost >= step_cost_cap) {
+                                    break;
+                                }
+                            }
+                            t_sp = t_b;
+                            sp_advanced = true;
+                            if (hit_surface || sp_restarted) {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+
+                    if (sp_advanced || hit_surface || sp_restarted) {
+                        t = t_sp;
+                        handled_by_clipmap = true;
+                        break;
+                    }
+                }
+            }
+            c_fallbacks = c_fallbacks + 1u;
+            k = next_populated_level(occ_lo, occ_hi, k + 1u);
+        }
+
+        if (hit_surface) {
+            break;
+        }
+
+        if (!handled_by_clipmap) {
+            if (in_any_clipmap) {
+                if (saw_solid) {
+                    hit_surface = true;
+                    t_hit = select(t, min_t, min_d < 1e20);
+                    hit_brick_idx = min_brick_idx;
+                    hit_level = select(solid_level, min_level, min_d < 1e20);
+                    hit_local_frac = min_local_frac;
+                    break;
+                }
+                cost = cost + 4u;
+                t = t + max(target_voxel * 12.0, 0.25);
+            } else {
+                // Outside all active clipmaps (orbital / distant moon): hand off cleanly to analytic fallback!
+                c_analytic = c_analytic + 1u;
+                if (allow_defer_analytic) {
+                    deferred_analytic = true;
+                }
+                break;
+            }
+        }
+    }
+
+    if (!hit_surface && !deferred_clipmap && !deferred_analytic && min_d < min_eps * 8.0) {
+        hit_surface = true;
+        t_hit = min_t;
+        hit_brick_idx = min_brick_idx;
+        hit_level = min_level;
+        hit_local_frac = min_local_frac;
+    }
+
+    if (record_stats) {
+        atomicAdd(&tail_state[4], c_outer);
+        atomicAdd(&tail_state[5], c_fallbacks);
+        atomicAdd(&tail_state[6], c_l1_empty);
+        atomicAdd(&tail_state[7], c_l2_empty);
+        atomicAdd(&tail_state[8], c_brick_samples);
+        atomicAdd(&tail_state[9], c_analytic);
+        atomicAdd(&tail_state[10], c_pre_restart);
+        if (hit_surface) {
+            atomicAdd(&tail_state[11], 1u);
+        }
+        atomicAdd(&tail_state[12], c_brick_cells);
+        atomicAdd(&tail_state[13], c_sp_loops);
+        atomicAdd(&tail_state[14], c_cap_exits);
+    }
+
+    return MarchSlimResult(
+        hit_surface,
+        deferred_clipmap,
+        deferred_analytic,
+        select(t, t_hit, hit_surface),
+        cost,
+        min_d,
+        min_eps,
+        min_t,
+        min_brick_idx,
+        min_level,
+        min_local_frac,
+        hit_brick_idx,
+        hit_level,
+        hit_local_frac,
+    );
+}
+
+/// Pass 1 (Zero-SDF Slim Primary Traversal): minimal registers, zero workgroupBarrier stalls.
 @compute @workgroup_size(8, 8, 1)
 fn cs_raymarch_primary_slim(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dims = frame.occupancy.zw;
@@ -494,7 +936,8 @@ fn cs_raymarch_primary_slim(@builtin(global_invocation_id) gid: vec3<u32>) {
     let cost_cap = select(720u, 240u, (ablation & 128u) != 0u);
     let base_fast_cap = select(FAST_PASS_COST_CAP, 80u, (ablation & 8192u) != 0u);
     let fast_cap = min(base_fast_cap, cost_cap);
-    let allow_defer = (cost_cap > fast_cap) && ((ablation & 4096u) == 0u);
+    let allow_tail = (ablation & 4096u) == 0u;
+    let allow_defer_clipmap = (cost_cap > fast_cap) && allow_tail;
 
     let uv = (vec2<f32>(gid.xy) + vec2<f32>(0.5)) / vec2<f32>(dims);
     let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
@@ -524,19 +967,19 @@ fn cs_raymarch_primary_slim(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
+    // 2x2 bilinear-footprint conservative minimum start distance from quarter-res depth pre-pass
     var t_pre: f32 = 0.0;
     if ((ablation & 256u) == 0u) {
         let pre_dim = vec2<i32>(textureDimensions(prepass_tex));
         let max_c = pre_dim - vec2<i32>(1);
-        let center_c = clamp(vec2<i32>(uv * vec2<f32>(pre_dim)), vec2<i32>(0), max_c);
-        var t_min_pre: f32 = 1e20;
-        for (var oy: i32 = -1; oy <= 1; oy = oy + 1) {
-            for (var ox: i32 = -1; ox <= 1; ox = ox + 1) {
-                let c = clamp(center_c + vec2<i32>(ox, oy), vec2<i32>(0), max_c);
-                t_min_pre = min(t_min_pre, textureLoad(prepass_tex, c, 0).r);
-            }
-        }
-        t_pre = t_min_pre;
+        let f_c = uv * vec2<f32>(pre_dim) - vec2<f32>(0.5);
+        let c0 = clamp(vec2<i32>(floor(f_c)), vec2<i32>(0), max_c);
+        let c1 = min(c0 + vec2<i32>(1), max_c);
+        let t00 = textureLoad(prepass_tex, c0, 0).r;
+        let t10 = textureLoad(prepass_tex, vec2<i32>(c1.x, c0.y), 0).r;
+        let t01 = textureLoad(prepass_tex, vec2<i32>(c0.x, c1.y), 0).r;
+        let t11 = textureLoad(prepass_tex, c1, 0).r;
+        t_pre = min(min(t00, t10), min(t01, t11));
     }
 
     if (t_pre > 1e19) {
@@ -557,7 +1000,16 @@ fn cs_raymarch_primary_slim(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
+    if (count_stats) {
+        if (t_pre <= 0.01) {
+            atomicAdd(&tail_state[2], 1u);
+        } else {
+            atomicAdd(&tail_state[3], 1u);
+        }
+    }
+
     let rail_info = build_rail_ray_info(rd);
+    let max_tail = min(dims.x * dims.y, MAX_TAIL_RAYS_LIMIT);
 
     var hit_surface = false;
     var t_hit: f32 = 1e30;
@@ -566,17 +1018,6 @@ fn cs_raymarch_primary_slim(@builtin(global_invocation_id) gid: vec3<u32>) {
     var hit_local_frac = vec3<f32>(0.5);
     var target_kind: u32 = 0u;
     var target_idx: u32 = 0u;
-
-    var c_outer: u32 = 0u;
-    var c_fallbacks: u32 = 0u;
-    var c_l1_empty: u32 = 0u;
-    var c_l2_empty: u32 = 0u;
-    var c_brick_samples: u32 = 0u;
-    var c_analytic: u32 = 0u;
-    var c_pre_restart: u32 = 0u;
-    var c_brick_cells: u32 = 0u;
-    var c_sp_loops: u32 = 0u;
-    var c_cap_exits: u32 = 0u;
 
     var skip_mask_planets: u32 = 0u;
     var skip_mask_moons: u32 = 0u;
@@ -596,384 +1037,302 @@ fn cs_raymarch_primary_slim(@builtin(global_invocation_id) gid: vec3<u32>) {
 
         let t_enter = pick.z;
         let t_limit = min(pick.w, nearest_star_t);
-        var t = max(t_enter, t_pre);
-        if (t > t_limit) {
+        let t_start = max(t_enter, t_pre);
+        if (t_start > t_limit) {
             continue;
         }
 
-        var t_pre_cur = t_pre;
-        let can_pre_restart = t_pre_cur > t_enter;
-        var cost: u32 = 0u;
-        var deferred = false;
-        var demands_emitted: u32 = 0u;
+        let res = march_clipmap_slim(
+            rd,
+            rail_info,
+            pixel_angle,
+            occ_lo,
+            occ_hi,
+            use_rails,
+            t_enter,
+            t_limit,
+            t_start,
+            t_pre,
+            0u,
+            fast_cap,
+            cost_cap,
+            allow_defer_clipmap,
+            allow_tail,
+            1e30,
+            1.0,
+            t_enter,
+            0xFFFFFFFFu,
+            CLIPMAP_LEVELS,
+            vec3<f32>(0.5),
+            count_stats,
+        );
 
-        var min_d: f32 = 1e30;
-        var min_eps: f32 = 1.0;
-        var min_t: f32 = t_enter;
-        var min_brick_idx: u32 = 0xFFFFFFFFu;
-        var min_level: u32 = CLIPMAP_LEVELS;
-        var min_local_frac = vec3<f32>(0.5);
-
-        for (var iter: u32 = 0u; iter < 300u; iter = iter + 1u) {
-            if (t > t_limit) {
-                break;
-            }
-            if (cost >= fast_cap) {
-                c_cap_exits = c_cap_exits + 1u;
-                if (allow_defer && cost < cost_cap) {
-                    deferred = true;
+        if (res.deferred_clipmap || res.deferred_analytic) {
+            let payload = pack_tail_state(
+                gid.xy,
+                skip_mask_planets,
+                skip_mask_moons,
+                best_kind,
+                best_idx,
+                attempt,
+                res.cost,
+                res.min_level,
+                hit_star_idx,
+                res.t,
+                t_limit,
+                nearest_star_t,
+                res.min_d,
+                res.min_t,
+                res.min_eps,
+                res.min_brick_idx,
+                res.min_local_frac,
+            );
+            if (res.deferred_analytic) {
+                let slot = atomicAdd(&tail_state[1], 1u);
+                if (slot < max_tail) {
+                    tail_queue[max_tail - 1u - slot] = payload;
+                    return;
                 }
-                break;
-            }
-            c_outer = c_outer + 1u;
-            let p = rd * t;
-
-            let target_voxel = max(0.001, t * pixel_angle * 0.875);
-            let cheb = max(abs(p.x), max(abs(p.y), abs(p.z)));
-            let min_s = max(target_voxel, cheb * (1.0 / 2900.0));
-            let min_l = u32(clamp(floor(log2(min_s * 1000.0)), 0.0, 53.0));
-
-            var k = next_populated_level(occ_lo, occ_hi, min_l);
-            var handled_by_clipmap = false;
-            var in_any_clipmap = false;
-            var demanded_this_step = false;
-            var saw_solid = false;
-            var solid_level: u32 = CLIPMAP_LEVELS;
-
-            while (k < CLIPMAP_LEVELS) {
-                let lmeta = level_metas[k];
-                let s_l = lmeta.rel_origin_voxel.w;
-                let b_l = s_l * 8.0;
-                let p_l = s_l * 64.0;
-                let grid_span = p_l * 64.0;
-                let rel = p - lmeta.rel_origin_voxel.xyz;
-                if (all(rel >= vec3<f32>(0.0)) && all(rel < vec3<f32>(grid_span))) {
-                    in_any_clipmap = true;
-                    let page_c = vec3<u32>(floor(rel / p_l));
-                    let tp = (page_c + lmeta.origin_mod.xyz) & vec3<u32>(63u);
-                    let page_val = page_grids[k * PAGE_SLOTS_PER_LEVEL + tp.z * 4096u + tp.y * 64u + tp.x];
-
-                    if (page_val == GPU_PAGE_EMPTY) {
-                        var t_cur = t;
-                        for (var dda: u32 = 0u; dda < 16u; dda = dda + 1u) {
-                            let rel_c = rd * t_cur - lmeta.rel_origin_voxel.xyz;
-                            if (any(rel_c < vec3<f32>(0.0)) || any(rel_c >= vec3<f32>(grid_span))) {
-                                break;
-                            }
-                            let pc = vec3<u32>(floor(rel_c / p_l));
-                            let tpc = (pc + lmeta.origin_mod.xyz) & vec3<u32>(63u);
-                            let p_slot = k * PAGE_SLOTS_PER_LEVEL + tpc.z * 4096u + tpc.y * 64u + tpc.x;
-                            if (page_grids[p_slot] != GPU_PAGE_EMPTY) {
-                                break;
-                            }
-                            let local_in_page = rel_c - vec3<f32>(pc) * p_l;
-                            var jump_d: f32;
-                            if (use_rails) {
-                                let r1 = read_l1_rail(p_slot, rail_info.idx1);
-                                let r2 = read_l1_rail(p_slot, rail_info.idx2);
-                                let r3 = read_l1_rail(p_slot, rail_info.idx3);
-                                jump_d = compute_3rail_jump(local_in_page, p_l, rail_info, r1, r2, r3);
-                            } else {
-                                jump_d = fast_cell_exit(local_in_page, p_l, rail_info);
-                            }
-                            c_l1_empty = c_l1_empty + 1u;
-                            t_cur = t_cur + jump_d + max(s_l * 0.20, 1e-4);
-                            cost = cost + 1u;
-                            if (t_cur > t_limit || cost >= fast_cap) {
-                                break;
-                            }
-                        }
-                        t = t_cur;
-                        handled_by_clipmap = true;
-                        break;
-                    } else if (page_val == GPU_PAGE_SURFACE_UNALLOC) {
-                        if (!demanded_this_step && demands_emitted < 6u) {
-                            emit_page_demand(k, tp);
-                            demanded_this_step = true;
-                            demands_emitted = demands_emitted + 1u;
-                        }
-                    } else if (page_val == GPU_PAGE_SOLID) {
-                        if (iter == 0u && can_pre_restart && t_pre_cur > t_enter) {
-                            t_pre_cur = t_enter;
-                            t = t_enter;
-                            c_pre_restart = c_pre_restart + 1u;
-                            handled_by_clipmap = true;
-                            break;
-                        }
-                        if (!saw_solid) {
-                            saw_solid = true;
-                            solid_level = k;
-                        }
-                    } else if (page_val >= GPU_PAGE_SUB_OFFSET) {
-                        c_sp_loops = c_sp_loops + 1u;
-                        let sub_idx = page_val - GPU_PAGE_SUB_OFFSET;
-                        let sub_base = sub_idx * SUB_PAGE_SLOTS;
-                        let page_min = lmeta.rel_origin_voxel.xyz + vec3<f32>(page_c) * p_l;
-                        let inv_bl = 1.0 / b_l;
-                        let cell_pad = max(s_l * 0.05, 1e-4);
-                        var t_sp = t;
-                        var sp_advanced = false;
-                        var sp_restarted = false;
-
-                        for (var sp_step: u32 = 0u; sp_step < 20u; sp_step = sp_step + 1u) {
-                            if (t_sp > t_limit || cost >= fast_cap) {
-                                break;
-                            }
-                            if (sp_step > 0u && (t_sp * pixel_angle * 0.875) > s_l * 2.15) {
-                                break;
-                            }
-                            let ip = rd * t_sp - page_min;
-                            if (any(ip < vec3<f32>(0.0)) || any(ip >= vec3<f32>(p_l))) {
-                                break;
-                            }
-                            let cell_c = min(vec3<u32>(floor(ip * inv_bl)), vec3<u32>(7u));
-                            let cell_idx = cell_c.z * 64u + cell_c.y * 8u + cell_c.x;
-                            let cell_val = sub_pages[sub_base + cell_idx];
-
-                            if (cell_val == GPU_CELL_EMPTY) {
-                                let local_in_cell = ip - vec3<f32>(cell_c) * b_l;
-                                var jump_d: f32;
-                                if (use_rails) {
-                                    let c_slot = sub_base + cell_idx;
-                                    let r1 = read_l2_rail(c_slot, rail_info.idx1);
-                                    let r2 = read_l2_rail(c_slot, rail_info.idx2);
-                                    let r3 = read_l2_rail(c_slot, rail_info.idx3);
-                                    jump_d = compute_3rail_jump(local_in_cell, b_l, rail_info, r1, r2, r3);
-                                } else {
-                                    jump_d = fast_cell_exit(local_in_cell, b_l, rail_info);
-                                }
-                                c_l2_empty = c_l2_empty + 1u;
-                                t_sp = t_sp + jump_d + cell_pad;
-                                cost = cost + 1u;
-                                sp_advanced = true;
-                            } else if ((cell_val & GPU_CELL_UNBAKED_FLAG) != 0u) {
-                                if (!demanded_this_step && demands_emitted < 6u) {
-                                    emit_brick_demand(sub_idx, cell_idx);
-                                    demanded_this_step = true;
-                                    demands_emitted = demands_emitted + 1u;
-                                }
-                                break;
-                            } else if (cell_val == GPU_CELL_SOLID) {
-                                if (iter == 0u && sp_step == 0u && can_pre_restart && t_pre_cur > t_enter) {
-                                    t_pre_cur = t_enter;
-                                    t_sp = t_enter;
-                                    c_pre_restart = c_pre_restart + 1u;
-                                    sp_restarted = true;
-                                    break;
-                                }
-                                if (!sp_advanced && !saw_solid) {
-                                    saw_solid = true;
-                                    solid_level = k;
-                                }
-                                break;
-                            } else if (cell_val >= GPU_CELL_BRICK_OFFSET && cell_val < GPU_CELL_UNBAKED_FLAG) {
-                                c_brick_cells = c_brick_cells + 1u;
-                                let brick_idx = cell_val - GPU_CELL_BRICK_OFFSET;
-                                let cell_min = page_min + vec3<f32>(cell_c) * b_l;
-                                var t_b = t_sp;
-                                var prev_d_b: f32 = 0.0;
-                                var prev_step_b: f32 = 0.0;
-                                var omega: f32 = 1.35;
-                                for (var bs: u32 = 0u; bs < 10u; bs = bs + 1u) {
-                                    let local_frac = (rd * t_b - cell_min) * inv_bl;
-                                    if (any(local_frac < vec3<f32>(0.0)) || any(local_frac >= vec3<f32>(1.0))) {
-                                        break;
-                                    }
-                                    cost = cost + 2u;
-                                    c_brick_samples = c_brick_samples + 1u;
-                                    let d = sample_brick_sdf(brick_idx, local_frac, s_l);
-                                    if (iter == 0u && sp_step == 0u && bs == 0u && can_pre_restart && t_pre_cur > t_enter && d < 0.0) {
-                                        t_pre_cur = t_enter;
-                                        t_b = t_enter;
-                                        c_pre_restart = c_pre_restart + 1u;
-                                        sp_restarted = true;
-                                        break;
-                                    }
-                                    if (prev_step_b > 0.0 && (d + prev_d_b) < prev_step_b) {
-                                        t_b = t_b - (prev_step_b - prev_d_b);
-                                        prev_step_b = 0.0;
-                                        omega = 0.92;
-                                        continue;
-                                    }
-                                    let eps_b = max(0.0005, max(0.001, t_b * pixel_angle * 0.875) * 0.55);
-                                    let brick_eps = max(eps_b, s_l * 0.14);
-                                    if (d < brick_eps) {
-                                        var th_b = max(0.0, t_b + min(d, 0.0) * 0.90);
-                                        if (d < -brick_eps * 1.5) {
-                                            let lf2 = (rd * th_b - cell_min) * inv_bl;
-                                            if (all(lf2 >= vec3<f32>(0.0)) && all(lf2 < vec3<f32>(1.0))) {
-                                                c_brick_samples = c_brick_samples + 1u;
-                                                let d2 = sample_brick_sdf(brick_idx, lf2, s_l);
-                                                th_b = max(0.0, th_b + d2 * 0.85);
-                                            }
-                                        }
-                                        hit_surface = true;
-                                        t_hit = th_b;
-                                        hit_brick_idx = brick_idx;
-                                        hit_level = k;
-                                        hit_local_frac = clamp((rd * th_b - cell_min) * inv_bl, vec3<f32>(0.0), vec3<f32>(1.0));
-                                        break;
-                                    }
-                                    if (d < min_d) {
-                                        min_d = d;
-                                        min_eps = brick_eps;
-                                        min_t = t_b;
-                                        min_brick_idx = brick_idx;
-                                        min_level = k;
-                                        min_local_frac = clamp(local_frac, vec3<f32>(0.0), vec3<f32>(1.0));
-                                    }
-                                    let max_cell_step = fast_cell_exit(local_frac * b_l, b_l, rail_info) + cell_pad;
-                                    let cur_omega = select(min(omega, 1.18), omega, d > s_l * 0.65);
-                                    let step_d = max(d * cur_omega, brick_eps * 0.72);
-                                    if (step_d >= max_cell_step) {
-                                        let safe_step = max(d * 0.96, brick_eps * 0.72);
-                                        if (safe_step >= max_cell_step) {
-                                            t_b = t_b + max_cell_step;
-                                            break;
-                                        }
-                                        t_b = t_b + safe_step;
-                                        prev_step_b = 0.0;
-                                        prev_d_b = d;
-                                        if (t_b > t_limit || cost >= fast_cap) {
-                                            break;
-                                        }
-                                        continue;
-                                    }
-                                    t_b = t_b + step_d;
-                                    prev_step_b = step_d;
-                                    prev_d_b = d;
-                                    if (t_b > t_limit || cost >= fast_cap) {
-                                        break;
-                                    }
-                                }
-                                t_sp = t_b;
-                                sp_advanced = true;
-                                if (hit_surface || sp_restarted) {
-                                    break;
-                                }
-                            } else {
-                                break;
-                            }
-                        }
-
-                        if (sp_advanced || hit_surface || sp_restarted) {
-                            t = t_sp;
-                            handled_by_clipmap = true;
-                            break;
-                        }
-                    }
-                }
-                c_fallbacks = c_fallbacks + 1u;
-                k = next_populated_level(occ_lo, occ_hi, k + 1u);
-            }
-
-            if (hit_surface) {
-                break;
-            }
-
-            if (!handled_by_clipmap) {
-                if (in_any_clipmap) {
-                    if (saw_solid) {
-                        hit_surface = true;
-                        t_hit = select(t, min_t, min_d < 1e20);
-                        hit_brick_idx = min_brick_idx;
-                        hit_level = select(solid_level, min_level, min_d < 1e20);
-                        hit_local_frac = min_local_frac;
-                        break;
-                    }
-                    cost = cost + 4u;
-                    t = t + max(target_voxel * 12.0, 0.25);
-                } else {
-                    // Outside all active clipmaps (orbital ray): defer cleanly to Pass 2 analytical fallback!
-                    c_analytic = c_analytic + 1u;
-                    if (allow_defer) {
-                        deferred = true;
-                    }
-                    break;
+            } else {
+                let slot = atomicAdd(&tail_state[0], 1u);
+                if (slot < max_tail) {
+                    tail_queue[slot] = payload;
+                    return;
                 }
             }
-        }
-
-        if (!hit_surface && !deferred && min_d < min_eps * 8.0) {
-            hit_surface = true;
-            t_hit = min_t;
-            hit_brick_idx = min_brick_idx;
-            hit_level = min_level;
-            hit_local_frac = min_local_frac;
-        }
-
-        if (deferred) {
-            let max_tail = min(dims.x * dims.y, MAX_TAIL_RAYS_LIMIT);
-            let slot = atomicAdd(&tail_state[0], 1u);
-            if (slot < max_tail) {
-                let px_packed = (gid.y << 16u) | (gid.x & 0xFFFFu);
-                let star_packed = select(hit_star_idx & 0x3Fu, 63u, hit_star_idx == 0xFFFFFFFFu);
-                let meta_packed = (best_idx & 0x3Fu)
-                    | ((best_kind & 0x3u) << 6u)
-                    | ((attempt & 0x3u) << 8u)
-                    | ((min(cost, 1023u) & 0x3FFu) << 10u)
-                    | ((min(min_level, 63u) & 0x3Fu) << 20u)
-                    | (star_packed << 26u);
-                tail_queue[slot] = TailRayState(
-                    vec4<u32>(px_packed, skip_mask_planets, skip_mask_moons, meta_packed),
-                    vec4<f32>(t, t_limit, nearest_star_t, min_d),
-                    vec4<u32>(
-                        bitcast<u32>(min_t),
-                        bitcast<u32>(min_eps),
-                        min_brick_idx,
-                        pack_local_frac(min_local_frac),
-                    ),
-                );
-                if (count_stats) {
-                    atomicAdd(&tail_state[4], c_outer);
-                    atomicAdd(&tail_state[5], c_fallbacks);
-                    atomicAdd(&tail_state[6], c_l1_empty);
-                    atomicAdd(&tail_state[7], c_l2_empty);
-                    atomicAdd(&tail_state[8], c_brick_samples);
-                    atomicAdd(&tail_state[9], c_analytic);
-                    atomicAdd(&tail_state[10], c_pre_restart);
-                    atomicAdd(&tail_state[12], c_brick_cells);
-                    atomicAdd(&tail_state[13], c_sp_loops);
-                    atomicAdd(&tail_state[14], c_cap_exits);
-                }
-                return;
-            }
-            if (min_d < min_eps * 2.5) {
+            if (res.min_d < res.min_eps * 2.5) {
                 hit_surface = true;
-                t_hit = min_t;
-                hit_brick_idx = min_brick_idx;
-                hit_level = min_level;
-                hit_local_frac = min_local_frac;
+                t_hit = res.min_t;
+                hit_brick_idx = res.min_brick_idx;
+                hit_level = res.min_level;
+                hit_local_frac = res.min_local_frac;
                 target_kind = best_kind;
                 target_idx = best_idx;
             }
             break;
         }
 
-        if (hit_surface) {
+        if (res.hit_surface) {
+            hit_surface = true;
+            t_hit = res.t;
+            hit_brick_idx = res.hit_brick_idx;
+            hit_level = res.hit_level;
+            hit_local_frac = res.hit_local_frac;
             target_kind = best_kind;
             target_idx = best_idx;
             break;
         }
     }
 
-    if (count_stats) {
-        atomicAdd(&tail_state[4], c_outer);
-        atomicAdd(&tail_state[5], c_fallbacks);
-        atomicAdd(&tail_state[6], c_l1_empty);
-        atomicAdd(&tail_state[7], c_l2_empty);
-        atomicAdd(&tail_state[8], c_brick_samples);
-        atomicAdd(&tail_state[9], c_analytic);
-        atomicAdd(&tail_state[10], c_pre_restart);
-        if (hit_surface) {
-            atomicAdd(&tail_state[11], 1u);
-        }
-        atomicAdd(&tail_state[12], c_brick_cells);
-        atomicAdd(&tail_state[13], c_sp_loops);
-        atomicAdd(&tail_state[14], c_cap_exits);
+    gbuf[gid.y * dims.x + gid.x] = pack_gbuf_hit(
+        hit_surface,
+        t_hit,
+        hit_brick_idx,
+        hit_level,
+        hit_local_frac,
+        target_kind,
+        target_idx,
+        nearest_star_t,
+        hit_star_idx,
+    );
+}
+
+/// Pass 2 (Zero-SDF Slim Clipmap Tail Traversal): resumes compacted grazing tail rays with minimal registers!
+/// If any ray exits all active clipmaps (!in_any_clipmap), hands off to back of tail_queue (tail_state[1]).
+@compute @workgroup_size(64, 1, 1)
+fn cs_raymarch_tail_slim(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    let dims = frame.occupancy.zw;
+    let max_tail = min(dims.x * dims.y, MAX_TAIL_RAYS_LIMIT);
+    let cnt = min(atomicLoad(&tail_state[0]), max_tail);
+    if (idx >= cnt) {
+        return;
     }
 
-    gbuf[gid.y * dims.x + gid.x] = pack_gbuf_hit(
+    let st = tail_queue[idx];
+    let px = vec2<u32>(st.px_masks.x & 0xFFFFu, st.px_masks.x >> 16u);
+    if (px.x >= dims.x || px.y >= dims.y) {
+        return;
+    }
+
+    let uv = (vec2<f32>(px) + vec2<f32>(0.5)) / vec2<f32>(dims);
+    let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    let tan_half_fov = frame.cam_right_tan_half_fov.w;
+    let aspect = frame.cam_up_aspect.w;
+    let rd = normalize(
+        frame.cam_fwd_player_scale.xyz
+        + frame.cam_right_tan_half_fov.xyz * (ndc.x * aspect * tan_half_fov)
+        + frame.cam_up_aspect.xyz * (ndc.y * tan_half_fov)
+    );
+
+    let pixel_angle = frame.pixel_angle_res_time.x;
+    let occ_lo = frame.occupancy.x;
+    let occ_hi = frame.occupancy.y;
+    let ablation = frame.counts.w;
+    let use_rails = (ablation & 2048u) == 0u;
+    let cost_cap = select(720u, 240u, (ablation & 128u) != 0u);
+    let rail_info = build_rail_ray_info(rd);
+
+    var skip_mask_planets = st.px_masks.y;
+    var skip_mask_moons = st.px_masks.z;
+    let meta_packed = st.px_masks.w;
+    let cur_idx = meta_packed & 0x3Fu;
+    let cur_kind = (meta_packed >> 6u) & 0x3u;
+    let attempt_start = (meta_packed >> 8u) & 0x3u;
+    let cur_cost = (meta_packed >> 10u) & 0x3FFu;
+    let saved_min_level = (meta_packed >> 20u) & 0x3Fu;
+    let star_packed = (meta_packed >> 26u) & 0x3Fu;
+    let hit_star_idx = select(star_packed, 0xFFFFFFFFu, star_packed == 63u);
+    let nearest_star_t = st.t_state.z;
+
+    var hit_surface = false;
+    var t_hit: f32 = 1e30;
+    var hit_brick_idx: u32 = 0xFFFFFFFFu;
+    var hit_level: u32 = CLIPMAP_LEVELS;
+    var hit_local_frac = vec3<f32>(0.5);
+    var target_kind: u32 = 0u;
+    var target_idx: u32 = 0u;
+
+    let res0 = march_clipmap_slim(
+        rd,
+        rail_info,
+        pixel_angle,
+        occ_lo,
+        occ_hi,
+        use_rails,
+        0.0,
+        st.t_state.y,
+        st.t_state.x,
+        0.0,
+        cur_cost,
+        cost_cap,
+        cost_cap,
+        false,
+        true,
+        st.t_state.w,
+        bitcast<f32>(st.min_hit.y),
+        bitcast<f32>(st.min_hit.x),
+        st.min_hit.z,
+        saved_min_level,
+        unpack_local_frac(st.min_hit.w),
+        false,
+    );
+
+    if (res0.deferred_analytic) {
+        let slot = atomicAdd(&tail_state[1], 1u);
+        if (slot < max_tail) {
+            tail_queue[max_tail - 1u - slot] = pack_tail_state(
+                px,
+                skip_mask_planets,
+                skip_mask_moons,
+                cur_kind,
+                cur_idx,
+                attempt_start,
+                res0.cost,
+                res0.min_level,
+                hit_star_idx,
+                res0.t,
+                st.t_state.y,
+                nearest_star_t,
+                res0.min_d,
+                res0.min_t,
+                res0.min_eps,
+                res0.min_brick_idx,
+                res0.min_local_frac,
+            );
+            return;
+        }
+    }
+
+    if (res0.hit_surface) {
+        hit_surface = true;
+        t_hit = res0.t;
+        hit_brick_idx = res0.hit_brick_idx;
+        hit_level = res0.hit_level;
+        hit_local_frac = res0.hit_local_frac;
+        target_kind = cur_kind;
+        target_idx = cur_idx;
+    } else {
+        for (var attempt: u32 = attempt_start + 1u; attempt < 3u; attempt = attempt + 1u) {
+            let pick = pick_nearest_body(rd, pixel_angle, nearest_star_t, skip_mask_planets, skip_mask_moons);
+            let best_kind = u32(pick.x + 0.5);
+            let best_idx = u32(pick.y + 0.5);
+            if (best_kind == 0u) {
+                break;
+            }
+            if (best_kind == 1u) {
+                skip_mask_planets = skip_mask_planets | (1u << best_idx);
+            } else {
+                skip_mask_moons = skip_mask_moons | (1u << best_idx);
+            }
+            let t_enter = pick.z;
+            let t_limit = min(pick.w, nearest_star_t);
+            if (t_enter > t_limit) {
+                continue;
+            }
+            let res_next = march_clipmap_slim(
+                rd,
+                rail_info,
+                pixel_angle,
+                occ_lo,
+                occ_hi,
+                use_rails,
+                t_enter,
+                t_limit,
+                t_enter,
+                t_enter,
+                0u,
+                cost_cap,
+                cost_cap,
+                false,
+                true,
+                1e30,
+                1.0,
+                t_enter,
+                0xFFFFFFFFu,
+                CLIPMAP_LEVELS,
+                vec3<f32>(0.5),
+                false,
+            );
+            if (res_next.deferred_analytic) {
+                let slot = atomicAdd(&tail_state[1], 1u);
+                if (slot < max_tail) {
+                    tail_queue[max_tail - 1u - slot] = pack_tail_state(
+                        px,
+                        skip_mask_planets,
+                        skip_mask_moons,
+                        best_kind,
+                        best_idx,
+                        attempt,
+                        res_next.cost,
+                        res_next.min_level,
+                        hit_star_idx,
+                        res_next.t,
+                        t_limit,
+                        nearest_star_t,
+                        res_next.min_d,
+                        res_next.min_t,
+                        res_next.min_eps,
+                        res_next.min_brick_idx,
+                        res_next.min_local_frac,
+                    );
+                    return;
+                }
+            }
+            if (res_next.hit_surface) {
+                hit_surface = true;
+                t_hit = res_next.t;
+                hit_brick_idx = res_next.hit_brick_idx;
+                hit_level = res_next.hit_level;
+                hit_local_frac = res_next.hit_local_frac;
+                target_kind = best_kind;
+                target_idx = best_idx;
+                break;
+            }
+        }
+    }
+
+    gbuf[px.y * dims.x + px.x] = pack_gbuf_hit(
         hit_surface,
         t_hit,
         hit_brick_idx,

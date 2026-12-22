@@ -2314,6 +2314,9 @@ fn main() {
             total_pixels: u32,
             tail_rays: u32,
             tail_rays_pct: f32,
+            analytic_tail_rays: u32,
+            prepass_zero_pct: f32,
+            prepass_active_pct: f32,
             sky_early_skips: u32,
             sky_early_skips_pct: f32,
             brick_hits: u32,
@@ -2380,19 +2383,11 @@ fn main() {
 
         let configs_rail_diag: &[(&str, u32)] = &[
             ("full", 0),
-            ("slim_primary", 32768),
-            ("slim_no_tail", 32768 | 4096),
-            ("slim_cap80", 32768 | 4096 | 8192),
+            ("legacy_fat", 32768),
+            ("full_no_prepass", 256),
             ("no_tail_pass", 4096),
             ("cap80_no_tail", 4096 | 8192),
-            ("pure_primary", 1567),
-            ("slim_pure_primary", 32768 | 1567),
-            ("full_no_prepass", 256),
-            ("slim_no_prepass", 32768 | 256),
-            ("full_cost240", 128),
             ("full_no_rails", 2048),
-            ("slim_no_rails", 32768 | 2048),
-            ("no_tail_no_rails", 6144),
         ];
 
         let viewport_width = ((args.width as f64) / (args.scale as f64)).round() as u32;
@@ -2426,7 +2421,7 @@ fn main() {
 
                 sc.setup(&mut state, &mut system, &mut clipmap);
                 let mut zero_rail_streak = 0u32;
-                for wf in 0..340u32 {
+                for wf in 0..260u32 {
                     debug_state.frame_index = debug_state.frame_index.wrapping_add(1);
                     let update = clipmap.update_with_forced_level(
                         state.position,
@@ -2455,12 +2450,12 @@ fn main() {
                     {
                         clipmap.apply_gpu_stats(free_top, tot_baked, tot_freed);
                     }
-                    if wf > 120
+                    if wf > 80
                         && last_gpu.propagate_rails_ms == 0.0
                         && clipmap.bricks_baked_last_frame == 0
                     {
                         zero_rail_streak += 1;
-                        if zero_rail_streak >= 8 {
+                        if zero_rail_streak >= 4 {
                             eprintln!(
                                 "  [Steady-state converged at warmup frame {} | atlas={} | rail_iters={}]",
                                 wf + 1,
@@ -2479,7 +2474,7 @@ fn main() {
 
                 for &(cname, mask) in configs {
                     renderer.set_raymarch_ablation_mask(mask);
-                    // 4 settle frames + 30 measured frames
+                    // 3 settle frames + 15 measured frames (fast steady-state bench)
                     let mut sum_pre = 0.0f64;
                     let mut sum_prim = 0.0f64;
                     let mut sum_tail = 0.0f64;
@@ -2489,7 +2484,7 @@ fn main() {
                     let mut sum_dt = 0.0f64;
                     let mut sum_rails = 0.0f64;
                     let mut n_meas = 0u32;
-                    for fi in 0..34u32 {
+                    for fi in 0..18u32 {
                         let t0 = now_ms();
                         debug_state.frame_index = debug_state.frame_index.wrapping_add(1);
                         let update = clipmap.update_with_forced_level(
@@ -2520,7 +2515,7 @@ fn main() {
                             clipmap.apply_gpu_stats(free_top, tot_baked, tot_freed);
                         }
                         let dt_ms = now_ms() - t0;
-                        if fi >= 4 {
+                        if fi >= 3 {
                             sum_pre += last_gpu.prepass_ms as f64;
                             sum_prim += last_gpu.raymarch_primary_ms as f64;
                             sum_tail += last_gpu.raymarch_tail_ms as f64;
@@ -2542,10 +2537,7 @@ fn main() {
                     let rails_ms = (sum_rails * inv_n) as f32;
                     let avg_fps = (1000.0 / (sum_dt * inv_n).max(0.01)) as f32;
 
-                    if matches!(
-                        cname,
-                        "full" | "slim_primary" | "slim_no_tail" | "slim_cap80"
-                    ) {
+                    if matches!(cname, "full" | "full_no_prepass") {
                         if let Ok(mut rgba) = renderer.capture_frame_rgba8() {
                             let banner = format!(
                                 "{} | {:.1}FPS | P1:{:.2} T2:{:.2} SH:{:.2} PRE:{:.2}",
@@ -2582,9 +2574,7 @@ fn main() {
                 // Single-frame exact Pass-1 atomic work counters (gated on bit 16384u)
                 let counter_probes: &[(&str, u32)] = &[
                     ("full", 16384),
-                    ("slim_primary", 32768 | 16384),
-                    ("slim_cap80", 32768 | 4096 | 8192 | 16384),
-                    ("slim_no_rails", 32768 | 2048 | 16384),
+                    ("full_no_prepass", 256 | 16384),
                 ];
                 let total_pixels = args.width * args.height;
                 let px_f = total_pixels as f32;
@@ -2617,6 +2607,9 @@ fn main() {
                             total_pixels,
                             tail_rays: raw[0],
                             tail_rays_pct: (raw[0] as f32 / px_f) * 100.0,
+                            analytic_tail_rays: raw[1],
+                            prepass_zero_pct: (raw[2] as f32 / px_f) * 100.0,
+                            prepass_active_pct: (raw[3] as f32 / px_f) * 100.0,
                             sky_early_skips: raw[15],
                             sky_early_skips_pct: (raw[15] as f32 / px_f) * 100.0,
                             brick_hits: raw[11],
@@ -2640,21 +2633,18 @@ fn main() {
                             raw,
                         };
                         eprintln!(
-                            "  [{:<14}] tail={:5.2}% sky={:4.1}% hits={:5.1}% cap={:5.2}% | outer={:5.2}/px fallbk={:5.2}/px sp={:5.2}/px | L1e={:5.2}/px L2e={:5.2}/px | brkCells={:5.2}/px sdfSamp={:6.2}/px ({:4.2}/cell) | analytic={} preRestart={}",
+                            "  [{:<15}] tail={:5.2}% anTail={} sky={:4.1}% preAct={:4.1}% preZero={:4.1}% hits={:5.1}% | L1e={:5.2}/px L2e={:5.2}/px | brkCells={:5.2}/px sdfSamp={:6.2}/px | preRestart={}",
                             snap.label,
                             snap.tail_rays_pct,
+                            snap.analytic_tail_rays,
                             snap.sky_early_skips_pct,
+                            snap.prepass_active_pct,
+                            snap.prepass_zero_pct,
                             snap.brick_hits_pct,
-                            snap.cost_cap_exits_pct,
-                            snap.outer_iters_per_px,
-                            snap.level_fallbacks_per_px,
-                            snap.sp_loops_per_px,
                             snap.l1_empty_steps_per_px,
                             snap.l2_empty_steps_per_px,
                             snap.brick_cells_per_px,
                             snap.brick_sdf_samples_per_px,
-                            snap.samples_per_brick_cell,
-                            snap.analytic_evals_total,
                             snap.prepass_restarts_total,
                         );
                         pass1_counters.push(snap);
@@ -2806,7 +2796,9 @@ fn main() {
                 rails_savings_ms: find_rm("full_no_rails") - full_rm,
                 tail_pass_ms: full_rm - find_rm("no_tail_pass"),
                 cap80_no_tail_savings_ms: full_rm - find_rm("cap80_no_tail"),
-                slim_primary_savings_ms: if passes.iter().any(|p| p.name == "slim_primary") {
+                slim_primary_savings_ms: if passes.iter().any(|p| p.name == "legacy_fat") {
+                    find_rm("legacy_fat") - full_rm
+                } else if passes.iter().any(|p| p.name == "slim_primary") {
                     full_rm - find_rm("slim_primary")
                 } else {
                     0.0

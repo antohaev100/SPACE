@@ -48,6 +48,15 @@ fn cs_prepare_tail_indirect() {
     tail_indirect[2] = 1u;
     tail_indirect[3] = cnt;
 }
+
+@compute @workgroup_size(1, 1, 1)
+fn cs_prepare_analytic_tail_indirect() {
+    let cnt = min(tail_state[1], MAX_TAIL_RAYS_LIMIT);
+    tail_indirect[4] = (cnt + 63u) / 64u;
+    tail_indirect[5] = 1u;
+    tail_indirect[6] = 1u;
+    tail_indirect[7] = cnt;
+}
 "#;
 
 #[cfg(feature = "debug_vis")]
@@ -1937,7 +1946,10 @@ mod gpu {
         raymarch_primary_pipeline: wgpu::ComputePipeline,
         raymarch_primary_slim_pipeline: wgpu::ComputePipeline,
         prepare_tail_indirect_pipeline: wgpu::ComputePipeline,
+        prepare_analytic_tail_indirect_pipeline: wgpu::ComputePipeline,
         raymarch_tail_pipeline: wgpu::ComputePipeline,
+        raymarch_tail_slim_pipeline: wgpu::ComputePipeline,
+        raymarch_tail_analytic_pipeline: wgpu::ComputePipeline,
         raymarch_shade_pipeline: wgpu::ComputePipeline,
         subpixel_pipeline: wgpu::RenderPipeline,
         bloom_h_pipeline: wgpu::RenderPipeline,
@@ -1974,6 +1986,7 @@ mod gpu {
         raymarch_march_bg1: wgpu::BindGroup,
         raymarch_shade_bg1: wgpu::BindGroup,
         prepare_tail_bg: wgpu::BindGroup,
+        prepare_analytic_tail_bg: wgpu::BindGroup,
         subpixel_bg: wgpu::BindGroup,
         bloom_h_bg: wgpu::BindGroup,
         bloom_v_bg: wgpu::BindGroup,
@@ -2409,7 +2422,7 @@ mod gpu {
             });
             let tail_indirect_buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("RaymarchTailIndirectBuf"),
-                size: 16,
+                size: 32,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT,
                 mapped_at_creation: false,
             });
@@ -2873,12 +2886,42 @@ mod gpu {
                     cache: None,
                 });
 
+            let prepare_analytic_tail_indirect_pipeline =
+                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("PrepareAnalyticTailIndirectPipeline"),
+                    layout: None,
+                    module: &prepare_tail_module,
+                    entry_point: Some("cs_prepare_analytic_tail_indirect"),
+                    compilation_options: Default::default(),
+                    cache: None,
+                });
+
             let raymarch_tail_pipeline =
                 device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                     label: Some("RaymarchTailComputePipeline"),
                     layout: Some(&raymarch_march_layout),
                     module: &raymarch_module,
                     entry_point: Some("cs_raymarch_tail"),
+                    compilation_options: Default::default(),
+                    cache: None,
+                });
+
+            let raymarch_tail_slim_pipeline =
+                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("RaymarchTailSlimComputePipeline"),
+                    layout: Some(&raymarch_march_layout),
+                    module: &raymarch_primary_slim_module,
+                    entry_point: Some("cs_raymarch_tail_slim"),
+                    compilation_options: Default::default(),
+                    cache: None,
+                });
+
+            let raymarch_tail_analytic_pipeline =
+                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("RaymarchTailAnalyticComputePipeline"),
+                    layout: Some(&raymarch_march_layout),
+                    module: &raymarch_module,
+                    entry_point: Some("cs_raymarch_tail_analytic"),
                     compilation_options: Default::default(),
                     cache: None,
                 });
@@ -3671,6 +3714,20 @@ mod gpu {
                     },
                 ],
             });
+            let prepare_analytic_tail_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("PrepareAnalyticTailIndirectBG"),
+                layout: &prepare_analytic_tail_indirect_pipeline.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: tail_state_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: tail_indirect_buf.as_entire_binding(),
+                    },
+                ],
+            });
 
             let subpixel_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("SubpixelBG"),
@@ -4209,7 +4266,10 @@ mod gpu {
                 raymarch_primary_pipeline,
                 raymarch_primary_slim_pipeline,
                 prepare_tail_indirect_pipeline,
+                prepare_analytic_tail_indirect_pipeline,
                 raymarch_tail_pipeline,
+                raymarch_tail_slim_pipeline,
+                raymarch_tail_analytic_pipeline,
                 raymarch_shade_pipeline,
                 subpixel_pipeline,
                 bloom_h_pipeline,
@@ -4244,6 +4304,7 @@ mod gpu {
                 raymarch_march_bg1,
                 raymarch_shade_bg1,
                 prepare_tail_bg,
+                prepare_analytic_tail_bg,
                 subpixel_bg,
                 bloom_h_bg,
                 bloom_v_bg,
@@ -5796,6 +5857,8 @@ mod gpu {
                     &self.raymarch_bg0_b
                 };
 
+                let use_legacy_fat = (self.raymarch_ablation_mask & 32768) != 0;
+
                 {
                     #[cfg(feature = "debug_vis")]
                     let prim_ts = if record_ts {
@@ -5816,10 +5879,10 @@ mod gpu {
                         label: Some("RaymarchPrimaryPass"),
                         timestamp_writes: prim_ts,
                     });
-                    if (self.raymarch_ablation_mask & 32768) != 0 {
-                        cpass.set_pipeline(&self.raymarch_primary_slim_pipeline);
-                    } else {
+                    if use_legacy_fat {
                         cpass.set_pipeline(&self.raymarch_primary_pipeline);
+                    } else {
+                        cpass.set_pipeline(&self.raymarch_primary_slim_pipeline);
                     }
                     cpass.set_bind_group(0, rm_bg0, &[]);
                     cpass.set_bind_group(1, &self.raymarch_march_bg1, &[]);
@@ -5850,10 +5913,26 @@ mod gpu {
                     cpass.set_bind_group(0, &self.prepare_tail_bg, &[]);
                     cpass.dispatch_workgroups(1, 1, 1);
 
-                    cpass.set_pipeline(&self.raymarch_tail_pipeline);
-                    cpass.set_bind_group(0, rm_bg0, &[]);
-                    cpass.set_bind_group(1, &self.raymarch_march_bg1, &[]);
-                    cpass.dispatch_workgroups_indirect(&self.tail_indirect_buf, 0);
+                    if use_legacy_fat {
+                        cpass.set_pipeline(&self.raymarch_tail_pipeline);
+                        cpass.set_bind_group(0, rm_bg0, &[]);
+                        cpass.set_bind_group(1, &self.raymarch_march_bg1, &[]);
+                        cpass.dispatch_workgroups_indirect(&self.tail_indirect_buf, 0);
+                    } else {
+                        cpass.set_pipeline(&self.raymarch_tail_slim_pipeline);
+                        cpass.set_bind_group(0, rm_bg0, &[]);
+                        cpass.set_bind_group(1, &self.raymarch_march_bg1, &[]);
+                        cpass.dispatch_workgroups_indirect(&self.tail_indirect_buf, 0);
+
+                        cpass.set_pipeline(&self.prepare_analytic_tail_indirect_pipeline);
+                        cpass.set_bind_group(0, &self.prepare_analytic_tail_bg, &[]);
+                        cpass.dispatch_workgroups(1, 1, 1);
+
+                        cpass.set_pipeline(&self.raymarch_tail_analytic_pipeline);
+                        cpass.set_bind_group(0, rm_bg0, &[]);
+                        cpass.set_bind_group(1, &self.raymarch_march_bg1, &[]);
+                        cpass.dispatch_workgroups_indirect(&self.tail_indirect_buf, 16);
+                    }
                 }
 
                 {
