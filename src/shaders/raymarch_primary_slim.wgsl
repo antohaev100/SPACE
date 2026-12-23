@@ -918,7 +918,7 @@ fn march_clipmap_slim(
         }
     }
 
-    if (!hit_surface && !deferred_clipmap && !deferred_analytic && timed_out && t <= t_limit && min_d < min_eps * 1.65) {
+    if (!hit_surface && !deferred_clipmap && !deferred_analytic && timed_out && t <= t_limit && min_d < min_eps * 1.15) {
         hit_surface = true;
         t_hit = min_t;
         hit_brick_idx = min_brick_idx;
@@ -1401,255 +1401,11 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
     return out;
 }
 
-/// Zero-SDF 1/16-Resolution Coarse L1-Only Conservative Cone Pre-Pass (1/256th pixel count).
-/// Marches ONLY L1 macro-pages + L1 directional rails and stops immediately upon touching any
-/// non-empty macro-page (width >= 56 full-res px >> 16 px tile pitch), guaranteeing 100% zero
-/// clipping of thin branches/roots while skipping pure sky and all L1 open air for the 1/4 prepass!
-@fragment
-fn fs_prepass_coarse_slim(in: VsOut) -> @location(0) f32 {
-    let ndc = vec2<f32>(in.uv.x * 2.0 - 1.0, 1.0 - in.uv.y * 2.0);
-    let tan_half_fov = frame.cam_right_tan_half_fov.w;
-    let aspect = frame.cam_up_aspect.w;
-    let rd = normalize(
-        frame.cam_fwd_player_scale.xyz
-        + frame.cam_right_tan_half_fov.xyz * (ndc.x * aspect * tan_half_fov)
-        + frame.cam_up_aspect.xyz * (ndc.y * tan_half_fov)
-    );
-
-    let pixel_angle = frame.pixel_angle_res_time.x;
-    let cone_slope = pixel_angle * 12.0;
-    let occ_lo = frame.occupancy.x;
-    let occ_hi = frame.occupancy.y;
-    let use_rails = (frame.counts.w & 2048u) == 0u;
-    let rail_info = build_rail_ray_info(rd);
-
-    var skip_mask_planets: u32 = 0u;
-    var skip_mask_moons: u32 = 0u;
-    var best_safe_t: f32 = 1e20;
-
-    for (var attempt: u32 = 0u; attempt < 3u; attempt = attempt + 1u) {
-        var best_kind: u32 = 0u;
-        var best_idx: u32 = 0u;
-        var t_enter: f32 = best_safe_t;
-        var t_exit: f32 = -1.0;
-
-        for (var i: u32 = 0u; i < frame.counts.y; i = i + 1u) {
-            if ((skip_mask_planets & (1u << i)) != 0u) { continue; }
-            let b = planets[i];
-            if ((2.0 * b.rel_pos_radius.w) / max(b.ridge_dist.w, 1.0) < 0.75 * pixel_angle) { continue; }
-            let base_r = b.rel_pos_radius.w + b.cam_frac_1m.w * 1.05 + 16.0;
-            let dist_outside = max(0.0, b.ridge_dist.w - base_r);
-            let cone_pad = dist_outside * cone_slope * 1.25;
-            let hit = ray_sphere_intersect(b.rel_pos_radius.xyz, base_r + cone_pad, rd);
-            if (hit.y > 0.0) {
-                let t0 = max(0.0, hit.x);
-                if (t0 < t_enter) {
-                    if (base_r <= b.ridge_dist.w * cone_slope * 2.0) {
-                        best_safe_t = min(best_safe_t, max(0.0, t0 - b.ridge_dist.w * cone_slope * 2.0));
-                        t_enter = min(t_enter, best_safe_t);
-                        continue;
-                    }
-                    t_enter = t0;
-                    t_exit = hit.y;
-                    best_kind = 1u;
-                    best_idx = i;
-                }
-            }
-        }
-        for (var i: u32 = 0u; i < frame.counts.z; i = i + 1u) {
-            if ((skip_mask_moons & (1u << i)) != 0u) { continue; }
-            let b = moons[i];
-            if ((2.0 * b.rel_pos_radius.w) / max(b.ridge_dist.w, 1.0) < 0.75 * pixel_angle) { continue; }
-            let base_r = b.rel_pos_radius.w + b.cam_frac_1m.w * 1.05 + 16.0;
-            let dist_outside = max(0.0, b.ridge_dist.w - base_r);
-            let cone_pad = dist_outside * cone_slope * 1.25;
-            let hit = ray_sphere_intersect(b.rel_pos_radius.xyz, base_r + cone_pad, rd);
-            if (hit.y > 0.0) {
-                let t0 = max(0.0, hit.x);
-                if (t0 < t_enter) {
-                    if (base_r <= b.ridge_dist.w * cone_slope * 2.0) {
-                        best_safe_t = min(best_safe_t, max(0.0, t0 - b.ridge_dist.w * cone_slope * 2.0));
-                        t_enter = min(t_enter, best_safe_t);
-                        continue;
-                    }
-                    t_enter = t0;
-                    t_exit = hit.y;
-                    best_kind = 2u;
-                    best_idx = i;
-                }
-            }
-        }
-
-        if (best_kind == 0u) {
-            break;
-        }
-        if (best_kind == 1u) {
-            skip_mask_planets = skip_mask_planets | (1u << best_idx);
-        } else {
-            skip_mask_moons = skip_mask_moons | (1u << best_idx);
-        }
-
-        let body_center = select(moons[best_idx].rel_pos_radius.xyz, planets[best_idx].rel_pos_radius.xyz, best_kind == 1u);
-        let body_radius = select(moons[best_idx].rel_pos_radius.w, planets[best_idx].rel_pos_radius.w, best_kind == 1u);
-        let max_h = select(moons[best_idx].cam_frac_1m.w, planets[best_idx].cam_frac_1m.w, best_kind == 1u);
-        let max_shell = max_h * 1.05 + 16.0;
-        let t_limit = min(t_exit, best_safe_t);
-        var t = t_enter;
-        var t_prev = t_enter;
-        var cost: u32 = 0u;
-        var body_hit = false;
-        var escaped = false;
-        var empty_climb_l: u32 = 0u;
-
-        for (var iter: u32 = 0u; iter < 128u; iter = iter + 1u) {
-            if (cost >= 180u) {
-                best_safe_t = min(best_safe_t, max(0.0, t_prev - max(t * cone_slope * 1.5, 0.25)));
-                body_hit = true;
-                break;
-            }
-            if (t > t_limit) {
-                escaped = true;
-                break;
-            }
-            let p = rd * t;
-            let r_cone = t * cone_slope;
-
-            let target_voxel = max(0.001, t * pixel_angle * 0.875);
-            let cheb = max(abs(p.x), max(abs(p.y), abs(p.z)));
-            let min_s = max(target_voxel, cheb * (1.0 / 2900.0));
-            let min_l = u32(clamp(floor(log2(min_s * 1000.0)), 0.0, 53.0));
-
-            var k = next_populated_level(occ_lo, occ_hi, max(min_l, empty_climb_l));
-            if (k >= CLIPMAP_LEVELS && empty_climb_l > min_l) {
-                empty_climb_l = 0u;
-                k = next_populated_level(occ_lo, occ_hi, min_l);
-            }
-            var handled = false;
-            var in_any_clipmap = false;
-            while (k < CLIPMAP_LEVELS) {
-                let lmeta = level_metas[k];
-                let s_l = lmeta.rel_origin_voxel.w;
-                let p_l = s_l * 64.0;
-                let grid_span = p_l * 64.0;
-                let rel = p - lmeta.rel_origin_voxel.xyz;
-                if (all(rel >= vec3<f32>(0.0)) && all(rel < vec3<f32>(grid_span))) {
-                    in_any_clipmap = true;
-                    let page_c = vec3<u32>(floor(rel / p_l));
-                    let tp = (page_c + lmeta.origin_mod.xyz) & vec3<u32>(63u);
-                    let page_val = page_grids[k * PAGE_SLOTS_PER_LEVEL + tp.z * 4096u + tp.y * 64u + tp.x];
-
-                    if (page_val != GPU_PAGE_EMPTY && empty_climb_l > min_l) {
-                        empty_climb_l = 0u;
-                        k = next_populated_level(occ_lo, occ_hi, min_l);
-                        continue;
-                    }
-
-                    if (page_val == GPU_PAGE_EMPTY) {
-                        var t_cur = t;
-                        var t_cur_prev = t_prev;
-                        let l1_slot_p1 = lmeta.origin_mod.w;
-                        for (var dda: u32 = 0u; dda < 16u; dda = dda + 1u) {
-                            let rel_c = rd * t_cur - lmeta.rel_origin_voxel.xyz;
-                            if (any(rel_c < vec3<f32>(0.0)) || any(rel_c >= vec3<f32>(grid_span))) {
-                                break;
-                            }
-                            let pc = vec3<u32>(floor(rel_c / p_l));
-                            let tpc = (pc + lmeta.origin_mod.xyz) & vec3<u32>(63u);
-                            let p_slot = k * PAGE_SLOTS_PER_LEVEL + tpc.z * 4096u + tpc.y * 64u + tpc.x;
-                            if (page_grids[p_slot] != GPU_PAGE_EMPTY) {
-                                empty_climb_l = 0u;
-                                break;
-                            }
-                            let local_in_page = rel_c - vec3<f32>(pc) * p_l;
-                            var jump_d: f32;
-                            if (use_rails) {
-                                let raw_r1 = read_l1_rail(l1_slot_p1, tpc, rail_info.idx1);
-                                let raw_r2 = read_l1_rail(l1_slot_p1, tpc, rail_info.idx2);
-                                let raw_r3 = read_l1_rail(l1_slot_p1, tpc, rail_info.idx3);
-                                let trim = u32(ceil((t_cur * cone_slope) / p_l));
-                                let r1 = select(0u, raw_r1 - trim, raw_r1 > trim);
-                                let r2 = select(0u, raw_r2 - trim, raw_r2 > trim);
-                                let r3 = select(0u, raw_r3 - trim, raw_r3 > trim);
-                                jump_d = compute_3rail_jump(local_in_page, p_l, rail_info, r1, r2, r3);
-                            } else {
-                                jump_d = fast_cell_exit(local_in_page, p_l, rail_info);
-                            }
-                            t_cur_prev = t_cur;
-                            t_cur = t_cur + jump_d + max(s_l * 0.20, 1e-4);
-                            cost = cost + 1u;
-                            if (t_cur > t_limit || cost >= 180u) {
-                                break;
-                            }
-                            if (use_rails && jump_d >= p_l * 12.0 && (k + 1u) < CLIPMAP_LEVELS) {
-                                empty_climb_l = k + 1u;
-                                break;
-                            }
-                        }
-                        t_prev = t_cur_prev;
-                        t = t_cur;
-                        handled = true;
-                        break;
-                    } else {
-                        // Non-empty macro-page (SUB_OFFSET, SOLID, or SURFACE_UNALLOC): stop conservatively right in front!
-                        best_safe_t = min(best_safe_t, max(0.0, min(t_prev, t) - max(r_cone * 1.5, s_l * 4.0)));
-                        body_hit = true;
-                        handled = true;
-                        break;
-                    }
-                }
-                k = next_populated_level(occ_lo, occ_hi, k + 1u);
-            }
-
-            if (body_hit) {
-                break;
-            }
-            if (!handled) {
-                if (empty_climb_l > min_l) {
-                    empty_climb_l = 0u;
-                    continue;
-                }
-                if (!in_any_clipmap) {
-                    let d_sph = length(p - body_center) - body_radius;
-                    if (d_sph > max_shell + r_cone * 1.2 && dot(rd, p - body_center) > 0.0) {
-                        escaped = true;
-                        break;
-                    }
-                }
-                best_safe_t = min(best_safe_t, max(0.0, min(t_prev, t) - max(r_cone * 1.5, target_voxel * 2.0)));
-                body_hit = true;
-                break;
-            }
-        }
-        if (!body_hit && !escaped) {
-            best_safe_t = min(best_safe_t, max(0.0, t_prev - max(t * cone_slope * 1.5, 0.25)));
-        }
-    }
-
-    return best_safe_t;
-}
-
 /// Zero-SDF Slim Quarter-Resolution Conservative Cone-Marching Depth Pre-Pass (1/16th pixel count).
-/// Reads 2x2 minimum from 1/16 coarse L1 prepass (binding 8) to skip pure sky in 1 load and jump
-/// straight past L1 open air, with automatic safe restart if t_pre16 ever lands inside geometry.
+/// Runs with minimal registers (no sdf.wgsl!) and capped grazing cost so prepass takes ~1ms while
+/// skipping ~96% of L1 empty space, ~81% of L2 empty space, and ~21% pure sky!
 @fragment
 fn fs_prepass_slim(in: VsOut) -> @location(0) f32 {
-    var t_pre16: f32 = 0.0;
-    if ((frame.counts.w & 256u) == 0u) {
-        let pre_dim = vec2<i32>(textureDimensions(prepass_tex));
-        let max_c = pre_dim - vec2<i32>(1);
-        let f_c = in.uv * vec2<f32>(pre_dim) - vec2<f32>(0.5);
-        let c0 = clamp(vec2<i32>(floor(f_c)), vec2<i32>(0), max_c);
-        let c1 = min(c0 + vec2<i32>(1), max_c);
-        let t00 = textureLoad(prepass_tex, c0, 0).r;
-        let t10 = textureLoad(prepass_tex, vec2<i32>(c1.x, c0.y), 0).r;
-        let t01 = textureLoad(prepass_tex, vec2<i32>(c0.x, c1.y), 0).r;
-        let t11 = textureLoad(prepass_tex, c1, 0).r;
-        t_pre16 = min(min(t00, t10), min(t01, t11));
-        if (t_pre16 > 1e19) {
-            return 1e20;
-        }
-    }
-
     let ndc = vec2<f32>(in.uv.x * 2.0 - 1.0, 1.0 - in.uv.y * 2.0);
     let tan_half_fov = frame.cam_right_tan_half_fov.w;
     let aspect = frame.cam_up_aspect.w;
@@ -1737,13 +1493,8 @@ fn fs_prepass_slim(in: VsOut) -> @location(0) f32 {
         let max_h = select(moons[best_idx].cam_frac_1m.w, planets[best_idx].cam_frac_1m.w, best_kind == 1u);
         let max_shell = max_h * 1.05 + 16.0;
         let t_limit = min(t_exit, best_safe_t);
-        var t_pre_cur = t_pre16;
-        let can_pre_restart = t_pre_cur > t_enter;
-        var t = max(t_enter, t_pre_cur);
-        if (t > t_limit) {
-            continue;
-        }
-        var t_prev = t;
+        var t = t_enter;
+        var t_prev = t_enter;
         var cost: u32 = 0u;
         var body_hit = false;
         var escaped = false;
@@ -1840,13 +1591,6 @@ fn fs_prepass_slim(in: VsOut) -> @location(0) f32 {
                         handled = true;
                         break;
                     } else if (page_val == GPU_PAGE_SOLID) {
-                        if (iter == 0u && can_pre_restart && t_pre_cur > t_enter) {
-                            t_pre_cur = t_enter;
-                            t = t_enter;
-                            t_prev = t_enter;
-                            handled = true;
-                            break;
-                        }
                         best_safe_t = min(best_safe_t, max(0.0, min(t_prev, t) - max(r_cone * 1.5, s_l * 1.5)));
                         body_hit = true;
                         handled = true;
@@ -1860,7 +1604,6 @@ fn fs_prepass_slim(in: VsOut) -> @location(0) f32 {
                         var t_sp = t;
                         var t_sp_prev = t_prev;
                         var sp_advanced = false;
-                        var sp_restarted = false;
 
                         for (var sp_step: u32 = 0u; sp_step < 16u; sp_step = sp_step + 1u) {
                             if (t_sp > t_limit || cost >= 420u) {
@@ -1897,13 +1640,6 @@ fn fs_prepass_slim(in: VsOut) -> @location(0) f32 {
                                 cost = cost + 1u;
                                 sp_advanced = true;
                             } else if (cell_val == GPU_CELL_SOLID) {
-                                if (iter == 0u && sp_step == 0u && can_pre_restart && t_pre_cur > t_enter) {
-                                    t_pre_cur = t_enter;
-                                    t_sp = t_enter;
-                                    t_sp_prev = t_enter;
-                                    sp_restarted = true;
-                                    break;
-                                }
                                 best_safe_t = min(best_safe_t, max(0.0, min(t_sp_prev, t_sp) - max(t_sp * cone_slope * 1.5, s_l * 1.5)));
                                 body_hit = true;
                                 sp_advanced = true;
@@ -1921,13 +1657,6 @@ fn fs_prepass_slim(in: VsOut) -> @location(0) f32 {
                                     let d = sample_brick_sdf(brick_idx, local_frac, s_l);
                                     let rc = t_b * cone_slope;
                                     let stop_thresh = min(rc * 1.15 + s_l * 0.35, s_l * 2.8);
-                                    if (iter == 0u && sp_step == 0u && bs == 0u && can_pre_restart && t_pre_cur > t_enter && d < 0.0) {
-                                        t_pre_cur = t_enter;
-                                        t_b = t_enter;
-                                        t_sp_prev = t_enter;
-                                        sp_restarted = true;
-                                        break;
-                                    }
                                     if (d < s_l * 3.4 && d <= stop_thresh) {
                                         best_safe_t = min(
                                             best_safe_t,
@@ -1954,7 +1683,7 @@ fn fs_prepass_slim(in: VsOut) -> @location(0) f32 {
                                 }
                                 t_sp = t_b;
                                 sp_advanced = true;
-                                if (body_hit || sp_restarted) {
+                                if (body_hit) {
                                     break;
                                 }
                             } else {
@@ -1962,7 +1691,7 @@ fn fs_prepass_slim(in: VsOut) -> @location(0) f32 {
                             }
                         }
 
-                        if (sp_advanced || body_hit || sp_restarted) {
+                        if (sp_advanced || body_hit) {
                             t_prev = t_sp_prev;
                             t = t_sp;
                             handled = true;
