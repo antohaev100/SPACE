@@ -338,8 +338,9 @@ fn reclaim_sub_pages(
         let old = sub_pages[slot];
         if (old != GPU_CELL_UNINIT) {
             sub_pages[slot] = GPU_CELL_UNINIT;
-            if (old >= GPU_CELL_BRICK_OFFSET && old < GPU_CELL_UNBAKED_FLAG) {
-                let brick_idx = old - GPU_CELL_BRICK_OFFSET;
+            let raw_old = old & GPU_CELL_BRICK_MASK;
+            if (old < GPU_CELL_UNBAKED_FLAG && raw_old >= GPU_CELL_BRICK_OFFSET) {
+                let brick_idx = raw_old - GPU_CELL_BRICK_OFFSET;
                 let pos = atomicAdd(&alloc_state[0], 1u);
                 if (pos < ATLAS_MAX_BRICKS) {
                     free_stack[pos] = brick_idx;
@@ -618,7 +619,7 @@ fn alloc_demand_bricks(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     brick_jobs[job_slot] = BrickJobGpu(
         vec4<f32>(cell_min, s_l),
-        vec4<u32>(brick_idx, l, best_idx, best_kind),
+        vec4<u32>(brick_idx, sub_slot, best_idx, best_kind),
     );
     atomicAdd(&alloc_state[2], 1u);
 }
@@ -763,7 +764,7 @@ fn classify_sub_pages(
                     sub_pages[sub_slot] = GPU_CELL_BRICK_OFFSET + brick_idx;
                     brick_jobs[job_slot] = BrickJobGpu(
                         vec4<f32>(cell_min, s_l),
-                        vec4<u32>(brick_idx, l, best_idx, best_kind),
+                        vec4<u32>(brick_idx, sub_slot, best_idx, best_kind),
                     );
                     atomicAdd(&alloc_state[2], 1u);
                     continue;
@@ -790,10 +791,13 @@ var<workgroup> wg_best_abs_d: array<f32, 64>;
 var<workgroup> wg_best_pos: array<vec3<f32>, 64>;
 var<workgroup> wg_best_body_kind: array<u32, 64>;
 var<workgroup> wg_best_body_idx: array<u32, 64>;
+var<workgroup> wg_min_d: array<f32, 64>;
+var<workgroup> wg_solid_aabb: array<u32, 64>; // packed: bits [0..2]=min_x, [3..5]=max_x, [6]=any_solid
 
 /// Evaluates the procedural SDF across an 8x8x8 brick at seam-free i/7.0 boundary points
 /// and writes directly into the 1-channel r8snorm (or fallback rgba8snorm) 3D brick atlas via textureStore.
-/// Also computes one dominant 8-bit surface material_id per brick for secondary GI / shadow translucency.
+/// Also computes one dominant 8-bit surface material_id per brick AND packs a zero-VRAM 6-bit conservative
+/// axis-aligned half-space slab (or all-empty tag 7) into bits 24..29 of sub_pages[sub_slot].
 @compute @workgroup_size(1, 8, 8)
 fn bake_bricks(
     @builtin(workgroup_id) wg_id: vec3<u32>,
@@ -802,6 +806,7 @@ fn bake_bricks(
     let job_idx = wg_id.x;
     let job = brick_jobs[job_idx];
     let brick_idx = job.job_meta.x;
+    let sub_slot = job.job_meta.y;
     let valid_brick = brick_idx < ATLAS_MAX_BRICKS;
 
     let cell_min = job.rel_min_voxel.xyz;
@@ -822,6 +827,11 @@ fn bake_bricks(
     var local_best_p: vec3<f32> = cell_min + vec3<f32>(0.5 * brick_size);
     var local_best_kind: u32 = body_kind;
     var local_best_idx: u32 = body_idx;
+    var local_min_d: f32 = 1e30;
+    var local_min_x: u32 = 7u;
+    var local_max_x: u32 = 0u;
+    var local_any_solid: u32 = 0u;
+    let solid_thresh = voxel_spacing * 0.20;
 
     if (valid_brick) {
         if (tid == 0u) {
@@ -862,6 +872,13 @@ fn bake_bricks(
                 }
             }
 
+            local_min_d = min(local_min_d, d);
+            if (d <= solid_thresh) {
+                local_min_x = min(local_min_x, x);
+                local_max_x = max(local_max_x, x);
+                local_any_solid = 1u;
+            }
+
             let ad = abs(d);
             if (ad < local_best_abs) {
                 local_best_abs = ad;
@@ -883,18 +900,121 @@ fn bake_bricks(
     wg_best_pos[tid] = local_best_p;
     wg_best_body_kind[tid] = local_best_kind;
     wg_best_body_idx[tid] = local_best_idx;
+    wg_min_d[tid] = local_min_d;
+    wg_solid_aabb[tid] = (local_any_solid << 6u) | (local_max_x << 3u) | local_min_x;
     workgroupBarrier();
 
     if (tid == 0u && valid_brick) {
+        // 1. Reduce tight solid AABB & min_d -> pack zero-VRAM 6-bit axis slab directly into sub_pages[sub_slot]
+        var brick_min_d: f32 = wg_min_d[0];
+        var any_solid: bool = false;
+        var min_x: u32 = 7u;
+        var max_x: u32 = 0u;
+        var min_y: u32 = 7u;
+        var max_y: u32 = 0u;
+        var min_z: u32 = 7u;
+        var max_z: u32 = 0u;
         var best_abs: f32 = wg_best_abs_d[0];
         var best_lane: u32 = 0u;
-        for (var i: u32 = 1u; i < 64u; i = i + 1u) {
+
+        for (var i: u32 = 0u; i < 64u; i = i + 1u) {
+            brick_min_d = min(brick_min_d, wg_min_d[i]);
             let v = wg_best_abs_d[i];
             if (v < best_abs) {
                 best_abs = v;
                 best_lane = i;
             }
+            let sa = wg_solid_aabb[i];
+            if ((sa & 64u) != 0u) {
+                any_solid = true;
+                min_x = min(min_x, sa & 7u);
+                max_x = max(max_x, (sa >> 3u) & 7u);
+                let iy = i & 7u;
+                let iz = i >> 3u;
+                min_y = min(min_y, iy);
+                max_y = max(max_y, iy);
+                min_z = min(min_z, iz);
+                max_z = max(max_z, iz);
+            }
         }
+
+        var slab_bits: u32 = 0u;
+        if (brick_min_d > voxel_spacing * 3.4) {
+            // Completely clear brick (all 512 samples > 3.4 voxels from any surface) -> tag 7 = all-empty brick
+            slab_bits = 7u << 24u;
+        } else if (any_solid) {
+            // Pick cardinal face with LARGEST empty air slab (>= 1 voxel, preferring +Y on ties for water/terrain!)
+            var best_empty: u32 = 0u;
+            var best_axis: u32 = 0u;
+            var best_h: u32 = 0u;
+
+            // +Y (axis 3): solid in y <= max_y -> empty in y >= (max_y + 1)/7 (empty width = 6 - max_y)
+            if (max_y <= 5u) {
+                let e = 6u - max_y;
+                if (e > best_empty) {
+                    best_empty = e;
+                    best_axis = 3u;
+                    best_h = max_y + 1u;
+                }
+            }
+            // -Y (axis 4): solid in y >= min_y -> empty in y <= (min_y - 1)/7 (empty width = min_y - 1)
+            if (min_y >= 2u) {
+                let e = min_y - 1u;
+                if (e > best_empty) {
+                    best_empty = e;
+                    best_axis = 4u;
+                    best_h = 8u - min_y;
+                }
+            }
+            // +X (axis 1)
+            if (max_x <= 5u) {
+                let e = 6u - max_x;
+                if (e > best_empty) {
+                    best_empty = e;
+                    best_axis = 1u;
+                    best_h = max_x + 1u;
+                }
+            }
+            // -X (axis 2)
+            if (min_x >= 2u) {
+                let e = min_x - 1u;
+                if (e > best_empty) {
+                    best_empty = e;
+                    best_axis = 2u;
+                    best_h = 8u - min_x;
+                }
+            }
+            // +Z (axis 5)
+            if (max_z <= 5u) {
+                let e = 6u - max_z;
+                if (e > best_empty) {
+                    best_empty = e;
+                    best_axis = 5u;
+                    best_h = max_z + 1u;
+                }
+            }
+            // -Z (axis 6)
+            if (min_z >= 2u) {
+                let e = min_z - 1u;
+                if (e > best_empty) {
+                    best_empty = e;
+                    best_axis = 6u;
+                    best_h = 8u - min_z;
+                }
+            }
+            if (best_axis != 0u) {
+                slab_bits = (best_h << 27u) | (best_axis << 24u);
+            }
+        }
+
+        if (slab_bits != 0u && sub_slot < (MAX_SUB_PAGES * SUB_PAGE_SLOTS)) {
+            let expected = GPU_CELL_BRICK_OFFSET + brick_idx;
+            if (sub_pages[sub_slot] == expected) {
+                sub_pages[sub_slot] = expected | slab_bits;
+            }
+        }
+
+        // 2. Dominant surface material_id (1 byte/brick) for secondary GI & shadow translucency
         let bp = wg_best_pos[best_lane];
         let bk = wg_best_body_kind[best_lane];
         let bi = wg_best_body_idx[best_lane];

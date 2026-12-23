@@ -87,6 +87,7 @@ const GPU_PAGE_SUB_OFFSET: u32 = 4u;
 const GPU_CELL_EMPTY: u32 = 1u;
 const GPU_CELL_SOLID: u32 = 2u;
 const GPU_CELL_BRICK_OFFSET: u32 = 3u;
+const GPU_CELL_BRICK_MASK: u32 = 0x00FFFFFFu;
 const GPU_CELL_UNBAKED_FLAG: u32 = 0x80000000u;
 
 const DEMAND_PAGE_COUNT_IDX: u32 = 0u;
@@ -423,6 +424,58 @@ fn compute_3rail_jump(
     return max(j1, max(j2, j3));
 }
 
+/// Evaluates the zero-VRAM 6-bit axis-aligned slab packed in bits 24..29 of cell_val.
+/// Returns max safe jump distance in meters (> 0 if ray starts strictly on the empty side):
+///   - `1e30` if all-empty brick (axis == 7) or moving away faster than eps_rate
+///   - `gap_m / (eps_rate - rd_a)` if parallel or approaching (unlocks downward-grazing L2 rails!)
+///   - `0.0` if no slab or ray is already at/behind the conservative slab boundary.
+fn eval_cell_slab_limit(
+    cell_val: u32,
+    local_in_cell: vec3<f32>,
+    b_l: f32,
+    rd: vec3<f32>,
+    eps_m: f32,
+    eps_rate: f32,
+) -> f32 {
+    let slab_axis = (cell_val >> 24u) & 7u;
+    if (slab_axis == 0u) {
+        return 0.0;
+    }
+    if (slab_axis == 7u) {
+        return select(0.0, 1e30, eps_m < b_l * (3.4 / 8.0));
+    }
+    var u_m: f32;
+    var rd_a: f32;
+    if (slab_axis == 3u) {
+        u_m = local_in_cell.y;
+        rd_a = rd.y;
+    } else if (slab_axis == 4u) {
+        u_m = b_l - local_in_cell.y;
+        rd_a = -rd.y;
+    } else if (slab_axis == 1u) {
+        u_m = local_in_cell.x;
+        rd_a = rd.x;
+    } else if (slab_axis == 2u) {
+        u_m = b_l - local_in_cell.x;
+        rd_a = -rd.x;
+    } else if (slab_axis == 5u) {
+        u_m = local_in_cell.z;
+        rd_a = rd.z;
+    } else {
+        u_m = b_l - local_in_cell.z;
+        rd_a = -rd.z;
+    }
+    let slab_h = (cell_val >> 27u) & 7u;
+    let gap_m = u_m - (f32(slab_h) * (b_l * (1.0 / 7.0)) + eps_m);
+    if (gap_m <= 0.0) {
+        return 0.0;
+    }
+    if (rd_a >= eps_rate) {
+        return 1e30;
+    }
+    return gap_m / (eps_rate - rd_a);
+}
+
 fn pick_nearest_body(
     rd: vec3<f32>,
     pixel_angle: f32,
@@ -747,8 +800,19 @@ fn march_clipmap_slim(
                         let cell_idx = cell_c.z * 64u + cell_c.y * 8u + cell_c.x;
                         let cell_val = sub_pages[sub_base + cell_idx];
 
+                        let local_in_cell = ip - vec3<f32>(cell_c) * b_l;
+                        var rail_limit: f32 = 0.0;
                         if (cell_val == GPU_CELL_EMPTY) {
-                            let local_in_cell = ip - vec3<f32>(cell_c) * b_l;
+                            rail_limit = 1e30;
+                        } else if (cell_val >= GPU_CELL_BRICK_OFFSET && cell_val < GPU_CELL_UNBAKED_FLAG && (cell_val >> 24u) != 0u) {
+                            let eps_b0 = max(max(0.0005, max(0.001, t_sp * pixel_angle * 0.875) * 0.55), s_l * 0.14);
+                            let slab_lim = eval_cell_slab_limit(cell_val, local_in_cell, b_l, rd, eps_b0, pixel_angle * 0.5);
+                            if (slab_lim > b_l * 0.35) {
+                                rail_limit = slab_lim;
+                            }
+                        }
+
+                        if (rail_limit > 0.0) {
                             var jump_d: f32;
                             if (use_rails) {
                                 let r1 = read_l2_rail(sub_idx, cell_c, rail_info.idx1);
@@ -758,8 +822,9 @@ fn march_clipmap_slim(
                             } else {
                                 jump_d = fast_cell_exit(local_in_cell, b_l, rail_info);
                             }
+                            let full_jump = jump_d + cell_pad;
+                            t_sp = t_sp + select(rail_limit + 1e-4 * b_l, full_jump, rail_limit >= full_jump);
                             c_l2_empty = c_l2_empty + 1u;
-                            t_sp = t_sp + jump_d + cell_pad;
                             cost = cost + 1u;
                             sp_advanced = true;
                         } else if ((cell_val & GPU_CELL_UNBAKED_FLAG) != 0u) {
@@ -784,7 +849,7 @@ fn march_clipmap_slim(
                             break;
                         } else if (cell_val >= GPU_CELL_BRICK_OFFSET && cell_val < GPU_CELL_UNBAKED_FLAG) {
                             c_brick_cells = c_brick_cells + 1u;
-                            let brick_idx = cell_val - GPU_CELL_BRICK_OFFSET;
+                            let brick_idx = (cell_val & GPU_CELL_BRICK_MASK) - GPU_CELL_BRICK_OFFSET;
                             let cell_min = page_min + vec3<f32>(cell_c) * b_l;
                             var t_b = t_sp;
                             var prev_d_b: f32 = 0.0;
@@ -1620,8 +1685,20 @@ fn fs_prepass_slim(in: VsOut) -> @location(0) f32 {
                             let cell_idx = cell_c.z * 64u + cell_c.y * 8u + cell_c.x;
                             let cell_val = sub_pages[sub_base + cell_idx];
 
+                            let local_in_cell = ip - vec3<f32>(cell_c) * b_l;
+                            var rail_limit: f32 = 0.0;
                             if (cell_val == GPU_CELL_EMPTY) {
-                                let local_in_cell = ip - vec3<f32>(cell_c) * b_l;
+                                rail_limit = 1e30;
+                            } else if (cell_val >= GPU_CELL_BRICK_OFFSET && cell_val < GPU_CELL_UNBAKED_FLAG && (cell_val >> 24u) != 0u) {
+                                let rc0 = t_sp * cone_slope;
+                                let stop0 = min(rc0 * 1.15 + s_l * 0.35, s_l * 2.8);
+                                let slab_lim = eval_cell_slab_limit(cell_val, local_in_cell, b_l, rd, stop0 + rc0 * 0.25, cone_slope * 1.4);
+                                if (slab_lim > b_l * 0.35) {
+                                    rail_limit = slab_lim;
+                                }
+                            }
+
+                            if (rail_limit > 0.0) {
                                 var jump_d: f32;
                                 if (use_rails) {
                                     let raw_r1 = read_l2_rail(sub_idx, cell_c, rail_info.idx1);
@@ -1635,8 +1712,9 @@ fn fs_prepass_slim(in: VsOut) -> @location(0) f32 {
                                 } else {
                                     jump_d = fast_cell_exit(local_in_cell, b_l, rail_info);
                                 }
+                                let full_jump = jump_d + cell_pad;
                                 t_sp_prev = t_sp;
-                                t_sp = t_sp + jump_d + cell_pad;
+                                t_sp = t_sp + select(rail_limit + 1e-4 * b_l, full_jump, rail_limit >= full_jump);
                                 cost = cost + 1u;
                                 sp_advanced = true;
                             } else if (cell_val == GPU_CELL_SOLID) {
@@ -1645,7 +1723,7 @@ fn fs_prepass_slim(in: VsOut) -> @location(0) f32 {
                                 sp_advanced = true;
                                 break;
                             } else if (cell_val >= GPU_CELL_BRICK_OFFSET && cell_val < GPU_CELL_UNBAKED_FLAG) {
-                                let brick_idx = cell_val - GPU_CELL_BRICK_OFFSET;
+                                let brick_idx = (cell_val & GPU_CELL_BRICK_MASK) - GPU_CELL_BRICK_OFFSET;
                                 let cell_min = page_min + vec3<f32>(cell_c) * b_l;
                                 var t_b = t_sp;
                                 for (var bs: u32 = 0u; bs < 8u; bs = bs + 1u) {

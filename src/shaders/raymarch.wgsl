@@ -158,7 +158,7 @@ fn lookup_sparse_brick(level: u32, p: vec3<f32>) -> BrickSampleHit {
     }
     if (cell_val >= GPU_CELL_BRICK_OFFSET && cell_val < GPU_CELL_UNBAKED_FLAG) {
         let local_frac = clamp((in_page - vec3<f32>(cell_c) * b_l) / b_l, vec3<f32>(0.0), vec3<f32>(1.0));
-        return BrickSampleHit(true, false, cell_val - GPU_CELL_BRICK_OFFSET, local_frac);
+        return BrickSampleHit(true, false, (cell_val & GPU_CELL_BRICK_MASK) - GPU_CELL_BRICK_OFFSET, local_frac);
     }
     return BrickSampleHit(false, false, 0u, vec3<f32>(0.5));
 }
@@ -576,7 +576,7 @@ fn trace_clipmap_secondary(
                         handled = true;
                         break;
                     } else if (cell_val >= GPU_CELL_BRICK_OFFSET && cell_val < GPU_CELL_UNBAKED_FLAG) {
-                        let brick_idx = cell_val - GPU_CELL_BRICK_OFFSET;
+                        let brick_idx = (cell_val & GPU_CELL_BRICK_MASK) - GPU_CELL_BRICK_OFFSET;
                         let cell_min = page_min + vec3<f32>(cell_c) * b_l;
                         let inv_bl = 1.0 / b_l;
                         let min_safe_t = s_l * 2.8;
@@ -804,7 +804,7 @@ fn trace_shadow(
                         handled = true;
                         break;
                     } else if (cell_val >= GPU_CELL_BRICK_OFFSET && cell_val < GPU_CELL_UNBAKED_FLAG) {
-                        let brick_idx = cell_val - GPU_CELL_BRICK_OFFSET;
+                        let brick_idx = (cell_val & GPU_CELL_BRICK_MASK) - GPU_CELL_BRICK_OFFSET;
                         let cell_min = page_min + vec3<f32>(cell_c) * b_l;
                         let inv_bl = 1.0 / b_l;
                         // Coarse fallback levels cannot distinguish own terrain from occluders at t < 3.5 * s_l
@@ -1612,7 +1612,7 @@ fn fs_prepass(in: VsOut) -> @location(0) f32 {
                                 sp_advanced = true;
                                 break;
                             } else if (cell_val >= GPU_CELL_BRICK_OFFSET && cell_val < GPU_CELL_UNBAKED_FLAG) {
-                                let brick_idx = cell_val - GPU_CELL_BRICK_OFFSET;
+                                let brick_idx = (cell_val & GPU_CELL_BRICK_MASK) - GPU_CELL_BRICK_OFFSET;
                                 let cell_min = page_min + vec3<f32>(cell_c) * b_l;
                                 var t_b = t_sp;
                                 for (var bs: u32 = 0u; bs < 8u; bs = bs + 1u) {
@@ -2138,7 +2138,7 @@ fn march_body_segment(
                             // Inner-brick mini-march with Keinert (2014) safe over-relaxation:
                             // proves zero skipped thin surfaces via sphere-overlap rollback (d + prev_d >= prev_step).
                             c_brick_cells = c_brick_cells + 1u;
-                            let brick_idx = cell_val - GPU_CELL_BRICK_OFFSET;
+                            let brick_idx = (cell_val & GPU_CELL_BRICK_MASK) - GPU_CELL_BRICK_OFFSET;
                             let cell_min = page_min + vec3<f32>(cell_c) * b_l;
                             var t_b = t_sp;
                             var prev_d_b: f32 = 0.0;

@@ -3493,6 +3493,10 @@ mod gpu {
                         resource: brick_bake_frame_buf.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
+                        binding: 13,
+                        resource: sub_page_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
                         binding: 21,
                         resource: brick_mat_buf.as_entire_binding(),
                     },

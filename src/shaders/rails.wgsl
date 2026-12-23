@@ -63,6 +63,7 @@ const NUM_RAIL_DIRS: u32 = 26u;
 const GPU_PAGE_EMPTY: u32 = 1u;
 const GPU_PAGE_SUB_OFFSET: u32 = 4u;
 const GPU_CELL_EMPTY: u32 = 1u;
+const GPU_CELL_UNBAKED_FLAG: u32 = 0x80000000u;
 
 // Bindings are auto-laid-out per entry point (max 6 storage buffers in any single entry point <= 8).
 @group(0) @binding(0) var<uniform> level_metas: array<LevelMeta, 54>;
@@ -111,6 +112,35 @@ fn l2_swizzle_cell(cx: u32, cy: u32, cz: u32) -> u32 {
     let oct = ((cz >> 2u) << 2u) | ((cy >> 2u) << 1u) | (cx >> 2u);
     let l_idx = ((cz & 3u) << 4u) | ((cy & 3u) << 2u) | (cx & 3u);
     return (oct << 6u) | l_idx;
+}
+
+/// Decodes L2 cell into sh_flag kind:
+///   0 = blocked, 1 = L2 empty, 2 = L1 empty, 3 = all-empty brick,
+///   9..62 = axis-slab brick ((slab_h << 3) | slab_axis, axis in 1..6, h in 1..6).
+fn classify_l2_cell_flag(c_val: u32) -> u32 {
+    if (c_val == GPU_CELL_EMPTY) {
+        return 1u;
+    }
+    if (c_val < GPU_CELL_UNBAKED_FLAG) {
+        let slab = (c_val >> 24u) & 63u;
+        let axis = slab & 7u;
+        if (axis == 7u) {
+            return 3u;
+        }
+        if (axis >= 1u && axis <= 6u) {
+            return slab;
+        }
+    }
+    return 0u;
+}
+
+fn axis_comp(axis: u32, vx: i32, vy: i32, vz: i32) -> i32 {
+    if (axis == 1u) { return vx; }
+    if (axis == 2u) { return -vx; }
+    if (axis == 3u) { return vy; }
+    if (axis == 4u) { return -vy; }
+    if (axis == 5u) { return vz; }
+    return -vz;
 }
 
 /// Clears dirty scrolled-out toroidal slices in the single Direction-Major SoA L1 rail buffer.
@@ -434,13 +464,9 @@ fn propagate_l2_rails(
 
             if (dpx == 0 && dpy == 0 && dpz == 0) {
                 let c_slot = sub_idx * SUB_PAGE_SLOTS + ncz * 64u + ncy * 8u + ncx;
-                if (sub_pages[c_slot] == GPU_CELL_EMPTY) {
-                    sh_flag[idx] = 1u;
-                    sh_ref[idx] = (sub_idx << 9u) | l2_swizzle_cell(ncx, ncy, ncz);
-                } else {
-                    sh_flag[idx] = 0u;
-                    sh_ref[idx] = 0u;
-                }
+                let cf = classify_l2_cell_flag(sub_pages[c_slot]);
+                sh_flag[idx] = cf;
+                sh_ref[idx] = select(0u, (sub_idx << 9u) | l2_swizzle_cell(ncx, ncy, ncz), cf != 0u);
             } else {
                 let nlx = lpx + dpx;
                 let nly = lpy + dpy;
@@ -458,13 +484,9 @@ fn propagate_l2_rails(
                     if (n_pval >= GPU_PAGE_SUB_OFFSET) {
                         let n_sub = n_pval - GPU_PAGE_SUB_OFFSET;
                         let c_slot = n_sub * SUB_PAGE_SLOTS + ncz * 64u + ncy * 8u + ncx;
-                        if (sub_pages[c_slot] == GPU_CELL_EMPTY) {
-                            sh_flag[idx] = 1u;
-                            sh_ref[idx] = (n_sub << 9u) | l2_swizzle_cell(ncx, ncy, ncz);
-                        } else {
-                            sh_flag[idx] = 0u;
-                            sh_ref[idx] = 0u;
-                        }
+                        let cf = classify_l2_cell_flag(sub_pages[c_slot]);
+                        sh_flag[idx] = cf;
+                        sh_ref[idx] = select(0u, (n_sub << 9u) | l2_swizzle_cell(ncx, ncy, ncz), cf != 0u);
                     } else if (n_pval == GPU_PAGE_EMPTY) {
                         // L1 -> L2 coupling: pack 18-bit L1 swizzled cell + 9-bit local (ncz, ncy, ncx)
                         sh_flag[idx] = 2u;
@@ -487,7 +509,7 @@ fn propagate_l2_rails(
     let hy = i32(lid.y) + 1;
     let hz = i32(lid.z) + 1;
     let c_idx = u32(hz) * 36u + u32(hy) * 6u + u32(hx);
-    let self_empty = valid && (sh_flag[c_idx] != 0u);
+    let self_flag = select(0u, sh_flag[c_idx], valid);
 
     var d_idx: u32 = 0u;
     for (var dz: i32 = -1; dz <= 1; dz = dz + 1) {
@@ -507,7 +529,7 @@ fn propagate_l2_rails(
                 if (valid) {
                     for (var idx: u32 = flat_lid; idx < 216u; idx = idx + 64u) {
                         let kind = sh_flag[idx];
-                        if (kind == 1u) {
+                        if (kind == 1u || kind >= 3u) {
                             let r = sh_ref[idx];
                             let h_sub = r >> 9u;
                             let h_cell = r & 511u;
@@ -546,7 +568,8 @@ fn propagate_l2_rails(
                 // 2. Compute cone-safe 4-bit clearance for direction `d_idx`
                 if (valid) {
                     var out_val: u32 = 0u;
-                    if (self_empty) {
+                    if (self_flag == 1u || self_flag == 3u) {
+                        // L2 empty cell or all-empty brick: propagate across empty cells & all-empty bricks
                         let x_cnt = select(2, 1, dx == 0);
                         let y_cnt = select(2, 1, dy == 0);
                         let z_cnt = select(2, 1, dz == 0);
@@ -563,7 +586,8 @@ fn propagate_l2_rails(
                                     let ny = u32(hy + iy * dy);
                                     let nz = u32(hz + iz * dz);
                                     let n_idx = nz * 36u + ny * 6u + nx;
-                                    if (sh_flag[n_idx] == 0u) {
+                                    let nk = sh_flag[n_idx];
+                                    if (nk != 1u && nk != 2u && nk != 3u) {
                                         ok = false;
                                     } else {
                                         min_n = min(min_n, sh_dir[n_idx]);
@@ -574,6 +598,52 @@ fn propagate_l2_rails(
 
                         if (ok) {
                             out_val = min(15u, 1u + min_n);
+                        }
+                    } else if (self_flag >= 8u) {
+                        // Pure-integer axis-slab brick: allow parallel/outward dirs (axis_comp >= 0)
+                        // and propagate into empty cells/all-empty bricks OR same-row, same-axis slabs with h_n <= h_self.
+                        let self_axis = self_flag & 7u;
+                        let self_h = self_flag >> 3u;
+                        if (axis_comp(self_axis, dx, dy, dz) >= 0) {
+                            let x_cnt = select(2, 1, dx == 0);
+                            let y_cnt = select(2, 1, dy == 0);
+                            let z_cnt = select(2, 1, dz == 0);
+                            var ok = true;
+                            var min_n: u32 = 15u;
+
+                            for (var iz: i32 = 0; iz < z_cnt; iz = iz + 1) {
+                                for (var iy: i32 = 0; iy < y_cnt; iy = iy + 1) {
+                                    for (var ix: i32 = 0; ix < x_cnt; ix = ix + 1) {
+                                        if (ix == 0 && iy == 0 && iz == 0) {
+                                            continue;
+                                        }
+                                        let ox = ix * dx;
+                                        let oy = iy * dy;
+                                        let oz = iz * dz;
+                                        let nx = u32(hx + ox);
+                                        let ny = u32(hy + oy);
+                                        let nz = u32(hz + oz);
+                                        let n_idx = nz * 36u + ny * 6u + nx;
+                                        let nk = sh_flag[n_idx];
+                                        if (nk == 1u || nk == 2u || nk == 3u) {
+                                            min_n = min(min_n, sh_dir[n_idx]);
+                                        } else if (
+                                            nk >= 8u
+                                            && axis_comp(self_axis, ox, oy, oz) == 0
+                                            && (nk & 7u) == self_axis
+                                            && (nk >> 3u) <= self_h
+                                        ) {
+                                            min_n = min(min_n, sh_dir[n_idx]);
+                                        } else {
+                                            ok = false;
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (ok) {
+                                out_val = min(15u, 1u + min_n);
+                            }
                         }
                     }
                     sh_out[flat_lid] = out_val;
