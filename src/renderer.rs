@@ -3477,6 +3477,14 @@ mod gpu {
                         resource: moon_buf.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: free_stack_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: alloc_state_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
                         binding: 7,
                         resource: brick_job_buf.as_entire_binding(),
                     },

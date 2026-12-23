@@ -95,7 +95,6 @@ const GPU_CELL_UNINIT: u32 = 0u;
 const GPU_CELL_EMPTY: u32 = 1u;
 const GPU_CELL_SOLID: u32 = 2u;
 const GPU_CELL_BRICK_OFFSET: u32 = 3u;
-const GPU_CELL_BRICK_MASK: u32 = 0x00FFFFFFu;
 const GPU_CELL_UNBAKED_FLAG: u32 = 0x80000000u;
 
 // Lock-free ray-guided demand buffer layout (184,328 u32s = ~737 KB)
