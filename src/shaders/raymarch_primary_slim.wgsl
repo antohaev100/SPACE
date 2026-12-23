@@ -583,6 +583,7 @@ fn march_clipmap_slim(
     var hit_surface = false;
     var deferred_clipmap = false;
     var deferred_analytic = false;
+    var timed_out = false;
     var demands_emitted: u32 = 0u;
 
     var t_hit: f32 = 1e30;
@@ -618,6 +619,8 @@ fn march_clipmap_slim(
             c_cap_exits = c_cap_exits + 1u;
             if (allow_defer_clipmap && cost < hard_cost_cap) {
                 deferred_clipmap = true;
+            } else {
+                timed_out = true;
             }
             break;
         }
@@ -892,10 +895,11 @@ fn march_clipmap_slim(
             if (in_any_clipmap) {
                 if (saw_solid) {
                     hit_surface = true;
-                    t_hit = select(t, min_t, min_d < 1e20);
-                    hit_brick_idx = min_brick_idx;
-                    hit_level = select(solid_level, min_level, min_d < 1e20);
-                    hit_local_frac = min_local_frac;
+                    let use_min = (min_d < min_eps * 1.5);
+                    t_hit = select(t, min_t, use_min);
+                    hit_brick_idx = select(0xFFFFFFFFu, min_brick_idx, use_min);
+                    hit_level = select(solid_level, min_level, use_min);
+                    hit_local_frac = select(vec3<f32>(0.5), min_local_frac, use_min);
                     break;
                 }
                 cost = cost + 4u;
@@ -909,9 +913,12 @@ fn march_clipmap_slim(
                 break;
             }
         }
+        if (iter == 299u && t <= t_limit) {
+            timed_out = true;
+        }
     }
 
-    if (!hit_surface && !deferred_clipmap && !deferred_analytic && min_d < min_eps * 8.0) {
+    if (!hit_surface && !deferred_clipmap && !deferred_analytic && timed_out && t <= t_limit && min_d < min_eps * 1.15) {
         hit_surface = true;
         t_hit = min_t;
         hit_brick_idx = min_brick_idx;
@@ -1134,7 +1141,7 @@ fn cs_raymarch_primary_slim(@builtin(global_invocation_id) gid: vec3<u32>) {
                     return;
                 }
             }
-            if (res.min_d < res.min_eps * 2.5) {
+            if (res.min_d < res.min_eps * 1.15) {
                 hit_surface = true;
                 t_hit = res.min_t;
                 hit_brick_idx = res.min_brick_idx;

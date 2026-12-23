@@ -1937,6 +1937,7 @@ fn march_body_segment(
     var cost = cost_init;
     var hit_surface = false;
     var deferred = false;
+    var timed_out = false;
     var t_hit: f32 = 1e30;
     var hit_brick_idx: u32 = 0xFFFFFFFFu;
     var hit_level: u32 = CLIPMAP_LEVELS;
@@ -1975,6 +1976,8 @@ fn march_body_segment(
             c_cap_exits = c_cap_exits + 1u;
             if (allow_defer && cost < hard_cost_cap) {
                 deferred = true;
+            } else {
+                timed_out = true;
             }
             break;
         }
@@ -2245,10 +2248,11 @@ fn march_body_segment(
             if (in_any_clipmap) {
                 if (saw_solid) {
                     hit_surface = true;
-                    t_hit = select(t, min_t, min_d < 1e20);
-                    hit_brick_idx = min_brick_idx;
-                    hit_level = select(solid_level, min_level, min_d < 1e20);
-                    hit_local_frac = min_local_frac;
+                    let use_min = (min_d < min_eps * 1.5);
+                    t_hit = select(t, min_t, use_min);
+                    hit_brick_idx = select(0xFFFFFFFFu, min_brick_idx, use_min);
+                    hit_level = select(solid_level, min_level, use_min);
+                    hit_local_frac = select(vec3<f32>(0.5), min_local_frac, use_min);
                     break;
                 }
                 // Transient 1-frame streaming gap inside active clipmaps: leap quickly (ZERO analytical SDF!)
@@ -2336,10 +2340,13 @@ fn march_body_segment(
                 }
             }
         }
+        if (iter == 299u && t <= t_limit) {
+            timed_out = true;
+        }
     }
 
-    // Grazing silhouette recovery ONLY when the ray finished its full budget (not when deferring to Pass 2!)
-    if (!hit_surface && !deferred && min_d < min_eps * 8.0) {
+    // Grazing silhouette recovery ONLY on genuine budget timeout inside t_limit (never on clean sky misses!)
+    if (!hit_surface && !deferred && timed_out && t <= t_limit && min_d < min_eps * 1.15) {
         hit_surface = true;
         t_hit = min_t;
         hit_brick_idx = min_brick_idx;
@@ -3122,7 +3129,7 @@ fn cs_raymarch_primary(
                         pack_local_frac(res.min_local_frac),
                     ),
                 );
-                if (res.min_d < res.min_eps * 2.5) {
+                if (res.min_d < res.min_eps * 1.15) {
                     hit_surface = true;
                     t_hit = res.min_t;
                     hit_brick_idx = res.min_brick_idx;
