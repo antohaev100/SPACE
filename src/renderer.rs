@@ -1739,9 +1739,9 @@ mod gpu {
     // 4-bit linear clearance (0..15) converges completely in <= 16 in-place Gauss-Seidel passes (+4 margin for L2->L1 handoff)
     const RAIL_CONVERGE_ITERS: u16 = 20;
     #[cfg(feature = "debug_vis")]
-    const TS_QUERY_COUNT: u32 = 26; // 13 passes x (begin, end)
+    const TS_QUERY_COUNT: u32 = 28; // 14 passes x (begin, end)
     #[cfg(feature = "debug_vis")]
-    const TS_BUF_BYTES: u64 = 256; // >= 26 * 8 = 208 bytes aligned
+    const TS_BUF_BYTES: u64 = 256; // >= 28 * 8 = 224 bytes aligned
 
     #[cfg(feature = "debug_vis")]
     struct GpuTimestampResources {
@@ -1903,6 +1903,9 @@ mod gpu {
         #[allow(dead_code)]
         brick_sampler: wgpu::Sampler,
         #[allow(dead_code)]
+        prepass_coarse_tex: wgpu::Texture,
+        prepass_coarse_view: wgpu::TextureView,
+        #[allow(dead_code)]
         prepass_tex: wgpu::Texture,
         prepass_view: wgpu::TextureView,
         #[allow(dead_code)]
@@ -1946,6 +1949,7 @@ mod gpu {
         prepare_l2_rails_indirect_pipeline: wgpu::ComputePipeline,
         propagate_l1_rails_pipeline: wgpu::ComputePipeline,
         propagate_l2_rails_pipeline: wgpu::ComputePipeline,
+        prepass_coarse_pipeline: wgpu::RenderPipeline,
         prepass_pipeline: wgpu::RenderPipeline,
         raymarch_primary_pipeline: wgpu::ComputePipeline,
         raymarch_primary_slim_pipeline: wgpu::ComputePipeline,
@@ -1981,6 +1985,7 @@ mod gpu {
         prepare_l2_rails_indirect_bg: wgpu::BindGroup,
         propagate_l1_rails_bg: wgpu::BindGroup,
         propagate_l2_rails_bg: wgpu::BindGroup,
+        prepass_coarse_bg: wgpu::BindGroup,
         prepass_bg: wgpu::BindGroup,
         raymarch_bg0: wgpu::BindGroup,
         raymarch_march_bg1: wgpu::BindGroup,
@@ -2529,6 +2534,8 @@ mod gpu {
                 ..Default::default()
             });
 
+            let (prepass_coarse_tex, prepass_coarse_view) =
+                Self::create_prepass_coarse_target(&device, width, height);
             let (prepass_tex, prepass_view) = Self::create_prepass_target(&device, width, height);
             let (hdr_tex, hdr_view, bloom_a_tex, bloom_a_view, bloom_b_tex, bloom_b_view) =
                 Self::create_hdr_targets(&device, width, height);
@@ -2658,6 +2665,33 @@ mod gpu {
                 make_rail_compute("PropagateL1RailsPipeline", "propagate_l1_rails");
             let propagate_l2_rails_pipeline =
                 make_rail_compute("PropagateL2RailsPipeline", "propagate_l2_rails");
+
+            let prepass_coarse_pipeline =
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("DepthPrepassCoarseSlimPipeline"),
+                    layout: None,
+                    vertex: wgpu::VertexState {
+                        module: &raymarch_primary_slim_module,
+                        entry_point: Some("vs_main"),
+                        buffers: &[],
+                        compilation_options: Default::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &raymarch_primary_slim_module,
+                        entry_point: Some("fs_prepass_coarse_slim"),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: wgpu::TextureFormat::R32Float,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                        compilation_options: Default::default(),
+                    }),
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: None,
+                    cache: None,
+                });
 
             let prepass_pipeline =
                 device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -3499,9 +3533,9 @@ mod gpu {
                 ],
             });
 
-            let prepass_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("DepthPrepassBG"),
-                layout: &prepass_pipeline.get_bind_group_layout(0),
+            let prepass_coarse_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("DepthPrepassCoarseBG"),
+                layout: &prepass_coarse_pipeline.get_bind_group_layout(0),
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
@@ -3524,27 +3558,27 @@ mod gpu {
                         resource: page_grid_buf.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
-                        binding: 6,
-                        resource: wgpu::BindingResource::TextureView(&brick_atlas_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 7,
-                        resource: wgpu::BindingResource::Sampler(&brick_sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 10,
-                        resource: sub_page_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
                         binding: 11,
                         resource: l1_rails_buf.as_entire_binding(),
                     },
-                    wgpu::BindGroupEntry {
-                        binding: 12,
-                        resource: l2_rails_buf.as_entire_binding(),
-                    },
                 ],
             });
+
+            let prepass_bg = Self::create_prepass_bg(
+                &device,
+                &prepass_pipeline,
+                &frame_buf,
+                &planet_buf,
+                &moon_buf,
+                &level_meta_buf,
+                &page_grid_buf,
+                &brick_atlas_view,
+                &brick_sampler,
+                &prepass_coarse_view,
+                &sub_page_buf,
+                &l1_rails_buf,
+                &l2_rails_buf,
+            );
 
             let clear_reclaimed_l1_rails_bg =
                 device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -4241,6 +4275,8 @@ mod gpu {
                 brick_atlas_tex,
                 brick_atlas_view,
                 brick_sampler,
+                prepass_coarse_tex,
+                prepass_coarse_view,
                 prepass_tex,
                 prepass_view,
                 hdr_tex,
@@ -4273,6 +4309,7 @@ mod gpu {
                 prepare_l2_rails_indirect_pipeline,
                 propagate_l1_rails_pipeline,
                 propagate_l2_rails_pipeline,
+                prepass_coarse_pipeline,
                 prepass_pipeline,
                 raymarch_primary_pipeline,
                 raymarch_primary_slim_pipeline,
@@ -4306,6 +4343,7 @@ mod gpu {
                 prepare_l2_rails_indirect_bg,
                 propagate_l1_rails_bg,
                 propagate_l2_rails_bg,
+                prepass_coarse_bg,
                 prepass_bg,
                 raymarch_bg0,
                 raymarch_march_bg1,
@@ -4318,6 +4356,99 @@ mod gpu {
                 composite_bg,
                 #[cfg(feature = "debug_vis")]
                 debug,
+            })
+        }
+
+        fn create_prepass_coarse_target(
+            device: &wgpu::Device,
+            width: u32,
+            height: u32,
+        ) -> (wgpu::Texture, wgpu::TextureView) {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("DepthPrepassCoarse16Target"),
+                size: wgpu::Extent3d {
+                    width: width.div_ceil(16).max(1),
+                    height: height.div_ceil(16).max(1),
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R32Float,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            (tex, view)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn create_prepass_bg(
+            device: &wgpu::Device,
+            prepass_pipeline: &wgpu::RenderPipeline,
+            frame_buf: &wgpu::Buffer,
+            planet_buf: &wgpu::Buffer,
+            moon_buf: &wgpu::Buffer,
+            level_meta_buf: &wgpu::Buffer,
+            page_grid_buf: &wgpu::Buffer,
+            brick_atlas_view: &wgpu::TextureView,
+            brick_sampler: &wgpu::Sampler,
+            prepass_coarse_view: &wgpu::TextureView,
+            sub_page_buf: &wgpu::Buffer,
+            l1_rails_buf: &wgpu::Buffer,
+            l2_rails_buf: &wgpu::Buffer,
+        ) -> wgpu::BindGroup {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("DepthPrepassBG"),
+                layout: &prepass_pipeline.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: frame_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: planet_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: moon_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: level_meta_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: page_grid_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: wgpu::BindingResource::TextureView(brick_atlas_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: wgpu::BindingResource::Sampler(brick_sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 8,
+                        resource: wgpu::BindingResource::TextureView(prepass_coarse_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 10,
+                        resource: sub_page_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 11,
+                        resource: l1_rails_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 12,
+                        resource: l2_rails_buf.as_entire_binding(),
+                    },
+                ],
             })
         }
 
@@ -5039,6 +5170,25 @@ mod gpu {
             self.config.width = w;
             self.config.height = h;
             self.surface.configure(&self.device, &self.config);
+
+            let (pre_c_t, pre_c_v) = Self::create_prepass_coarse_target(&self.device, w, h);
+            self.prepass_coarse_tex = pre_c_t;
+            self.prepass_coarse_view = pre_c_v;
+            self.prepass_bg = Self::create_prepass_bg(
+                &self.device,
+                &self.prepass_pipeline,
+                &self.frame_buf,
+                &self.planet_buf,
+                &self.moon_buf,
+                &self.level_meta_buf,
+                &self.page_grid_buf,
+                &self.brick_atlas_view,
+                &self.brick_sampler,
+                &self.prepass_coarse_view,
+                &self.sub_page_buf,
+                &self.l1_rails_buf,
+                &self.l2_rails_buf,
+            );
 
             let (pre_t, pre_v) = Self::create_prepass_target(&self.device, w, h);
             self.prepass_tex = pre_t;
@@ -5808,6 +5958,45 @@ mod gpu {
             let did_prepass = true;
 
             if did_prepass {
+                // 3b-i. 1/16-Res Coarse L1-Only Conservative Cone Pre-Pass (width/16 x height/16 R32Float)
+                #[cfg(feature = "debug_vis")]
+                let pre_coarse_ts = if record_ts {
+                    self.debug.timestamps.as_ref().map(|ts| {
+                        wgpu::RenderPassTimestampWrites {
+                            query_set: &ts.query_set,
+                            beginning_of_pass_write_index: Some(26),
+                            end_of_pass_write_index: Some(27),
+                        }
+                    })
+                } else {
+                    None
+                };
+                #[cfg(not(feature = "debug_vis"))]
+                let pre_coarse_ts = None;
+
+                {
+                    let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("DepthPrepassCoarsePass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &self.prepass_coarse_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: pre_coarse_ts,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    rpass.set_pipeline(&self.prepass_coarse_pipeline);
+                    rpass.set_bind_group(0, &self.prepass_coarse_bg, &[]);
+                    rpass.draw(0..3, 0..1);
+                }
+
+                // 3b-ii. 1/4-Res Conservative Cone Pre-Pass (width/4 x height/4 R32Float)
                 #[cfg(feature = "debug_vis")]
                 let pre_ts = if record_ts {
                     self.debug.timestamps.as_ref().map(|ts| {
@@ -6341,7 +6530,11 @@ mod gpu {
                                     } else {
                                         0.0
                                     };
-                                    let prepass_ms = if did_prepass { diff_ms(18, 19) } else { 0.0 };
+                                    let prepass_ms = if did_prepass {
+                                        diff_ms(26, 27) + diff_ms(18, 19)
+                                    } else {
+                                        0.0
+                                    };
                                     let raymarch_primary_ms = diff_ms(8, 9);
                                     let raymarch_tail_ms = if run_debug_raymarch {
                                         0.0

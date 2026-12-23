@@ -2346,7 +2346,7 @@ fn march_body_segment(
     }
 
     // Grazing silhouette recovery ONLY on genuine budget timeout inside t_limit (never on clean sky misses!)
-    if (!hit_surface && !deferred && timed_out && t <= t_limit && min_d < min_eps * 1.15) {
+    if (!hit_surface && !deferred && timed_out && t <= t_limit && min_d < min_eps * 1.65) {
         hit_surface = true;
         t_hit = min_t;
         hit_brick_idx = min_brick_idx;
