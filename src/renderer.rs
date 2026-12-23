@@ -1886,7 +1886,6 @@ mod gpu {
         brick_bake_frame_buf: wgpu::Buffer,
         #[allow(dead_code)]
         brick_mat_buf: wgpu::Buffer,
-        brick_plane_buf: wgpu::Buffer,
         #[allow(dead_code)]
         use_r8_atlas: bool,
         stats_readback_buf: Arc<wgpu::Buffer>,
@@ -2063,9 +2062,6 @@ mod gpu {
             required_limits.max_storage_buffer_binding_size = required_limits
                 .max_storage_buffer_binding_size
                 .max(adapter_limits.max_storage_buffer_binding_size.min(1024 * 1024 * 1024));
-            required_limits.max_storage_buffers_per_shader_stage = required_limits
-                .max_storage_buffers_per_shader_stage
-                .max(adapter_limits.max_storage_buffers_per_shader_stage.min(10));
 
             let (device, queue) = adapter
                 .request_device(&wgpu::DeviceDescriptor {
@@ -2159,9 +2155,6 @@ mod gpu {
             required_limits.max_storage_buffer_binding_size = required_limits
                 .max_storage_buffer_binding_size
                 .max(adapter_limits.max_storage_buffer_binding_size.min(1024 * 1024 * 1024));
-            required_limits.max_storage_buffers_per_shader_stage = required_limits
-                .max_storage_buffers_per_shader_stage
-                .max(adapter_limits.max_storage_buffers_per_shader_stage.min(10));
 
             let (device, queue) = adapter
                 .request_device(&wgpu::DeviceDescriptor {
@@ -2463,13 +2456,6 @@ mod gpu {
             let brick_mat_buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("BrickDominantMatId"),
                 size: ((ATLAS_MAX_BRICKS as usize).div_ceil(4) * std::mem::size_of::<u32>()) as u64,
-                usage: wgpu::BufferUsages::STORAGE,
-                mapped_at_creation: false,
-            });
-            // Packed 4 bytes/brick conservative half-space plane (oct16 normal + 15b offset + 1b valid = 3.75 MiB)
-            let brick_plane_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("BrickConservativePlanes"),
-                size: (ATLAS_MAX_BRICKS as usize * std::mem::size_of::<u32>()) as u64,
                 usage: wgpu::BufferUsages::STORAGE,
                 mapped_at_creation: false,
             });
@@ -2812,16 +2798,6 @@ mod gpu {
                         },
                         wgpu::BindGroupLayoutEntry {
                             binding: 12,
-                            visibility: wgpu::ShaderStages::COMPUTE,
-                            ty: wgpu::BindingType::Buffer {
-                                ty: wgpu::BufferBindingType::Storage { read_only: true },
-                                has_dynamic_offset: false,
-                                min_binding_size: None,
-                            },
-                            count: None,
-                        },
-                        wgpu::BindGroupLayoutEntry {
-                            binding: 13,
                             visibility: wgpu::ShaderStages::COMPUTE,
                             ty: wgpu::BindingType::Buffer {
                                 ty: wgpu::BufferBindingType::Storage { read_only: true },
@@ -3517,16 +3493,8 @@ mod gpu {
                         resource: brick_bake_frame_buf.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
-                        binding: 13,
-                        resource: sub_page_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
                         binding: 21,
                         resource: brick_mat_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 22,
-                        resource: brick_plane_buf.as_entire_binding(),
                     },
                 ],
             });
@@ -3574,10 +3542,6 @@ mod gpu {
                     wgpu::BindGroupEntry {
                         binding: 12,
                         resource: l2_rails_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 13,
-                        resource: brick_plane_buf.as_entire_binding(),
                     },
                 ],
             });
@@ -3711,10 +3675,6 @@ mod gpu {
                         binding: 11,
                         resource: l2_rails_buf.as_entire_binding(),
                     },
-                    wgpu::BindGroupEntry {
-                        binding: 12,
-                        resource: brick_plane_buf.as_entire_binding(),
-                    },
                 ],
             });
 
@@ -3730,7 +3690,6 @@ mod gpu {
                 &sub_page_buf,
                 &l1_rails_buf,
                 &l2_rails_buf,
-                &brick_plane_buf,
                 &brick_atlas_view,
                 &brick_sampler,
                 &prepass_view,
@@ -4272,7 +4231,6 @@ mod gpu {
                 gbuf_buf,
                 brick_bake_frame_buf,
                 brick_mat_buf,
-                brick_plane_buf,
                 use_r8_atlas,
                 stats_readback_buf,
                 stats_in_flight: Arc::new(AtomicBool::new(false)),
@@ -4426,7 +4384,6 @@ mod gpu {
             sub_page_buf: &wgpu::Buffer,
             l1_rails_buf: &wgpu::Buffer,
             l2_rails_buf: &wgpu::Buffer,
-            brick_plane_buf: &wgpu::Buffer,
             brick_atlas_view: &wgpu::TextureView,
             brick_sampler: &wgpu::Sampler,
             prepass_view: &wgpu::TextureView,
@@ -4482,10 +4439,6 @@ mod gpu {
                     wgpu::BindGroupEntry {
                         binding: 12,
                         resource: l2_rails_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 13,
-                        resource: brick_plane_buf.as_entire_binding(),
                     },
                 ],
             })
@@ -5102,7 +5055,6 @@ mod gpu {
                 &self.sub_page_buf,
                 &self.l1_rails_buf,
                 &self.l2_rails_buf,
-                &self.brick_plane_buf,
                 &self.brick_atlas_view,
                 &self.brick_sampler,
                 &self.prepass_view,

@@ -7,7 +7,7 @@
 
 struct BrickJobGpu {
     rel_min_voxel: vec4<f32>, // xyz = camera-relative cell min corner, w = voxel_spacing s(L)
-    job_meta: vec4<u32>,      // x = brick_index, y = sub_slot (sub_idx*512 + cell_idx), z = body_index, w = body_kind (1=planet, 2=moon)
+    job_meta: vec4<u32>,      // x = brick_index, y = level, z = body_index, w = body_kind (1=planet, 2=moon)
 };
 
 struct SubPageJobGpu {
@@ -73,7 +73,6 @@ struct ClassifyParamsGpu {
 @group(0) @binding(19) var<storage, read_write> reclaim_sub_indirect: array<u32>;
 @group(0) @binding(20) var<storage, read_write> classify_sub_indirect: array<u32>;
 @group(0) @binding(21) var<storage, read_write> brick_mat_id: array<atomic<u32>>;
-@group(0) @binding(22) var<storage, read_write> brick_planes: array<u32>;
 
 const PROACTIVE_PAGE_FLAG: u32 = 0x80000000u;
 
@@ -339,9 +338,8 @@ fn reclaim_sub_pages(
         let old = sub_pages[slot];
         if (old != GPU_CELL_UNINIT) {
             sub_pages[slot] = GPU_CELL_UNINIT;
-            let raw_old = old & GPU_CELL_BRICK_MASK;
-            if (old < GPU_CELL_UNBAKED_FLAG && raw_old >= GPU_CELL_BRICK_OFFSET) {
-                let brick_idx = raw_old - GPU_CELL_BRICK_OFFSET;
+            if (old >= GPU_CELL_BRICK_OFFSET && old < GPU_CELL_UNBAKED_FLAG) {
+                let brick_idx = old - GPU_CELL_BRICK_OFFSET;
                 let pos = atomicAdd(&alloc_state[0], 1u);
                 if (pos < ATLAS_MAX_BRICKS) {
                     free_stack[pos] = brick_idx;
@@ -620,7 +618,7 @@ fn alloc_demand_bricks(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     brick_jobs[job_slot] = BrickJobGpu(
         vec4<f32>(cell_min, s_l),
-        vec4<u32>(brick_idx, sub_slot, best_idx, best_kind),
+        vec4<u32>(brick_idx, l, best_idx, best_kind),
     );
     atomicAdd(&alloc_state[2], 1u);
 }
@@ -765,7 +763,7 @@ fn classify_sub_pages(
                     sub_pages[sub_slot] = GPU_CELL_BRICK_OFFSET + brick_idx;
                     brick_jobs[job_slot] = BrickJobGpu(
                         vec4<f32>(cell_min, s_l),
-                        vec4<u32>(brick_idx, sub_slot, best_idx, best_kind),
+                        vec4<u32>(brick_idx, l, best_idx, best_kind),
                     );
                     atomicAdd(&alloc_state[2], 1u);
                     continue;
@@ -792,42 +790,10 @@ var<workgroup> wg_best_abs_d: array<f32, 64>;
 var<workgroup> wg_best_pos: array<vec3<f32>, 64>;
 var<workgroup> wg_best_body_kind: array<u32, 64>;
 var<workgroup> wg_best_body_idx: array<u32, 64>;
-var<workgroup> wg_sdf: array<f32, 512>;
-var<workgroup> wg_sum_n: array<vec4<f32>, 64>;
-var<workgroup> wg_min_d: array<f32, 64>;
-var<workgroup> wg_d_max: array<f32, 64>;
-var<workgroup> wg_plane_params: vec4<f32>;
-var<workgroup> wg_oct_packed: u32;
-
-fn oct_encode_u16(n: vec3<f32>) -> u32 {
-    let inv_l1 = 1.0 / max(abs(n.x) + abs(n.y) + abs(n.z), 1e-6);
-    var p = n.xy * inv_l1;
-    if (n.z < 0.0) {
-        let sx = select(-1.0, 1.0, p.x >= 0.0);
-        let sy = select(-1.0, 1.0, p.y >= 0.0);
-        p = vec2<f32>((1.0 - abs(p.y)) * sx, (1.0 - abs(p.x)) * sy);
-    }
-    let ox = u32(clamp(floor((p.x * 0.5 + 0.5) * 254.0 + 0.5), 0.0, 254.0));
-    let oy = u32(clamp(floor((p.y * 0.5 + 0.5) * 254.0 + 0.5), 0.0, 254.0));
-    return (oy << 8u) | ox;
-}
-
-fn oct_decode_u16(bits: u32) -> vec3<f32> {
-    let ox = f32(bits & 255u) * (1.0 / 127.0) - 1.0;
-    let oy = f32((bits >> 8u) & 255u) * (1.0 / 127.0) - 1.0;
-    var n = vec3<f32>(ox, oy, 1.0 - abs(ox) - abs(oy));
-    if (n.z < 0.0) {
-        let sx = select(-1.0, 1.0, n.x >= 0.0);
-        let sy = select(-1.0, 1.0, n.y >= 0.0);
-        n = vec3<f32>((1.0 - abs(n.y)) * sx, (1.0 - abs(n.x)) * sy, n.z);
-    }
-    return normalize(n);
-}
 
 /// Evaluates the procedural SDF across an 8x8x8 brick at seam-free i/7.0 boundary points
 /// and writes directly into the 1-channel r8snorm (or fallback rgba8snorm) 3D brick atlas via textureStore.
-/// Also computes one dominant 8-bit surface material_id per brick AND a 4-byte watertight conservative
-/// half-space plane (bit 30 in sub_pages gates zero-cost runtime skip on planar/empty bricks).
+/// Also computes one dominant 8-bit surface material_id per brick for secondary GI / shadow translucency.
 @compute @workgroup_size(1, 8, 8)
 fn bake_bricks(
     @builtin(workgroup_id) wg_id: vec3<u32>,
@@ -836,7 +802,6 @@ fn bake_bricks(
     let job_idx = wg_id.x;
     let job = brick_jobs[job_idx];
     let brick_idx = job.job_meta.x;
-    let sub_slot = job.job_meta.y;
     let valid_brick = brick_idx < ATLAS_MAX_BRICKS;
 
     let cell_min = job.rel_min_voxel.xyz;
@@ -857,7 +822,6 @@ fn bake_bricks(
     var local_best_p: vec3<f32> = cell_min + vec3<f32>(0.5 * brick_size);
     var local_best_kind: u32 = body_kind;
     var local_best_idx: u32 = body_idx;
-    var local_min_d: f32 = 1e30;
 
     if (valid_brick) {
         if (tid == 0u) {
@@ -898,9 +862,6 @@ fn bake_bricks(
                 }
             }
 
-            wg_sdf[(z << 6u) | (y << 3u) | x] = d;
-            local_min_d = min(local_min_d, d);
-
             let ad = abs(d);
             if (ad < local_best_abs) {
                 local_best_abs = ad;
@@ -922,131 +883,9 @@ fn bake_bricks(
     wg_best_pos[tid] = local_best_p;
     wg_best_body_kind[tid] = local_best_kind;
     wg_best_body_idx[tid] = local_best_idx;
-    wg_min_d[tid] = local_min_d;
-    workgroupBarrier();
-
-    // Pass A: Accumulate surface-band finite-difference normals for dominant plane orientation
-    var sum_n = vec3<f32>(0.0);
-    var n_cnt: f32 = 0.0;
-    if (valid_brick) {
-        let ym = select(y - 1u, 0u, y == 0u);
-        let yp = select(y + 1u, 7u, y == 7u);
-        let zm = select(z - 1u, 0u, z == 0u);
-        let zp = select(z + 1u, 7u, z == 7u);
-        let inv_dy = 1.0 / f32(yp - ym);
-        let inv_dz = 1.0 / f32(zp - zm);
-        let band = voxel_spacing * 2.5;
-        for (var x: u32 = 0u; x < 8u; x = x + 1u) {
-            let d = wg_sdf[(z << 6u) | (y << 3u) | x];
-            if (abs(d) <= band) {
-                let xm = select(x - 1u, 0u, x == 0u);
-                let xp = select(x + 1u, 7u, x == 7u);
-                let gx = (wg_sdf[(z << 6u) | (y << 3u) | xp] - wg_sdf[(z << 6u) | (y << 3u) | xm]) / f32(xp - xm);
-                let gy = (wg_sdf[(z << 6u) | (yp << 3u) | x] - wg_sdf[(z << 6u) | (ym << 3u) | x]) * inv_dy;
-                let gz = (wg_sdf[(zp << 6u) | (y << 3u) | x] - wg_sdf[(zm << 6u) | (y << 3u) | x]) * inv_dz;
-                let g = vec3<f32>(gx, gy, gz);
-                let gl = length(g);
-                if (gl > 1e-6) {
-                    sum_n = sum_n + g / gl;
-                    n_cnt = n_cnt + 1.0;
-                }
-            }
-        }
-    }
-    wg_sum_n[tid] = vec4<f32>(sum_n, n_cnt);
-    workgroupBarrier();
-
-    if (tid == 0u) {
-        var total_n = vec3<f32>(0.0);
-        var total_cnt: f32 = 0.0;
-        var brick_min_d: f32 = 1e30;
-        for (var i: u32 = 0u; i < 64u; i = i + 1u) {
-            let sn = wg_sum_n[i];
-            total_n = total_n + sn.xyz;
-            total_cnt = total_cnt + sn.w;
-            brick_min_d = min(brick_min_d, wg_min_d[i]);
-        }
-        if (valid_brick && brick_min_d > voxel_spacing * 3.4) {
-            // Completely clear brick (all 512 samples > 2.5 voxels from any surface): fast-skip whole brick!
-            let oct_up = oct_encode_u16(vec3<f32>(0.0, 1.0, 0.0));
-            wg_oct_packed = oct_up;
-            wg_plane_params = vec4<f32>(0.0, 1.0, 0.0, 2.0);
-        } else if (valid_brick && total_cnt > 0.5) {
-            let len_n = length(total_n);
-            let coherence = len_n / total_cnt;
-            if (coherence >= 0.65 && len_n > 1e-5) {
-                let n_raw = total_n / len_n;
-                let oct_bits = oct_encode_u16(n_raw);
-                let n_q = oct_decode_u16(oct_bits);
-                wg_oct_packed = oct_bits;
-                wg_plane_params = vec4<f32>(n_q, 1.0);
-            } else {
-                wg_oct_packed = 0u;
-                wg_plane_params = vec4<f32>(0.0, 1.0, 0.0, 0.0);
-            }
-        } else {
-            wg_oct_packed = 0u;
-            wg_plane_params = vec4<f32>(0.0, 1.0, 0.0, 0.0);
-        }
-    }
-    workgroupBarrier();
-
-    // Pass B: Project all solid/near-zero samples onto exact decoded normal N_q with watertight 1/7 sub-cube bound
-    let p_mode = wg_plane_params.w;
-    var local_d_max: f32 = -2.0;
-    if (valid_brick && p_mode == 1.0) {
-        let n_q = wg_plane_params.xyz;
-        let subcube_pad = (abs(n_q.x) + abs(n_q.y) + abs(n_q.z)) * (1.0 / 7.0);
-        let qy = f32(y) * (1.0 / 7.0) - 0.5;
-        let qz = f32(z) * (1.0 / 7.0) - 0.5;
-        let solid_thresh = voxel_spacing * 0.15;
-        for (var x: u32 = 0u; x < 8u; x = x + 1u) {
-            let d = wg_sdf[(z << 6u) | (y << 3u) | x];
-            if (d <= solid_thresh) {
-                let qx = f32(x) * (1.0 / 7.0) - 0.5;
-                let proj = dot(vec3<f32>(qx, qy, qz), n_q) + subcube_pad;
-                local_d_max = max(local_d_max, proj);
-            }
-        }
-    }
-    wg_d_max[tid] = local_d_max;
     workgroupBarrier();
 
     if (tid == 0u && valid_brick) {
-        // 1. Pack & store 4-byte conservative brick plane + set bit 30 in sub_pages when valid
-        var plane_valid = false;
-        var d_plane: f32 = 1.0;
-        if (p_mode == 2.0) {
-            plane_valid = true;
-            d_plane = -0.99;
-        } else if (p_mode == 1.0) {
-            var d_max: f32 = -2.0;
-            for (var i: u32 = 0u; i < 64u; i = i + 1u) {
-                d_max = max(d_max, wg_d_max[i]);
-            }
-            if (d_max > -1.5) {
-                let n_q = wg_plane_params.xyz;
-                let half_proj = 0.5 * (abs(n_q.x) + abs(n_q.y) + abs(n_q.z));
-                let empty_slab = half_proj - d_max;
-                if (empty_slab >= 0.12 && d_max <= 0.99) {
-                    plane_valid = true;
-                    d_plane = d_max;
-                }
-            }
-        }
-        if (plane_valid) {
-            // Round UP via ceil so 15-bit quantization NEVER underestimates the conservative plane offset
-            let dq = u32(clamp(ceil((d_plane * 0.5 + 0.5) * 32767.0), 0.0, 32767.0));
-            brick_planes[brick_idx] = (1u << 31u) | (dq << 16u) | (wg_oct_packed & 0xFFFFu);
-            let expected = GPU_CELL_BRICK_OFFSET + brick_idx;
-            if (sub_slot < (MAX_SUB_PAGES * SUB_PAGE_SLOTS) && sub_pages[sub_slot] == expected) {
-                sub_pages[sub_slot] = expected | GPU_CELL_PLANE_FLAG;
-            }
-        } else {
-            brick_planes[brick_idx] = 0u;
-        }
-
-        // 2. Dominant surface material_id (1 byte/brick) for GI & shadow translucency
         var best_abs: f32 = wg_best_abs_d[0];
         var best_lane: u32 = 0u;
         for (var i: u32 = 1u; i < 64u; i = i + 1u) {

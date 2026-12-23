@@ -35,9 +35,7 @@ pub const GPU_PAGE_SUB_OFFSET: u32 = 4; // val >= 4 -> sub_idx = val - 4
 pub const GPU_CELL_UNINIT: u32 = 0;
 pub const GPU_CELL_EMPTY: u32 = 1;
 pub const GPU_CELL_SOLID: u32 = 2;
-pub const GPU_CELL_BRICK_OFFSET: u32 = 3; // 3..0x3FFF_FFFF -> brick_idx = (val & GPU_CELL_BRICK_MASK) - 3
-pub const GPU_CELL_PLANE_FLAG: u32 = 0x4000_0000; // bit 30 set -> brick has a valid 4-byte conservative half-space plane
-pub const GPU_CELL_BRICK_MASK: u32 = 0x3FFF_FFFF;
+pub const GPU_CELL_BRICK_OFFSET: u32 = 3; // 3..0x7FFF_FFFF -> brick_idx = val - 3
 pub const GPU_CELL_UNBAKED_FLAG: u32 = 0x8000_0000; // high bit set -> unbaked surface cell (low bits store body kind/idx)
 
 pub const MAX_ACTIVE_LEVELS: usize = 24;

@@ -63,12 +63,8 @@ const NUM_RAIL_DIRS: u32 = 26u;
 const GPU_PAGE_EMPTY: u32 = 1u;
 const GPU_PAGE_SUB_OFFSET: u32 = 4u;
 const GPU_CELL_EMPTY: u32 = 1u;
-const GPU_CELL_BRICK_OFFSET: u32 = 3u;
-const GPU_CELL_PLANE_FLAG: u32 = 0x40000000u;
-const GPU_CELL_BRICK_MASK: u32 = 0x3FFFFFFFu;
-const GPU_CELL_UNBAKED_FLAG: u32 = 0x80000000u;
 
-// Bindings are auto-laid-out per entry point (max 7 storage buffers in any single entry point <= 8).
+// Bindings are auto-laid-out per entry point (max 6 storage buffers in any single entry point <= 8).
 @group(0) @binding(0) var<uniform> level_metas: array<LevelMeta, 54>;
 @group(0) @binding(1) var<uniform> classify_params: ClassifyParamsGpu;
 @group(0) @binding(2) var<storage, read> page_grids: array<u32>;
@@ -81,26 +77,13 @@ const GPU_CELL_UNBAKED_FLAG: u32 = 0x80000000u;
 @group(0) @binding(9) var<storage, read_write> l2_rails_indirect: array<u32>;
 @group(0) @binding(10) var<storage, read_write> l1_rails: array<u32>;
 @group(0) @binding(11) var<storage, read_write> l2_rails: array<u32>;
-@group(0) @binding(12) var<storage, read> brick_planes: array<u32>;
 @group(0) @binding(18) var<uniform> rail_params: RailParamsGpu;
 
-// Tiny shared memory (~3.7 KB per workgroup -> high SM occupancy!)
-var<workgroup> sh_flag: array<u32, 216>;  // L1 empty bit OR L2 kind (0=blocked, 1=L2 empty, 2=L1 empty, 3=planar brick)
-var<workgroup> sh_ref: array<u32, 216>;   // L1 swizzled cell OR L2 packed (sub/l1_cell + ncx/ncy/ncz)
-var<workgroup> sh_dir: array<u32, 216>;   // Current direction plane's 4-bit halo values
-var<workgroup> sh_plane: array<u32, 216>; // Packed 4-byte conservative brick plane for kind == 3u
-var<workgroup> sh_out: array<u32, 64>;    // Output 4x4x4 bricklet/octant values (or dirty mask in clear)
-
-fn unpack_brick_plane_rail(packed: u32) -> vec4<f32> {
-    let qx = f32(packed & 255u) * (1.0 / 127.0) - 1.0;
-    let qy = f32((packed >> 8u) & 255u) * (1.0 / 127.0) - 1.0;
-    var n = vec3<f32>(qx, qy, 1.0 - abs(qx) - abs(qy));
-    let t = clamp(-n.z, 0.0, 1.0);
-    n.x = n.x + select(t, -t, n.x >= 0.0);
-    n.y = n.y + select(t, -t, n.y >= 0.0);
-    let dq = f32((packed >> 16u) & 0x7FFFu) * (2.0 / 32767.0) - 1.0;
-    return vec4<f32>(normalize(n), dq);
-}
+// Tiny shared memory (~2.85 KB per workgroup vs 11.2 KB AoS -> high SM occupancy!)
+var<workgroup> sh_flag: array<u32, 216>; // L1 empty bit OR L2 kind (0=blocked, 1=L2 empty, 2=L1 empty)
+var<workgroup> sh_ref: array<u32, 216>;  // L1 swizzled cell OR L2 packed (sub/l1_cell + ncx/ncy/ncz)
+var<workgroup> sh_dir: array<u32, 216>;  // Current direction plane's 4-bit halo values
+var<workgroup> sh_out: array<u32, 64>;   // Output 4x4x4 bricklet/octant values (or dirty mask in clear)
 
 fn get_rail_level(idx: u32) -> u32 {
     let v = rail_params.rail_levels[idx >> 2u];
@@ -451,20 +434,12 @@ fn propagate_l2_rails(
 
             if (dpx == 0 && dpy == 0 && dpz == 0) {
                 let c_slot = sub_idx * SUB_PAGE_SLOTS + ncz * 64u + ncy * 8u + ncx;
-                let c_val = sub_pages[c_slot];
-                if (c_val == GPU_CELL_EMPTY) {
+                if (sub_pages[c_slot] == GPU_CELL_EMPTY) {
                     sh_flag[idx] = 1u;
                     sh_ref[idx] = (sub_idx << 9u) | l2_swizzle_cell(ncx, ncy, ncz);
-                    sh_plane[idx] = 0u;
-                } else if (c_val < GPU_CELL_UNBAKED_FLAG && (c_val & GPU_CELL_PLANE_FLAG) != 0u) {
-                    let b_idx = (c_val & GPU_CELL_BRICK_MASK) - GPU_CELL_BRICK_OFFSET;
-                    sh_flag[idx] = 3u;
-                    sh_ref[idx] = (sub_idx << 9u) | l2_swizzle_cell(ncx, ncy, ncz);
-                    sh_plane[idx] = brick_planes[b_idx];
                 } else {
                     sh_flag[idx] = 0u;
                     sh_ref[idx] = 0u;
-                    sh_plane[idx] = 0u;
                 }
             } else {
                 let nlx = lpx + dpx;
@@ -473,7 +448,6 @@ fn propagate_l2_rails(
                 if (nlx < 0 || nlx >= 64 || nly < 0 || nly >= 64 || nlz < 0 || nlz >= 64) {
                     sh_flag[idx] = 0u;
                     sh_ref[idx] = 0u;
-                    sh_plane[idx] = 0u;
                 } else {
                     let ntpx = (u32(nlx) + linfo.origin_mod.x) & 63u;
                     let ntpy = (u32(nly) + linfo.origin_mod.y) & 63u;
@@ -484,20 +458,12 @@ fn propagate_l2_rails(
                     if (n_pval >= GPU_PAGE_SUB_OFFSET) {
                         let n_sub = n_pval - GPU_PAGE_SUB_OFFSET;
                         let c_slot = n_sub * SUB_PAGE_SLOTS + ncz * 64u + ncy * 8u + ncx;
-                        let c_val = sub_pages[c_slot];
-                        if (c_val == GPU_CELL_EMPTY) {
+                        if (sub_pages[c_slot] == GPU_CELL_EMPTY) {
                             sh_flag[idx] = 1u;
                             sh_ref[idx] = (n_sub << 9u) | l2_swizzle_cell(ncx, ncy, ncz);
-                            sh_plane[idx] = 0u;
-                        } else if (c_val < GPU_CELL_UNBAKED_FLAG && (c_val & GPU_CELL_PLANE_FLAG) != 0u) {
-                            let b_idx = (c_val & GPU_CELL_BRICK_MASK) - GPU_CELL_BRICK_OFFSET;
-                            sh_flag[idx] = 3u;
-                            sh_ref[idx] = (n_sub << 9u) | l2_swizzle_cell(ncx, ncy, ncz);
-                            sh_plane[idx] = brick_planes[b_idx];
                         } else {
                             sh_flag[idx] = 0u;
                             sh_ref[idx] = 0u;
-                            sh_plane[idx] = 0u;
                         }
                     } else if (n_pval == GPU_PAGE_EMPTY) {
                         // L1 -> L2 coupling: pack 18-bit L1 swizzled cell + 9-bit local (ncz, ncy, ncx)
@@ -506,11 +472,9 @@ fn propagate_l2_rails(
                             | (ncz << 6u)
                             | (ncy << 3u)
                             | ncx;
-                        sh_plane[idx] = 0u;
                     } else {
                         sh_flag[idx] = 0u;
                         sh_ref[idx] = 0u;
-                        sh_plane[idx] = 0u;
                     }
                 }
             }
@@ -523,11 +487,7 @@ fn propagate_l2_rails(
     let hy = i32(lid.y) + 1;
     let hz = i32(lid.z) + 1;
     let c_idx = u32(hz) * 36u + u32(hy) * 6u + u32(hx);
-    let self_kind = select(0u, sh_flag[c_idx], valid);
-    let self_packed = select(0u, sh_plane[c_idx], self_kind == 3u);
-    let self_oct = self_packed & 0xFFFFu;
-    let self_plane = select(vec4<f32>(0.0, 1.0, 0.0, 1.0), unpack_brick_plane_rail(self_packed), self_kind == 3u);
-    let self_all_empty = (self_kind == 3u) && (self_plane.w < -0.95);
+    let self_empty = valid && (sh_flag[c_idx] != 0u);
 
     var d_idx: u32 = 0u;
     for (var dz: i32 = -1; dz <= 1; dz = dz + 1) {
@@ -547,7 +507,7 @@ fn propagate_l2_rails(
                 if (valid) {
                     for (var idx: u32 = flat_lid; idx < 216u; idx = idx + 64u) {
                         let kind = sh_flag[idx];
-                        if (kind == 1u || kind == 3u) {
+                        if (kind == 1u) {
                             let r = sh_ref[idx];
                             let h_sub = r >> 9u;
                             let h_cell = r & 511u;
@@ -586,8 +546,7 @@ fn propagate_l2_rails(
                 // 2. Compute cone-safe 4-bit clearance for direction `d_idx`
                 if (valid) {
                     var out_val: u32 = 0u;
-                    if (self_kind == 1u) {
-                        // Standard L2 empty cell: ONLY propagate through strictly empty cells (kind 1 or 2)
+                    if (self_empty) {
                         let x_cnt = select(2, 1, dx == 0);
                         let y_cnt = select(2, 1, dy == 0);
                         let z_cnt = select(2, 1, dz == 0);
@@ -604,8 +563,7 @@ fn propagate_l2_rails(
                                     let ny = u32(hy + iy * dy);
                                     let nz = u32(hz + iz * dz);
                                     let n_idx = nz * 36u + ny * 6u + nx;
-                                    let nk = sh_flag[n_idx];
-                                    if (nk != 1u && nk != 2u) {
+                                    if (sh_flag[n_idx] == 0u) {
                                         ok = false;
                                     } else {
                                         min_n = min(min_n, sh_dir[n_idx]);
@@ -616,62 +574,6 @@ fn propagate_l2_rails(
 
                         if (ok) {
                             out_val = min(15u, 1u + min_n);
-                        }
-                    } else if (self_kind == 3u) {
-                        // Watertight planar brick cell:
-                        // - All-empty bricks (d < -0.95) pass through empty cells & other all-empty bricks in all 26 dirs.
-                        // - Surface planar bricks require dot(dir, N) >= 0 and propagate into empty cells, all-empty bricks,
-                        //   or same-normal planar bricks with monotonically non-rising half-space: d_B <= d_A - dot(off, N).
-                        let dir_v = vec3<f32>(f32(dx), f32(dy), f32(dz));
-                        let dir_ok = self_all_empty || (dot(dir_v, self_plane.xyz) >= -1e-5);
-                        if (dir_ok) {
-                            let x_cnt = select(2, 1, dx == 0);
-                            let y_cnt = select(2, 1, dy == 0);
-                            let z_cnt = select(2, 1, dz == 0);
-                            var ok = true;
-                            var min_n: u32 = 15u;
-
-                            for (var iz: i32 = 0; iz < z_cnt; iz = iz + 1) {
-                                for (var iy: i32 = 0; iy < y_cnt; iy = iy + 1) {
-                                    for (var ix: i32 = 0; ix < x_cnt; ix = ix + 1) {
-                                        if (ix == 0 && iy == 0 && iz == 0) {
-                                            continue;
-                                        }
-                                        let ox = ix * dx;
-                                        let oy = iy * dy;
-                                        let oz = iz * dz;
-                                        let nx = u32(hx + ox);
-                                        let ny = u32(hy + oy);
-                                        let nz = u32(hz + oz);
-                                        let n_idx = nz * 36u + ny * 6u + nx;
-                                        let nk = sh_flag[n_idx];
-                                        if (nk == 1u || nk == 2u) {
-                                            min_n = min(min_n, sh_dir[n_idx]);
-                                        } else if (nk == 3u) {
-                                            let np = sh_plane[n_idx];
-                                            let n_d = f32((np >> 16u) & 0x7FFFu) * (2.0 / 32767.0) - 1.0;
-                                            if (n_d < -0.95) {
-                                                min_n = min(min_n, sh_dir[n_idx]);
-                                            } else if (!self_all_empty && (np & 0xFFFFu) == self_oct) {
-                                                let off = vec3<f32>(f32(ox), f32(oy), f32(oz));
-                                                if (n_d <= self_plane.w - dot(off, self_plane.xyz) + 1e-5) {
-                                                    min_n = min(min_n, sh_dir[n_idx]);
-                                                } else {
-                                                    ok = false;
-                                                }
-                                            } else {
-                                                ok = false;
-                                            }
-                                        } else {
-                                            ok = false;
-                                        }
-                                    }
-                                }
-                            }
-
-                            if (ok) {
-                                out_val = min(15u, 1u + min_n);
-                            }
                         }
                     }
                     sh_out[flat_lid] = out_val;
