@@ -807,13 +807,22 @@ fn march_clipmap_slim(
                             var skipped_by_plane = false;
                             if (has_plane) {
                                 let plane = unpack_brick_plane(brick_planes[brick_idx]);
-                                let local_f0 = (rd * t_sp - cell_min) * inv_bl;
+                                let local_in_cell = ip - vec3<f32>(cell_c) * b_l;
+                                let local_f0 = local_in_cell * inv_bl;
                                 let eps_b0 = max(0.0005, max(0.001, t_sp * pixel_angle * 0.875) * 0.55);
                                 let brick_eps0 = max(eps_b0, s_l * 0.14);
                                 if (plane.w < -0.95) {
                                     if (brick_eps0 < s_l * 3.4) {
-                                        let exit_d = fast_cell_exit(local_f0 * b_l, b_l, rail_info) + cell_pad;
-                                        t_b = t_sp + exit_d;
+                                        var jump_d: f32;
+                                        if (use_rails) {
+                                            let r1 = read_l2_rail(sub_idx, cell_c, rail_info.idx1);
+                                            let r2 = read_l2_rail(sub_idx, cell_c, rail_info.idx2);
+                                            let r3 = read_l2_rail(sub_idx, cell_c, rail_info.idx3);
+                                            jump_d = compute_3rail_jump(local_in_cell, b_l, rail_info, r1, r2, r3);
+                                        } else {
+                                            jump_d = fast_cell_exit(local_in_cell, b_l, rail_info);
+                                        }
+                                        t_b = t_sp + jump_d + cell_pad;
                                         cost = cost + 1u;
                                         skipped_by_plane = true;
                                     }
@@ -822,13 +831,27 @@ fn march_clipmap_slim(
                                     let d_eff = plane.w + brick_eps0 * inv_bl;
                                     let dist_p = dot(local_f0 - vec3<f32>(0.5), n_p) - d_eff;
                                     if (dist_p > 0.0) {
-                                        let exit_d = fast_cell_exit(local_f0 * b_l, b_l, rail_info) + cell_pad;
                                         let denom = dot(rd, n_p);
                                         if (denom >= -1e-5) {
-                                            t_b = t_sp + exit_d;
+                                            var jump_d: f32;
+                                            if (use_rails) {
+                                                let r1 = read_l2_rail(sub_idx, cell_c, rail_info.idx1);
+                                                let r2 = read_l2_rail(sub_idx, cell_c, rail_info.idx2);
+                                                let r3 = read_l2_rail(sub_idx, cell_c, rail_info.idx3);
+                                                let rail_d = compute_3rail_jump(local_in_cell, b_l, rail_info, r1, r2, r3);
+                                                if (dist_p + (denom - pixel_angle * 0.5) * (rail_d * inv_bl) > 0.0) {
+                                                    jump_d = rail_d;
+                                                } else {
+                                                    jump_d = fast_cell_exit(local_in_cell, b_l, rail_info);
+                                                }
+                                            } else {
+                                                jump_d = fast_cell_exit(local_in_cell, b_l, rail_info);
+                                            }
+                                            t_b = t_sp + jump_d + cell_pad;
                                             cost = cost + 1u;
                                             skipped_by_plane = true;
                                         } else {
+                                            let exit_d = fast_cell_exit(local_in_cell, b_l, rail_info) + cell_pad;
                                             let t_hit_p = (dist_p * b_l) / (-denom);
                                             if (t_hit_p >= exit_d) {
                                                 t_b = t_sp + exit_d;
@@ -1709,11 +1732,24 @@ fn fs_prepass_slim(in: VsOut) -> @location(0) f32 {
                                 var skipped_by_plane = false;
                                 if (has_plane) {
                                     let plane = unpack_brick_plane(brick_planes[brick_idx]);
-                                    let local_f0 = (rd * t_sp - cell_min) * inv_bl;
+                                    let local_in_cell = ip - vec3<f32>(cell_c) * b_l;
+                                    let local_f0 = local_in_cell * inv_bl;
                                     if (plane.w < -0.95) {
-                                        let exit_d = fast_cell_exit(local_f0 * b_l, b_l, rail_info) + cell_pad;
+                                        var jump_d: f32;
+                                        if (use_rails) {
+                                            let raw_r1 = read_l2_rail(sub_idx, cell_c, rail_info.idx1);
+                                            let raw_r2 = read_l2_rail(sub_idx, cell_c, rail_info.idx2);
+                                            let raw_r3 = read_l2_rail(sub_idx, cell_c, rail_info.idx3);
+                                            let trim = select(0u, 1u, (t_sp * cone_slope) > b_l * 0.45);
+                                            let r1 = select(0u, raw_r1 - trim, raw_r1 > trim);
+                                            let r2 = select(0u, raw_r2 - trim, raw_r2 > trim);
+                                            let r3 = select(0u, raw_r3 - trim, raw_r3 > trim);
+                                            jump_d = compute_3rail_jump(local_in_cell, b_l, rail_info, r1, r2, r3);
+                                        } else {
+                                            jump_d = fast_cell_exit(local_in_cell, b_l, rail_info);
+                                        }
                                         t_sp_prev = t_sp;
-                                        t_b = t_sp + exit_d;
+                                        t_b = t_sp + jump_d + cell_pad;
                                         cost = cost + 1u;
                                         skipped_by_plane = true;
                                     } else {
@@ -1723,14 +1759,32 @@ fn fs_prepass_slim(in: VsOut) -> @location(0) f32 {
                                         let d_eff = plane.w + (stop0 + rc0 * 0.25) * inv_bl;
                                         let dist_p = dot(local_f0 - vec3<f32>(0.5), n_p) - d_eff;
                                         if (dist_p > 0.0) {
-                                            let exit_d = fast_cell_exit(local_f0 * b_l, b_l, rail_info) + cell_pad;
                                             let denom = dot(rd, n_p);
                                             if (denom >= -1e-5) {
+                                                var jump_d: f32;
+                                                if (use_rails) {
+                                                    let raw_r1 = read_l2_rail(sub_idx, cell_c, rail_info.idx1);
+                                                    let raw_r2 = read_l2_rail(sub_idx, cell_c, rail_info.idx2);
+                                                    let raw_r3 = read_l2_rail(sub_idx, cell_c, rail_info.idx3);
+                                                    let trim = select(0u, 1u, rc0 > b_l * 0.45);
+                                                    let r1 = select(0u, raw_r1 - trim, raw_r1 > trim);
+                                                    let r2 = select(0u, raw_r2 - trim, raw_r2 > trim);
+                                                    let r3 = select(0u, raw_r3 - trim, raw_r3 > trim);
+                                                    let rail_d = compute_3rail_jump(local_in_cell, b_l, rail_info, r1, r2, r3);
+                                                    if (dist_p + (denom - cone_slope * 1.4) * (rail_d * inv_bl) > 0.0) {
+                                                        jump_d = rail_d;
+                                                    } else {
+                                                        jump_d = fast_cell_exit(local_in_cell, b_l, rail_info);
+                                                    }
+                                                } else {
+                                                    jump_d = fast_cell_exit(local_in_cell, b_l, rail_info);
+                                                }
                                                 t_sp_prev = t_sp;
-                                                t_b = t_sp + exit_d;
+                                                t_b = t_sp + jump_d + cell_pad;
                                                 cost = cost + 1u;
                                                 skipped_by_plane = true;
                                             } else {
+                                                let exit_d = fast_cell_exit(local_in_cell, b_l, rail_info) + cell_pad;
                                                 let t_hit_p = (dist_p * b_l) / (-denom);
                                                 if (t_hit_p >= exit_d) {
                                                     t_sp_prev = t_sp;

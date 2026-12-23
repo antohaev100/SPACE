@@ -3711,6 +3711,10 @@ mod gpu {
                         binding: 11,
                         resource: l2_rails_buf.as_entire_binding(),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 12,
+                        resource: brick_plane_buf.as_entire_binding(),
+                    },
                 ],
             });
 
