@@ -87,6 +87,8 @@ const GPU_PAGE_SUB_OFFSET: u32 = 4u;
 const GPU_CELL_EMPTY: u32 = 1u;
 const GPU_CELL_SOLID: u32 = 2u;
 const GPU_CELL_BRICK_OFFSET: u32 = 3u;
+const GPU_CELL_PLANE_FLAG: u32 = 0x40000000u;
+const GPU_CELL_BRICK_MASK: u32 = 0x3FFFFFFFu;
 const GPU_CELL_UNBAKED_FLAG: u32 = 0x80000000u;
 
 const DEMAND_PAGE_COUNT_IDX: u32 = 0u;
@@ -117,6 +119,7 @@ const L2_WORDS_PER_SUB_RM: u32 = 64u;
 @group(0) @binding(10) var<storage, read> sub_pages: array<u32>;
 @group(0) @binding(11) var<storage, read> l1_rails: array<u32>;
 @group(0) @binding(12) var<storage, read> l2_rails: array<u32>;
+@group(0) @binding(13) var<storage, read> brick_planes: array<u32>;
 
 @group(1) @binding(0) var<storage, read_write> gbuf: array<vec4<u32>>;
 @group(1) @binding(1) var<storage, read_write> tail_queue: array<TailRayState>;
@@ -136,6 +139,19 @@ fn pack_local_frac(v: vec3<f32>) -> u32 {
 fn unpack_local_frac(p: u32) -> vec3<f32> {
     let q = vec3<u32>(p & 1023u, (p >> 10u) & 1023u, (p >> 20u) & 1023u);
     return vec3<f32>(q) * (1.0 / 1023.0);
+}
+
+fn unpack_brick_plane(packed: u32) -> vec4<f32> {
+    let ox = f32(packed & 255u) * (1.0 / 127.0) - 1.0;
+    let oy = f32((packed >> 8u) & 255u) * (1.0 / 127.0) - 1.0;
+    var n = vec3<f32>(ox, oy, 1.0 - abs(ox) - abs(oy));
+    if (n.z < 0.0) {
+        let sx = select(-1.0, 1.0, n.x >= 0.0);
+        let sy = select(-1.0, 1.0, n.y >= 0.0);
+        n = vec3<f32>((1.0 - abs(n.y)) * sx, (1.0 - abs(n.x)) * sy, n.z);
+    }
+    let d_plane = f32((packed >> 16u) & 32767u) * (2.0 / 32767.0) - 1.0;
+    return vec4<f32>(normalize(n), d_plane);
 }
 
 fn next_populated_level(occ_lo: u32, occ_hi: u32, start_level: u32) -> u32 {
@@ -784,82 +800,123 @@ fn march_clipmap_slim(
                             break;
                         } else if (cell_val >= GPU_CELL_BRICK_OFFSET && cell_val < GPU_CELL_UNBAKED_FLAG) {
                             c_brick_cells = c_brick_cells + 1u;
-                            let brick_idx = cell_val - GPU_CELL_BRICK_OFFSET;
+                            let has_plane = (cell_val & GPU_CELL_PLANE_FLAG) != 0u;
+                            let brick_idx = (cell_val & GPU_CELL_BRICK_MASK) - GPU_CELL_BRICK_OFFSET;
                             let cell_min = page_min + vec3<f32>(cell_c) * b_l;
                             var t_b = t_sp;
-                            var prev_d_b: f32 = 0.0;
-                            var prev_step_b: f32 = 0.0;
-                            var omega: f32 = 1.35;
-                            for (var bs: u32 = 0u; bs < 10u; bs = bs + 1u) {
-                                let local_frac = (rd * t_b - cell_min) * inv_bl;
-                                if (any(local_frac < vec3<f32>(0.0)) || any(local_frac >= vec3<f32>(1.0))) {
-                                    break;
-                                }
-                                cost = cost + 2u;
-                                c_brick_samples = c_brick_samples + 1u;
-                                let d = sample_brick_sdf(brick_idx, local_frac, s_l);
-                                if (iter == 0u && sp_step == 0u && bs == 0u && can_pre_restart && t_pre_cur > t_enter && d < 0.0) {
-                                    t_pre_cur = t_enter;
-                                    t_b = t_enter;
-                                    c_pre_restart = c_pre_restart + 1u;
-                                    sp_restarted = true;
-                                    break;
-                                }
-                                if (prev_step_b > 0.0 && (d + prev_d_b) < prev_step_b) {
-                                    t_b = t_b - (prev_step_b - prev_d_b);
-                                    prev_step_b = 0.0;
-                                    omega = 0.92;
-                                    continue;
-                                }
-                                let eps_b = max(0.0005, max(0.001, t_b * pixel_angle * 0.875) * 0.55);
-                                let brick_eps = max(eps_b, s_l * 0.14);
-                                if (d < brick_eps) {
-                                    var th_b = max(0.0, t_b + min(d, 0.0) * 0.90);
-                                    if (d < -brick_eps * 1.5) {
-                                        let lf2 = (rd * th_b - cell_min) * inv_bl;
-                                        if (all(lf2 >= vec3<f32>(0.0)) && all(lf2 < vec3<f32>(1.0))) {
-                                            c_brick_samples = c_brick_samples + 1u;
-                                            let d2 = sample_brick_sdf(brick_idx, lf2, s_l);
-                                            th_b = max(0.0, th_b + d2 * 0.85);
+                            var skipped_by_plane = false;
+                            if (has_plane) {
+                                let plane = unpack_brick_plane(brick_planes[brick_idx]);
+                                let local_f0 = (rd * t_sp - cell_min) * inv_bl;
+                                let eps_b0 = max(0.0005, max(0.001, t_sp * pixel_angle * 0.875) * 0.55);
+                                let brick_eps0 = max(eps_b0, s_l * 0.14);
+                                if (plane.w < -0.95) {
+                                    if (brick_eps0 < s_l * 3.4) {
+                                        let exit_d = fast_cell_exit(local_f0 * b_l, b_l, rail_info) + cell_pad;
+                                        t_b = t_sp + exit_d;
+                                        cost = cost + 1u;
+                                        skipped_by_plane = true;
+                                    }
+                                } else {
+                                    let n_p = plane.xyz;
+                                    let d_eff = plane.w + brick_eps0 * inv_bl;
+                                    let dist_p = dot(local_f0 - vec3<f32>(0.5), n_p) - d_eff;
+                                    if (dist_p > 0.0) {
+                                        let exit_d = fast_cell_exit(local_f0 * b_l, b_l, rail_info) + cell_pad;
+                                        let denom = dot(rd, n_p);
+                                        if (denom >= -1e-5) {
+                                            t_b = t_sp + exit_d;
+                                            cost = cost + 1u;
+                                            skipped_by_plane = true;
+                                        } else {
+                                            let t_hit_p = (dist_p * b_l) / (-denom);
+                                            if (t_hit_p >= exit_d) {
+                                                t_b = t_sp + exit_d;
+                                                cost = cost + 1u;
+                                                skipped_by_plane = true;
+                                            } else {
+                                                t_b = t_sp + t_hit_p;
+                                                cost = cost + 1u;
+                                            }
                                         }
                                     }
-                                    hit_surface = true;
-                                    t_hit = th_b;
-                                    hit_brick_idx = brick_idx;
-                                    hit_level = k;
-                                    hit_local_frac = clamp((rd * th_b - cell_min) * inv_bl, vec3<f32>(0.0), vec3<f32>(1.0));
-                                    break;
                                 }
-                                if (d < min_d) {
-                                    min_d = d;
-                                    min_eps = brick_eps;
-                                    min_t = t_b;
-                                    min_brick_idx = brick_idx;
-                                    min_level = k;
-                                    min_local_frac = clamp(local_frac, vec3<f32>(0.0), vec3<f32>(1.0));
-                                }
-                                let max_cell_step = fast_cell_exit(local_frac * b_l, b_l, rail_info) + cell_pad;
-                                let cur_omega = select(min(omega, 1.18), omega, d > s_l * 0.65);
-                                let step_d = max(d * cur_omega, brick_eps * 0.72);
-                                if (step_d >= max_cell_step) {
-                                    let safe_step = max(d * 0.96, brick_eps * 0.72);
-                                    if (safe_step >= max_cell_step) {
-                                        t_b = t_b + max_cell_step;
+                            }
+                            if (!skipped_by_plane) {
+                                var prev_d_b: f32 = 0.0;
+                                var prev_step_b: f32 = 0.0;
+                                var omega: f32 = 1.35;
+                                for (var bs: u32 = 0u; bs < 10u; bs = bs + 1u) {
+                                    let local_frac = (rd * t_b - cell_min) * inv_bl;
+                                    if (any(local_frac < vec3<f32>(0.0)) || any(local_frac >= vec3<f32>(1.0))) {
                                         break;
                                     }
-                                    t_b = t_b + safe_step;
-                                    prev_step_b = 0.0;
+                                    cost = cost + 2u;
+                                    c_brick_samples = c_brick_samples + 1u;
+                                    let d = sample_brick_sdf(brick_idx, local_frac, s_l);
+                                    if (iter == 0u && sp_step == 0u && bs == 0u && can_pre_restart && t_pre_cur > t_enter && d < 0.0) {
+                                        t_pre_cur = t_enter;
+                                        t_b = t_enter;
+                                        c_pre_restart = c_pre_restart + 1u;
+                                        sp_restarted = true;
+                                        break;
+                                    }
+                                    if (prev_step_b > 0.0 && (d + prev_d_b) < prev_step_b) {
+                                        t_b = t_b - (prev_step_b - prev_d_b);
+                                        prev_step_b = 0.0;
+                                        omega = 0.92;
+                                        continue;
+                                    }
+                                    let eps_b = max(0.0005, max(0.001, t_b * pixel_angle * 0.875) * 0.55);
+                                    let brick_eps = max(eps_b, s_l * 0.14);
+                                    if (d < brick_eps) {
+                                        var th_b = max(0.0, t_b + min(d, 0.0) * 0.90);
+                                        if (d < -brick_eps * 1.5) {
+                                            let lf2 = (rd * th_b - cell_min) * inv_bl;
+                                            if (all(lf2 >= vec3<f32>(0.0)) && all(lf2 < vec3<f32>(1.0))) {
+                                                c_brick_samples = c_brick_samples + 1u;
+                                                let d2 = sample_brick_sdf(brick_idx, lf2, s_l);
+                                                th_b = max(0.0, th_b + d2 * 0.85);
+                                            }
+                                        }
+                                        hit_surface = true;
+                                        t_hit = th_b;
+                                        hit_brick_idx = brick_idx;
+                                        hit_level = k;
+                                        hit_local_frac = clamp((rd * th_b - cell_min) * inv_bl, vec3<f32>(0.0), vec3<f32>(1.0));
+                                        break;
+                                    }
+                                    if (d < min_d) {
+                                        min_d = d;
+                                        min_eps = brick_eps;
+                                        min_t = t_b;
+                                        min_brick_idx = brick_idx;
+                                        min_level = k;
+                                        min_local_frac = clamp(local_frac, vec3<f32>(0.0), vec3<f32>(1.0));
+                                    }
+                                    let max_cell_step = fast_cell_exit(local_frac * b_l, b_l, rail_info) + cell_pad;
+                                    let cur_omega = select(min(omega, 1.18), omega, d > s_l * 0.65);
+                                    let step_d = max(d * cur_omega, brick_eps * 0.72);
+                                    if (step_d >= max_cell_step) {
+                                        let safe_step = max(d * 0.96, brick_eps * 0.72);
+                                        if (safe_step >= max_cell_step) {
+                                            t_b = t_b + max_cell_step;
+                                            break;
+                                        }
+                                        t_b = t_b + safe_step;
+                                        prev_step_b = 0.0;
+                                        prev_d_b = d;
+                                        if (t_b > t_limit || cost >= step_cost_cap) {
+                                            break;
+                                        }
+                                        continue;
+                                    }
+                                    t_b = t_b + step_d;
+                                    prev_step_b = step_d;
                                     prev_d_b = d;
                                     if (t_b > t_limit || cost >= step_cost_cap) {
                                         break;
                                     }
-                                    continue;
-                                }
-                                t_b = t_b + step_d;
-                                prev_step_b = step_d;
-                                prev_d_b = d;
-                                if (t_b > t_limit || cost >= step_cost_cap) {
-                                    break;
                                 }
                             }
                             t_sp = t_b;
@@ -1645,40 +1702,83 @@ fn fs_prepass_slim(in: VsOut) -> @location(0) f32 {
                                 sp_advanced = true;
                                 break;
                             } else if (cell_val >= GPU_CELL_BRICK_OFFSET && cell_val < GPU_CELL_UNBAKED_FLAG) {
-                                let brick_idx = cell_val - GPU_CELL_BRICK_OFFSET;
+                                let has_plane = (cell_val & GPU_CELL_PLANE_FLAG) != 0u;
+                                let brick_idx = (cell_val & GPU_CELL_BRICK_MASK) - GPU_CELL_BRICK_OFFSET;
                                 let cell_min = page_min + vec3<f32>(cell_c) * b_l;
                                 var t_b = t_sp;
-                                for (var bs: u32 = 0u; bs < 8u; bs = bs + 1u) {
-                                    let local_frac = (rd * t_b - cell_min) * inv_bl;
-                                    if (any(local_frac < vec3<f32>(0.0)) || any(local_frac >= vec3<f32>(1.0))) {
-                                        break;
+                                var skipped_by_plane = false;
+                                if (has_plane) {
+                                    let plane = unpack_brick_plane(brick_planes[brick_idx]);
+                                    let local_f0 = (rd * t_sp - cell_min) * inv_bl;
+                                    if (plane.w < -0.95) {
+                                        let exit_d = fast_cell_exit(local_f0 * b_l, b_l, rail_info) + cell_pad;
+                                        t_sp_prev = t_sp;
+                                        t_b = t_sp + exit_d;
+                                        cost = cost + 1u;
+                                        skipped_by_plane = true;
+                                    } else {
+                                        let n_p = plane.xyz;
+                                        let rc0 = t_sp * cone_slope;
+                                        let stop0 = min(rc0 * 1.15 + s_l * 0.35, s_l * 2.8);
+                                        let d_eff = plane.w + (stop0 + rc0 * 0.25) * inv_bl;
+                                        let dist_p = dot(local_f0 - vec3<f32>(0.5), n_p) - d_eff;
+                                        if (dist_p > 0.0) {
+                                            let exit_d = fast_cell_exit(local_f0 * b_l, b_l, rail_info) + cell_pad;
+                                            let denom = dot(rd, n_p);
+                                            if (denom >= -1e-5) {
+                                                t_sp_prev = t_sp;
+                                                t_b = t_sp + exit_d;
+                                                cost = cost + 1u;
+                                                skipped_by_plane = true;
+                                            } else {
+                                                let t_hit_p = (dist_p * b_l) / (-denom);
+                                                if (t_hit_p >= exit_d) {
+                                                    t_sp_prev = t_sp;
+                                                    t_b = t_sp + exit_d;
+                                                    cost = cost + 1u;
+                                                    skipped_by_plane = true;
+                                                } else {
+                                                    t_sp_prev = t_sp;
+                                                    t_b = t_sp + t_hit_p;
+                                                    cost = cost + 1u;
+                                                }
+                                            }
+                                        }
                                     }
-                                    cost = cost + 2u;
-                                    let d = sample_brick_sdf(brick_idx, local_frac, s_l);
-                                    let rc = t_b * cone_slope;
-                                    let stop_thresh = min(rc * 1.15 + s_l * 0.35, s_l * 2.8);
-                                    if (d < s_l * 3.4 && d <= stop_thresh) {
-                                        best_safe_t = min(
-                                            best_safe_t,
-                                            max(0.0, t_b - max(-d, 0.0) * 1.25 - max(rc * 1.45, s_l * 1.6)),
+                                }
+                                if (!skipped_by_plane) {
+                                    for (var bs: u32 = 0u; bs < 8u; bs = bs + 1u) {
+                                        let local_frac = (rd * t_b - cell_min) * inv_bl;
+                                        if (any(local_frac < vec3<f32>(0.0)) || any(local_frac >= vec3<f32>(1.0))) {
+                                            break;
+                                        }
+                                        cost = cost + 2u;
+                                        let d = sample_brick_sdf(brick_idx, local_frac, s_l);
+                                        let rc = t_b * cone_slope;
+                                        let stop_thresh = min(rc * 1.15 + s_l * 0.35, s_l * 2.8);
+                                        if (d < s_l * 3.4 && d <= stop_thresh) {
+                                            best_safe_t = min(
+                                                best_safe_t,
+                                                max(0.0, t_b - max(-d, 0.0) * 1.25 - max(rc * 1.45, s_l * 1.6)),
+                                            );
+                                            body_hit = true;
+                                            break;
+                                        }
+                                        t_sp_prev = t_b;
+                                        let max_cell_step = fast_cell_exit(local_frac * b_l, b_l, rail_info) + cell_pad;
+                                        let raw_step = select(
+                                            max((d - rc * 0.75) * 0.85, max(s_l * 0.35, rc * 0.25)),
+                                            d * 0.92,
+                                            d >= s_l * 3.4,
                                         );
-                                        body_hit = true;
-                                        break;
-                                    }
-                                    t_sp_prev = t_b;
-                                    let max_cell_step = fast_cell_exit(local_frac * b_l, b_l, rail_info) + cell_pad;
-                                    let raw_step = select(
-                                        max((d - rc * 0.75) * 0.85, max(s_l * 0.35, rc * 0.25)),
-                                        d * 0.92,
-                                        d >= s_l * 3.4,
-                                    );
-                                    if (raw_step >= max_cell_step) {
-                                        t_b = t_b + max_cell_step;
-                                        break;
-                                    }
-                                    t_b = t_b + raw_step;
-                                    if (t_b > t_limit || cost >= 420u) {
-                                        break;
+                                        if (raw_step >= max_cell_step) {
+                                            t_b = t_b + max_cell_step;
+                                            break;
+                                        }
+                                        t_b = t_b + raw_step;
+                                        if (t_b > t_limit || cost >= 420u) {
+                                            break;
+                                        }
                                     }
                                 }
                                 t_sp = t_b;
