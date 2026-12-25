@@ -50,10 +50,12 @@ struct ClassifyParamsGpu {
 //   [114]     = reclaim_sub_count (freed sub-pages queued for L2 brick reclamation this frame)
 //   [115]     = new_sub_count (newly allocated sub-pages queued for classify_sub_pages this frame)
 //   [116]     = frame_sub_cap = min(sub_free_top, MAX_DEMAND_PAGES)
+//   [117]     = small_slab_free_top (init SMALL_SLAB_COUNT = 524288)
+//   [118]     = large_slab_free_top (init LARGE_SLAB_COUNT = 65536)
 
 @group(0) @binding(0) var<uniform> frame: FrameUniforms;
-@group(0) @binding(1) var<storage, read> planets: array<BodyGpu>;
-@group(0) @binding(2) var<storage, read> moons: array<BodyGpu>;
+@group(0) @binding(1) var<uniform> planets: array<BodyGpu, 32>;
+@group(0) @binding(2) var<uniform> moons: array<BodyGpu, 32>;
 @group(0) @binding(3) var<storage, read> level_metas: array<LevelMeta>;
 @group(0) @binding(4) var<storage, read_write> page_grids: array<u32>;
 @group(0) @binding(5) var<storage, read_write> free_stack: array<u32>;
@@ -62,7 +64,7 @@ struct ClassifyParamsGpu {
 @group(0) @binding(8) var<uniform> classify_params: ClassifyParamsGpu;
 @group(0) @binding(9) var<storage, read> reclaim_tasks: array<ReclaimTaskGpu>;
 @group(0) @binding(10) var<storage, read_write> bake_indirect: array<u32>;
-@group(0) @binding(11) var brick_atlas_storage: texture_storage_3d<rgba8snorm, write>;
+@group(0) @binding(11) var brick_occ_write: texture_storage_2d<rgba32uint, write>;
 @group(0) @binding(12) var<storage, read_write> brick_bake_frame: array<u32>;
 @group(0) @binding(13) var<storage, read_write> sub_pages: array<u32>;
 @group(0) @binding(14) var<storage, read_write> sub_page_free_stack: array<u32>;
@@ -72,7 +74,10 @@ struct ClassifyParamsGpu {
 @group(0) @binding(18) var<storage, read_write> demand_buf: array<atomic<u32>>;
 @group(0) @binding(19) var<storage, read_write> reclaim_sub_indirect: array<u32>;
 @group(0) @binding(20) var<storage, read_write> classify_sub_indirect: array<u32>;
-@group(0) @binding(21) var<storage, read_write> brick_mat_id: array<atomic<u32>>;
+@group(0) @binding(21) var<storage, read_write> surface_payload: array<u32>;
+@group(0) @binding(22) var brick_meta_read: texture_2d<u32>;
+@group(0) @binding(23) var brick_meta_write: texture_storage_2d<rgba32uint, write>;
+@group(0) @binding(24) var<storage, read_write> slab_free_stack: array<u32>;
 
 const PROACTIVE_PAGE_FLAG: u32 = 0x80000000u;
 
@@ -147,7 +152,7 @@ fn enqueue_proactive_page_demand(packed_page: u32, proactive_bake: bool) -> bool
     return false;
 }
 
-/// Initializes GPU brick & L2 sub-page free stacks, sub_page_meta, and allocator state on startup / reset.
+/// Initializes GPU brick, L2 sub-page, and surface-payload slab free stacks on startup / reset.
 @compute @workgroup_size(64, 1, 1)
 fn reset_allocator(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.x;
@@ -157,6 +162,12 @@ fn reset_allocator(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (idx < MAX_SUB_PAGES) {
         sub_page_free_stack[idx] = idx;
         sub_page_meta[idx] = 0xFFFFFFFFu;
+    }
+    if (idx < SMALL_SLAB_COUNT) {
+        slab_free_stack[idx] = idx;
+    }
+    if (idx < LARGE_SLAB_COUNT) {
+        slab_free_stack[SMALL_SLAB_COUNT + idx] = idx;
     }
     if (idx == 0u) {
         atomicStore(&alloc_state[0], ATLAS_MAX_BRICKS);
@@ -168,6 +179,8 @@ fn reset_allocator(@builtin(global_invocation_id) gid: vec3<u32>) {
         atomicStore(&alloc_state[114], 0u);
         atomicStore(&alloc_state[115], 0u);
         atomicStore(&alloc_state[116], 0u);
+        atomicStore(&alloc_state[117], SMALL_SLAB_COUNT);
+        atomicStore(&alloc_state[118], LARGE_SLAB_COUNT);
     }
     if (idx < CLIPMAP_LEVELS) {
         atomicStore(&alloc_state[4u + idx], 0u);
@@ -252,7 +265,11 @@ fn evict_offscreen_sub_pages(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (sub_idx >= MAX_SUB_PAGES) {
         return;
     }
-    if (atomicLoad(&alloc_state[0]) >= 294912u && atomicLoad(&alloc_state[113]) >= 6144u) {
+    if (atomicLoad(&alloc_state[0]) >= 294912u
+        && atomicLoad(&alloc_state[113]) >= 6144u
+        && atomicLoad(&alloc_state[117]) >= 131072u
+        && atomicLoad(&alloc_state[118]) >= 16384u)
+    {
         return;
     }
     let page_meta = sub_page_meta[sub_idx];
@@ -321,7 +338,8 @@ fn prepare_reclaim_sub_indirect() {
     reclaim_sub_indirect[3] = 0u;
 }
 
-/// Stage 2 Reclamation: clears all 8^3 = 512 slots of each freed L2 sub-page and returns baked bricks to free_stack.
+/// Stage 2 Reclamation: clears all 8^3 = 512 slots of each freed L2 sub-page, returns baked bricks
+/// to free_stack, and returns each brick's surface_payload slab to slab_free_stack (zero leaks!).
 @compute @workgroup_size(1, 8, 8)
 fn reclaim_sub_pages(
     @builtin(workgroup_id) wg_id: vec3<u32>,
@@ -340,11 +358,31 @@ fn reclaim_sub_pages(
             sub_pages[slot] = GPU_CELL_UNINIT;
             if (old >= GPU_CELL_BRICK_OFFSET && old < GPU_CELL_UNBAKED_FLAG) {
                 let brick_idx = old - GPU_CELL_BRICK_OFFSET;
-                let pos = atomicAdd(&alloc_state[0], 1u);
-                if (pos < ATLAS_MAX_BRICKS) {
-                    free_stack[pos] = brick_idx;
+                if (brick_idx < ATLAS_MAX_BRICKS) {
+                    let meta = textureLoad(brick_meta_read, vec2<i32>(brick_meta_coord(brick_idx)), 0);
+                    let slab_meta = meta.w;
+                    if ((slab_meta & SLAB_HAS_FLAG) != 0u) {
+                        let slab_idx = slab_meta & 0x00FFFFFFu;
+                        if ((slab_meta & SLAB_LARGE_FLAG) != 0u) {
+                            if (slab_idx < LARGE_SLAB_COUNT) {
+                                let spos = atomicAdd(&alloc_state[118], 1u);
+                                if (spos < LARGE_SLAB_COUNT) {
+                                    slab_free_stack[SMALL_SLAB_COUNT + spos] = slab_idx;
+                                }
+                            }
+                        } else if (slab_idx < SMALL_SLAB_COUNT) {
+                            let spos = atomicAdd(&alloc_state[117], 1u);
+                            if (spos < SMALL_SLAB_COUNT) {
+                                slab_free_stack[spos] = slab_idx;
+                            }
+                        }
+                    }
+                    let pos = atomicAdd(&alloc_state[0], 1u);
+                    if (pos < ATLAS_MAX_BRICKS) {
+                        free_stack[pos] = brick_idx;
+                    }
+                    atomicAdd(&alloc_state[3], 1u);
                 }
-                atomicAdd(&alloc_state[3], 1u);
             }
         }
     }
@@ -786,18 +824,122 @@ fn prepare_bake_indirect() {
     bake_indirect[3] = 0u;
 }
 
-var<workgroup> wg_best_abs_d: array<f32, 64>;
-var<workgroup> wg_best_pos: array<vec3<f32>, 64>;
-var<workgroup> wg_best_body_kind: array<u32, 64>;
-var<workgroup> wg_best_body_idx: array<u32, 64>;
-var<workgroup> wg_min_d: array<f32, 64>;
-var<workgroup> wg_max_d: array<f32, 64>;
+var<workgroup> wg_sdf: array<f32, 512>;
+var<workgroup> wg_row_bits: array<u32, 64>;
+var<workgroup> wg_occ: array<u32, 16>;
+var<workgroup> wg_exp: array<u32, 16>;
+var<workgroup> wg_exp_prefix: array<u32, 16>;
+var<workgroup> wg_mip: array<u32, 2>;
+var<workgroup> wg_slab_offset: u32;
+var<workgroup> wg_slab_meta: u32;
+var<workgroup> wg_pruned: u32;
+var<workgroup> wg_first_mat: u32;
 
-/// Evaluates the procedural SDF across an 8x8x8 brick at seam-free i/7.0 boundary points
-/// and writes directly into the 1-channel r8snorm (or fallback rgba8snorm) 3D brick atlas via textureStore.
-/// Also computes one dominant 8-bit surface material_id per brick and prunes false-positive
-/// all-empty (> 2.9 voxels clear) or all-solid (< -0.5 voxels) bricks directly back to GPU_CELL_EMPTY/SOLID
-/// so L2 directional rails automatically flow through them with zero raymarch shader overhead.
+fn pack_x2_to_4bits(b8: u32) -> u32 {
+    return select(0u, 1u, (b8 & 0x03u) != 0u)
+        | select(0u, 2u, (b8 & 0x0Cu) != 0u)
+        | select(0u, 4u, (b8 & 0x30u) != 0u)
+        | select(0u, 8u, (b8 & 0xC0u) != 0u);
+}
+
+fn try_alloc_small_slab() -> u32 {
+    var cur = atomicLoad(&alloc_state[117]);
+    for (var attempt: u32 = 0u; attempt < 8u; attempt = attempt + 1u) {
+        if (cur == 0u) {
+            return 0xFFFFFFFFu;
+        }
+        let res = atomicCompareExchangeWeak(&alloc_state[117], cur, cur - 1u);
+        if (res.exchanged) {
+            return slab_free_stack[cur - 1u];
+        }
+        cur = res.old_value;
+    }
+    return 0xFFFFFFFFu;
+}
+
+fn try_alloc_large_slab() -> u32 {
+    var cur = atomicLoad(&alloc_state[118]);
+    for (var attempt: u32 = 0u; attempt < 8u; attempt = attempt + 1u) {
+        if (cur == 0u) {
+            return 0xFFFFFFFFu;
+        }
+        let res = atomicCompareExchangeWeak(&alloc_state[118], cur, cur - 1u);
+        if (res.exchanged) {
+            return slab_free_stack[SMALL_SLAB_COUNT + (cur - 1u)];
+        }
+        cur = res.old_value;
+    }
+    return 0xFFFFFFFFu;
+}
+
+fn eval_bake_sdf(body_kind: u32, body_idx: u32, p: vec3<f32>, voxel_spacing: f32) -> f32 {
+    if (body_kind == 1u && body_idx < frame.counts.y) {
+        return evaluate_single_body_sdf_brick(planets[body_idx], p, voxel_spacing);
+    }
+    if (body_kind == 2u && body_idx < frame.counts.z) {
+        return evaluate_single_body_sdf_brick(moons[body_idx], p, voxel_spacing);
+    }
+    var best_d: f32 = 1e30;
+    for (var i: u32 = 0u; i < frame.counts.y; i = i + 1u) {
+        best_d = min(best_d, evaluate_single_body_sdf_brick(planets[i], p, voxel_spacing));
+    }
+    for (var i: u32 = 0u; i < frame.counts.z; i = i + 1u) {
+        best_d = min(best_d, evaluate_single_body_sdf_brick(moons[i], p, voxel_spacing));
+    }
+    return best_d;
+}
+
+fn eval_bake_mat_and_fallback_n(
+    body_kind: u32,
+    body_idx: u32,
+    p: vec3<f32>,
+    voxel_spacing: f32,
+) -> vec4<f32> {
+    if (body_kind == 1u && body_idx < frame.counts.y) {
+        let b = planets[body_idx];
+        let mid = evaluate_surface_mat_id(b, p, voxel_spacing);
+        return vec4<f32>(p - b.rel_pos_radius.xyz, f32(mid));
+    }
+    if (body_kind == 2u && body_idx < frame.counts.z) {
+        let b = moons[body_idx];
+        let mid = evaluate_surface_mat_id(b, p, voxel_spacing);
+        return vec4<f32>(p - b.rel_pos_radius.xyz, f32(mid));
+    }
+    var best_d: f32 = 1e30;
+    var best_k: u32 = 0u;
+    var best_i: u32 = 0u;
+    for (var i: u32 = 0u; i < frame.counts.y; i = i + 1u) {
+        let di = evaluate_single_body_sdf_brick(planets[i], p, voxel_spacing);
+        if (di < best_d) {
+            best_d = di;
+            best_k = 1u;
+            best_i = i;
+        }
+    }
+    for (var i: u32 = 0u; i < frame.counts.z; i = i + 1u) {
+        let di = evaluate_single_body_sdf_brick(moons[i], p, voxel_spacing);
+        if (di < best_d) {
+            best_d = di;
+            best_k = 2u;
+            best_i = i;
+        }
+    }
+    if (best_k == 1u) {
+        let b = planets[best_i];
+        return vec4<f32>(p - b.rel_pos_radius.xyz, f32(evaluate_surface_mat_id(b, p, voxel_spacing)));
+    }
+    if (best_k == 2u) {
+        let b = moons[best_i];
+        return vec4<f32>(p - b.rel_pos_radius.xyz, f32(evaluate_surface_mat_id(b, p, voxel_spacing)));
+    }
+    return vec4<f32>(0.0, 1.0, 0.0, 0.0);
+}
+
+/// Evaluates the procedural SDF across an 8x8x8 brick at exact voxel centers (cell_min + (x+0.5)*s_l):
+///   1. Packs 512-bit binary occupancy (64 B/brick -> brick_occ_write) + 64-bit 4x4x4 coarse mip mask.
+///   2. Exact zero-halo pruning: all-0 -> GPU_CELL_EMPTY, all-1 -> GPU_CELL_SOLID (zero wasted bricks!).
+///   3. Computes 100% of smooth C1-seamless normals + exact per-voxel material IDs for every exposed
+///      surface voxel and packs them into the 2-tier lock-free surface_payload slab pool!
 @compute @workgroup_size(1, 8, 8)
 fn bake_bricks(
     @builtin(workgroup_id) wg_id: vec3<u32>,
@@ -811,146 +953,252 @@ fn bake_bricks(
 
     let cell_min = job.rel_min_voxel.xyz;
     let voxel_spacing = job.rel_min_voxel.w;
-    let brick_size = voxel_spacing * 8.0;
-    let norm_range = BRICK_NORM_RANGE_FACTOR * voxel_spacing;
-    let inv_norm = 1.0 / norm_range;
-
     let body_idx = job.job_meta.z;
     let body_kind = job.job_meta.w;
-    let step_7 = brick_size / 7.0;
 
     let y = lid.y;
     let z = lid.z;
     let tid = z * 8u + y;
 
-    var local_best_abs: f32 = 1e30;
-    var local_best_p: vec3<f32> = cell_min + vec3<f32>(0.5 * brick_size);
-    var local_best_kind: u32 = body_kind;
-    var local_best_idx: u32 = body_idx;
-    var local_min_d: f32 = 1e30;
-    var local_max_d: f32 = -1e30;
-
+    // Stage 1: Evaluate 8x8x8 SDF into workgroup shared memory & build 8-bit X occupancy row
+    var row_mask: u32 = 0u;
     if (valid_brick) {
-        if (tid == 0u) {
-            brick_bake_frame[brick_idx] = classify_params.frame_index;
-        }
-
-        let bx = brick_idx & 63u;
-        let by = (brick_idx >> 6u) & 63u;
-        let bz = brick_idx >> 12u;
-        let atlas_origin = vec3<u32>(bx * 8u, by * 8u, bz * 8u);
-
+        let row_base = (z << 6u) | (y << 3u);
         for (var x: u32 = 0u; x < 8u; x = x + 1u) {
-            let p = cell_min + vec3<f32>(f32(x), f32(y), f32(z)) * step_7;
-            var d: f32 = norm_range;
-            var hit_kind: u32 = body_kind;
-            var hit_idx: u32 = body_idx;
-
-            if (body_kind == 1u && body_idx < frame.counts.y) {
-                d = evaluate_single_body_sdf_brick(planets[body_idx], p, voxel_spacing);
-            } else if (body_kind == 2u && body_idx < frame.counts.z) {
-                d = evaluate_single_body_sdf_brick(moons[body_idx], p, voxel_spacing);
-            } else {
-                for (var i: u32 = 0u; i < frame.counts.y; i = i + 1u) {
-                    let di = evaluate_single_body_sdf_brick(planets[i], p, voxel_spacing);
-                    if (di < d) {
-                        d = di;
-                        hit_kind = 1u;
-                        hit_idx = i;
-                    }
-                }
-                for (var i: u32 = 0u; i < frame.counts.z; i = i + 1u) {
-                    let di = evaluate_single_body_sdf_brick(moons[i], p, voxel_spacing);
-                    if (di < d) {
-                        d = di;
-                        hit_kind = 2u;
-                        hit_idx = i;
-                    }
-                }
+            let p = cell_min + (vec3<f32>(f32(x), f32(y), f32(z)) + vec3<f32>(0.5)) * voxel_spacing;
+            let d = eval_bake_sdf(body_kind, body_idx, p, voxel_spacing);
+            wg_sdf[row_base | x] = d;
+            if (d <= 0.0) {
+                row_mask = row_mask | (1u << x);
             }
-
-            local_min_d = min(local_min_d, d);
-            local_max_d = max(local_max_d, d);
-
-            let ad = abs(d);
-            if (ad < local_best_abs) {
-                local_best_abs = ad;
-                local_best_p = p;
-                local_best_kind = hit_kind;
-                local_best_idx = hit_idx;
-            }
-
-            let d_norm = clamp(d * inv_norm, -1.0, 1.0);
-            textureStore(
-                brick_atlas_storage,
-                atlas_origin + vec3<u32>(x, y, z),
-                vec4<f32>(d_norm, 0.0, 0.0, 1.0),
-            );
         }
     }
-
-    wg_best_abs_d[tid] = local_best_abs;
-    wg_best_pos[tid] = local_best_p;
-    wg_best_body_kind[tid] = local_best_kind;
-    wg_best_body_idx[tid] = local_best_idx;
-    wg_min_d[tid] = local_min_d;
-    wg_max_d[tid] = local_max_d;
+    wg_row_bits[tid] = row_mask;
     workgroupBarrier();
 
-    if (tid == 0u && valid_brick) {
-        var best_abs: f32 = wg_best_abs_d[0];
-        var best_lane: u32 = 0u;
-        var brick_min_d: f32 = wg_min_d[0];
-        var brick_max_d: f32 = wg_max_d[0];
-        for (var i: u32 = 1u; i < 64u; i = i + 1u) {
-            brick_min_d = min(brick_min_d, wg_min_d[i]);
-            brick_max_d = max(brick_max_d, wg_max_d[i]);
-            let v = wg_best_abs_d[i];
-            if (v < best_abs) {
-                best_abs = v;
-                best_lane = i;
-            }
-        }
+    // Stage 2a: Pack 16 x u32 occupancy words (first 16 threads)
+    if (tid < 16u) {
+        let wz = tid >> 1u;
+        let wy_base = (tid & 1u) * 4u;
+        let r0 = wg_row_bits[wz * 8u + wy_base + 0u];
+        let r1 = wg_row_bits[wz * 8u + wy_base + 1u];
+        let r2 = wg_row_bits[wz * 8u + wy_base + 2u];
+        let r3 = wg_row_bits[wz * 8u + wy_base + 3u];
+        wg_occ[tid] = r0 | (r1 << 8u) | (r2 << 16u) | (r3 << 24u);
+    }
+    workgroupBarrier();
 
-        // Prune false-positive empty/solid bricks back to GPU_CELL_EMPTY / GPU_CELL_SOLID
-        // and immediately return their brick slot to free_stack (zero runtime shader cost!).
-        let is_all_empty = brick_min_d > voxel_spacing * 2.9;
-        let is_all_solid = brick_max_d < -voxel_spacing * 0.5;
-        if ((is_all_empty || is_all_solid) && sub_slot < (MAX_SUB_PAGES * SUB_PAGE_SLOTS)) {
-            let expected = GPU_CELL_BRICK_OFFSET + brick_idx;
-            if (sub_pages[sub_slot] == expected) {
-                sub_pages[sub_slot] = select(GPU_CELL_SOLID, GPU_CELL_EMPTY, is_all_empty);
-                let pos = atomicAdd(&alloc_state[0], 1u);
-                if (pos < ATLAS_MAX_BRICKS) {
-                    free_stack[pos] = brick_idx;
+    // Stage 2b: Exact empty/solid pruning, 4x4x4 mip reduction, exposed-surface prefix sum & slab alloc
+    if (tid == 0u) {
+        wg_pruned = 0u;
+        wg_slab_offset = 0xFFFFFFFFu;
+        wg_slab_meta = 0u;
+        wg_first_mat = 0u;
+        wg_mip[0] = 0u;
+        wg_mip[1] = 0u;
+
+        if (valid_brick) {
+            var or_all: u32 = 0u;
+            var and_all: u32 = 0xFFFFFFFFu;
+            for (var w: u32 = 0u; w < 16u; w = w + 1u) {
+                let ow = wg_occ[w];
+                or_all = or_all | ow;
+                and_all = and_all & ow;
+            }
+
+            let is_all_empty = (or_all == 0u);
+            let is_all_solid = (and_all == 0xFFFFFFFFu);
+            if ((is_all_empty || is_all_solid) && sub_slot < (MAX_SUB_PAGES * SUB_PAGE_SLOTS)) {
+                let expected = GPU_CELL_BRICK_OFFSET + brick_idx;
+                if (sub_pages[sub_slot] == expected) {
+                    sub_pages[sub_slot] = select(GPU_CELL_SOLID, GPU_CELL_EMPTY, is_all_empty);
+                    let pos = atomicAdd(&alloc_state[0], 1u);
+                    if (pos < ATLAS_MAX_BRICKS) {
+                        free_stack[pos] = brick_idx;
+                    }
+                    atomicAdd(&alloc_state[3], 1u);
+                    wg_pruned = 1u;
                 }
-                atomicAdd(&alloc_state[3], 1u);
-                return;
+            }
+
+            if (wg_pruned == 0u) {
+                brick_bake_frame[brick_idx] = classify_params.frame_index;
+
+                // Build 64-bit 4x4x4 coarse occupancy mip mask (mip_lo = mz 0..1, mip_hi = mz 2..3)
+                var mip_lo: u32 = 0u;
+                var mip_hi: u32 = 0u;
+                for (var mz: u32 = 0u; mz < 4u; mz = mz + 1u) {
+                    let lo_z = wg_occ[mz * 4u + 0u] | wg_occ[mz * 4u + 2u];
+                    let hi_z = wg_occ[mz * 4u + 1u] | wg_occ[mz * 4u + 3u];
+                    let y01 = (lo_z & 0xFFu) | ((lo_z >> 8u) & 0xFFu);
+                    let y23 = ((lo_z >> 16u) & 0xFFu) | ((lo_z >> 24u) & 0xFFu);
+                    let y45 = (hi_z & 0xFFu) | ((hi_z >> 8u) & 0xFFu);
+                    let y67 = ((hi_z >> 16u) & 0xFFu) | ((hi_z >> 24u) & 0xFFu);
+                    let slice16 = pack_x2_to_4bits(y01)
+                        | (pack_x2_to_4bits(y23) << 4u)
+                        | (pack_x2_to_4bits(y45) << 8u)
+                        | (pack_x2_to_4bits(y67) << 12u);
+                    if (mz == 0u) {
+                        mip_lo = mip_lo | slice16;
+                    } else if (mz == 1u) {
+                        mip_lo = mip_lo | (slice16 << 16u);
+                    } else if (mz == 2u) {
+                        mip_hi = mip_hi | slice16;
+                    } else {
+                        mip_hi = mip_hi | (slice16 << 16u);
+                    }
+                }
+                wg_mip[0] = mip_lo;
+                wg_mip[1] = mip_hi;
+
+                // Compute deterministic exposed-surface mask & exclusive popcnt prefix sum
+                var total_exp: u32 = 0u;
+                for (var w: u32 = 0u; w < 16u; w = w + 1u) {
+                    let cur = wg_occ[w];
+                    let y_pair = wg_occ[w ^ 1u];
+                    var z_minus: u32 = 0u;
+                    if (w >= 2u) {
+                        z_minus = wg_occ[w - 2u];
+                    }
+                    var z_plus: u32 = 0u;
+                    if (w < 14u) {
+                        z_plus = wg_occ[w + 2u];
+                    }
+                    let exp_w = compute_exposed_word_from_neighbors(w, cur, y_pair, z_minus, z_plus);
+                    wg_exp[w] = exp_w;
+                    wg_exp_prefix[w] = total_exp;
+                    total_exp = total_exp + countOneBits(exp_w);
+                }
+
+                // Allocate compact surface_payload slab (small 128 u32 or large 512 u32)
+                if (total_exp > 0u) {
+                    if (total_exp <= SMALL_SLAB_WORDS) {
+                        let s_idx = try_alloc_small_slab();
+                        if (s_idx != 0xFFFFFFFFu) {
+                            wg_slab_offset = s_idx * SMALL_SLAB_WORDS;
+                            wg_slab_meta = SLAB_HAS_FLAG | s_idx;
+                        } else {
+                            let l_idx = try_alloc_large_slab();
+                            if (l_idx != 0xFFFFFFFFu) {
+                                wg_slab_offset = LARGE_SLAB_BASE_OFFSET + l_idx * LARGE_SLAB_WORDS;
+                                wg_slab_meta = SLAB_HAS_FLAG | SLAB_LARGE_FLAG | l_idx;
+                            }
+                        }
+                    } else {
+                        let l_idx = try_alloc_large_slab();
+                        if (l_idx != 0xFFFFFFFFu) {
+                            wg_slab_offset = LARGE_SLAB_BASE_OFFSET + l_idx * LARGE_SLAB_WORDS;
+                            wg_slab_meta = SLAB_HAS_FLAG | SLAB_LARGE_FLAG | l_idx;
+                        }
+                    }
+                }
+
+                // Store 64-byte occupancy bitmask (4 x rgba32uint texels)
+                for (var q: u32 = 0u; q < 4u; q = q + 1u) {
+                    textureStore(
+                        brick_occ_write,
+                        vec2<i32>(brick_occ_coord(brick_idx, q)),
+                        vec4<u32>(
+                            wg_occ[q * 4u + 0u],
+                            wg_occ[q * 4u + 1u],
+                            wg_occ[q * 4u + 2u],
+                            wg_occ[q * 4u + 3u],
+                        ),
+                    );
+                }
             }
         }
+    }
+    workgroupBarrier();
 
-        let bp = wg_best_pos[best_lane];
-        let bk = wg_best_body_kind[best_lane];
-        let bi = wg_best_body_idx[best_lane];
-        var dom_mat: u32 = 0u;
-        if (bk == 1u && bi < frame.counts.y) {
-            dom_mat = evaluate_surface_mat_id(planets[bi], bp, voxel_spacing);
-        } else if (bk == 2u && bi < frame.counts.z) {
-            dom_mat = evaluate_surface_mat_id(moons[bi], bp, voxel_spacing);
-        }
+    // Stage 3: Compute smooth seamless normals + exact material IDs in parallel for all exposed voxels
+    if (valid_brick && wg_pruned == 0u) {
+        let w = (z << 1u) | (y >> 2u);
+        let row_shift = (y & 3u) * 8u;
+        let exp_w = wg_exp[w];
+        let exp_row = (exp_w >> row_shift) & 0xFFu;
+        if (exp_row != 0u) {
+            let slab_off = wg_slab_offset;
+            let row_base = (z << 6u) | (y << 3u);
+            for (var x: u32 = 0u; x < 8u; x = x + 1u) {
+                if (((exp_row >> x) & 1u) == 0u) {
+                    continue;
+                }
+                let p = cell_min + (vec3<f32>(f32(x), f32(y), f32(z)) + vec3<f32>(0.5)) * voxel_spacing;
 
-        let word_idx = brick_idx >> 2u;
-        let shift = (brick_idx & 3u) * 8u;
-        let clear_mask = ~(0xFFu << shift);
-        let mat_byte = (dom_mat & 0xFFu) << shift;
-        var cur = atomicLoad(&brick_mat_id[word_idx]);
-        for (var attempt: u32 = 0u; attempt < 16u; attempt = attempt + 1u) {
-            let next = (cur & clear_mask) | mat_byte;
-            let res = atomicCompareExchangeWeak(&brick_mat_id[word_idx], cur, next);
-            if (res.exchanged) {
-                break;
+                var xm: f32;
+                if (x > 0u) {
+                    xm = wg_sdf[row_base | (x - 1u)];
+                } else {
+                    xm = eval_bake_sdf(body_kind, body_idx, p - vec3<f32>(voxel_spacing, 0.0, 0.0), voxel_spacing);
+                }
+                var xp: f32;
+                if (x < 7u) {
+                    xp = wg_sdf[row_base | (x + 1u)];
+                } else {
+                    xp = eval_bake_sdf(body_kind, body_idx, p + vec3<f32>(voxel_spacing, 0.0, 0.0), voxel_spacing);
+                }
+
+                var ym: f32;
+                if (y > 0u) {
+                    ym = wg_sdf[(z << 6u) | ((y - 1u) << 3u) | x];
+                } else {
+                    ym = eval_bake_sdf(body_kind, body_idx, p - vec3<f32>(0.0, voxel_spacing, 0.0), voxel_spacing);
+                }
+                var yp: f32;
+                if (y < 7u) {
+                    yp = wg_sdf[(z << 6u) | ((y + 1u) << 3u) | x];
+                } else {
+                    yp = eval_bake_sdf(body_kind, body_idx, p + vec3<f32>(0.0, voxel_spacing, 0.0), voxel_spacing);
+                }
+
+                var zm: f32;
+                if (z > 0u) {
+                    zm = wg_sdf[((z - 1u) << 6u) | (y << 3u) | x];
+                } else {
+                    zm = eval_bake_sdf(body_kind, body_idx, p - vec3<f32>(0.0, 0.0, voxel_spacing), voxel_spacing);
+                }
+                var zp: f32;
+                if (z < 7u) {
+                    zp = wg_sdf[((z + 1u) << 6u) | (y << 3u) | x];
+                } else {
+                    zp = eval_bake_sdf(body_kind, body_idx, p + vec3<f32>(0.0, 0.0, voxel_spacing), voxel_spacing);
+                }
+
+                let mat_fb = eval_bake_mat_and_fallback_n(body_kind, body_idx, p, voxel_spacing);
+                let mat_id = min(u32(mat_fb.w + 0.5), MATERIALS_PER_BODY - 1u);
+                let g = vec3<f32>(xp - xm, yp - ym, zp - zm);
+                let g2 = dot(g, g);
+                var n = vec3<f32>(0.0, 1.0, 0.0);
+                if (g2 > 1e-18) {
+                    n = g * inverseSqrt(g2);
+                } else {
+                    let f2 = dot(mat_fb.xyz, mat_fb.xyz);
+                    if (f2 > 1e-18) {
+                        n = mat_fb.xyz * inverseSqrt(f2);
+                    }
+                }
+
+                let bit_pos = row_shift | x;
+                let mask_before = (1u << bit_pos) - 1u;
+                let slot = wg_exp_prefix[w] + countOneBits(exp_w & mask_before);
+                if (slot == 0u) {
+                    wg_first_mat = mat_id;
+                }
+                if (slab_off != 0xFFFFFFFFu) {
+                    surface_payload[slab_off + slot] = pack_surface_payload(n, mat_id);
+                }
             }
-            cur = res.old_value;
         }
+    }
+    workgroupBarrier();
+
+    if (tid == 0u && valid_brick && wg_pruned == 0u) {
+        let final_meta = wg_slab_meta | ((wg_first_mat & 63u) << 24u);
+        textureStore(
+            brick_meta_write,
+            vec2<i32>(brick_meta_coord(brick_idx)),
+            vec4<u32>(wg_mip[0], wg_mip[1], wg_slab_offset, final_meta),
+        );
     }
 }

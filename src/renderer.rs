@@ -1725,7 +1725,11 @@ mod gpu {
     use std::sync::{Arc, Mutex};
 
     use super::*;
-    use crate::clipmap::{ATLAS_MAX_BRICKS, ATLAS_TEXEL_DIM, ATLAS_TEXEL_DIM_Z};
+    use crate::clipmap::{
+        ATLAS_MAX_BRICKS, ATLAS_TEXEL_DIM, ATLAS_TEXEL_DIM_Z, BRICK_META_TEX_HEIGHT,
+        BRICK_META_TEX_WIDTH, BRICK_OCC_TEX_HEIGHT, BRICK_OCC_TEX_WIDTH, SLAB_FREE_STACK_WORDS,
+        SURFACE_PAYLOAD_WORDS,
+    };
 
     const ALLOC_STATE_U32S: usize = 128;
     const STATS_READBACK_BYTES: u64 = 16; // [free_top, job_count, total_baked, total_freed]
@@ -1885,9 +1889,9 @@ mod gpu {
         #[allow(dead_code)]
         brick_bake_frame_buf: wgpu::Buffer,
         #[allow(dead_code)]
-        brick_mat_buf: wgpu::Buffer,
+        surface_payload_buf: wgpu::Buffer,
         #[allow(dead_code)]
-        use_r8_atlas: bool,
+        slab_free_stack_buf: wgpu::Buffer,
         stats_readback_buf: Arc<wgpu::Buffer>,
         stats_in_flight: Arc<AtomicBool>,
         stats_result: Arc<Mutex<Option<[u32; 4]>>>,
@@ -1897,11 +1901,13 @@ mod gpu {
 
         // Textures & Samplers
         #[allow(dead_code)]
-        brick_atlas_tex: wgpu::Texture,
+        brick_occ_tex: wgpu::Texture,
         #[allow(dead_code)]
-        brick_atlas_view: wgpu::TextureView,
+        brick_occ_view: wgpu::TextureView,
         #[allow(dead_code)]
-        brick_sampler: wgpu::Sampler,
+        brick_meta_tex: wgpu::Texture,
+        #[allow(dead_code)]
+        brick_meta_view: wgpu::TextureView,
         #[allow(dead_code)]
         prepass_tex: wgpu::Texture,
         prepass_view: wgpu::TextureView,
@@ -2033,23 +2039,13 @@ mod gpu {
                 .map_err(|e| format!("WebGPU adapter unavailable in this browser: {e:?}"))?;
 
             #[cfg(feature = "debug_vis")]
-            let mut req_features = if adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+            let req_features = if adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
                 wgpu::Features::TIMESTAMP_QUERY
             } else {
                 wgpu::Features::empty()
             };
             #[cfg(not(feature = "debug_vis"))]
-            let mut req_features = wgpu::Features::empty();
-            let use_r8_atlas = adapter
-                .features()
-                .contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
-                && adapter
-                    .get_texture_format_features(wgpu::TextureFormat::R8Snorm)
-                    .allowed_usages
-                    .contains(wgpu::TextureUsages::STORAGE_BINDING);
-            if use_r8_atlas {
-                req_features |= wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES;
-            }
+            let req_features = wgpu::Features::empty();
 
             let adapter_limits = adapter.limits();
             let mut required_limits =
@@ -2100,7 +2096,7 @@ mod gpu {
             };
             surface.configure(&device, &config);
 
-            Self::init_common(device, queue, format, req_features, use_r8_atlas, width, height, surface, config)
+            Self::init_common(device, queue, format, req_features, width, height, surface, config)
         }
 
         #[cfg(not(target_arch = "wasm32"))]
@@ -2128,23 +2124,13 @@ mod gpu {
             };
 
             #[cfg(feature = "debug_vis")]
-            let mut req_features = if adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+            let req_features = if adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
                 wgpu::Features::TIMESTAMP_QUERY
             } else {
                 wgpu::Features::empty()
             };
             #[cfg(not(feature = "debug_vis"))]
-            let mut req_features = wgpu::Features::empty();
-            let use_r8_atlas = adapter
-                .features()
-                .contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
-                && adapter
-                    .get_texture_format_features(wgpu::TextureFormat::R8Snorm)
-                    .allowed_usages
-                    .contains(wgpu::TextureUsages::STORAGE_BINDING);
-            if use_r8_atlas {
-                req_features |= wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES;
-            }
+            let req_features = wgpu::Features::empty();
 
             let adapter_limits = adapter.limits();
             let mut required_limits =
@@ -2200,7 +2186,6 @@ mod gpu {
                 queue,
                 format,
                 req_features,
-                use_r8_atlas,
                 width,
                 height,
                 headless_tex,
@@ -2218,7 +2203,6 @@ mod gpu {
             queue: wgpu::Queue,
             format: wgpu::TextureFormat,
             #[allow(unused_variables)] req_features: wgpu::Features,
-            use_r8_atlas: bool,
             width: u32,
             height: u32,
             #[cfg(target_arch = "wasm32")] surface: wgpu::Surface<'static>,
@@ -2452,10 +2436,17 @@ mod gpu {
                 usage: wgpu::BufferUsages::STORAGE,
                 mapped_at_creation: false,
             });
-            // Packed 1 byte/brick dominant material_id for GI & shadow translucency (~0.94 MiB)
-            let brick_mat_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("BrickDominantMatId"),
-                size: ((ATLAS_MAX_BRICKS as usize).div_ceil(4) * std::mem::size_of::<u32>()) as u64,
+            // 2-tier lock-free GPU surface payload slab pool:
+            //   524,288 x 128 u32 small slabs (256 MiB) + 65,536 x 512 u32 large slabs (128 MiB) = 384.0 MiB
+            let surface_payload_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("SurfacePayloadSlabPool"),
+                size: SURFACE_PAYLOAD_WORDS * std::mem::size_of::<u32>() as u64,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            });
+            let slab_free_stack_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("SurfaceSlabFreeStack"),
+                size: SLAB_FREE_STACK_WORDS * std::mem::size_of::<u32>() as u64,
                 usage: wgpu::BufferUsages::STORAGE,
                 mapped_at_creation: false,
             });
@@ -2466,59 +2457,64 @@ mod gpu {
                 mapped_at_creation: false,
             }));
 
-            // 512 x 512 x 1920 3D Brick Atlas (983,040 bricks):
-            // R8Snorm = 480 MiB VRAM (4x texture cache density!), Rgba8Snorm fallback = 1,920 MiB
+            // Core-WebGPU Rgba32Uint 2D Bitmask Occupancy (60 MiB) + 4x4x4 Mip & Slab Meta (15 MiB):
             #[cfg(feature = "debug_vis")]
-            let atlas_usage = wgpu::TextureUsages::TEXTURE_BINDING
+            let occ_usage = wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::STORAGE_BINDING
                 | wgpu::TextureUsages::COPY_SRC;
             #[cfg(not(feature = "debug_vis"))]
-            let atlas_usage =
+            let occ_usage =
                 wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING;
 
-            let atlas_format = if use_r8_atlas {
-                wgpu::TextureFormat::R8Snorm
-            } else {
-                wgpu::TextureFormat::Rgba8Snorm
-            };
             #[cfg(not(target_arch = "wasm32"))]
             {
-                let bpt: u64 = if use_r8_atlas { 1 } else { 4 };
-                let mib = ((ATLAS_TEXEL_DIM as u64)
-                    * (ATLAS_TEXEL_DIM as u64)
-                    * (ATLAS_TEXEL_DIM_Z as u64)
-                    * bpt) as f64
+                let occ_mib = (BRICK_OCC_TEX_WIDTH as f64 * BRICK_OCC_TEX_HEIGHT as f64 * 16.0)
                     / (1024.0 * 1024.0);
-                eprintln!("[Atlas] format={atlas_format:?} ({mib:.1} MiB) + brick_mat_buf=0.94 MiB");
+                let meta_mib = (BRICK_META_TEX_WIDTH as f64 * BRICK_META_TEX_HEIGHT as f64 * 16.0)
+                    / (1024.0 * 1024.0);
+                let pay_mib = (SURFACE_PAYLOAD_WORDS as f64 * 4.0) / (1024.0 * 1024.0);
+                let stk_mib = (SLAB_FREE_STACK_WORDS as f64 * 4.0) / (1024.0 * 1024.0);
+                eprintln!(
+                    "[Atlas] bitmask_occ={occ_mib:.1} MiB + mip_meta={meta_mib:.1} MiB + surface_payload={pay_mib:.1} MiB + slab_free_stack={stk_mib:.2} MiB (total={:.2} MiB)",
+                    occ_mib + meta_mib + pay_mib + stk_mib
+                );
             }
 
-            let brick_atlas_tex = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("BrickAtlas3D"),
+            let brick_occ_tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("BrickOccupancyBitmask2D"),
                 size: wgpu::Extent3d {
-                    width: ATLAS_TEXEL_DIM,
-                    height: ATLAS_TEXEL_DIM,
-                    depth_or_array_layers: ATLAS_TEXEL_DIM_Z,
+                    width: BRICK_OCC_TEX_WIDTH,
+                    height: BRICK_OCC_TEX_HEIGHT,
+                    depth_or_array_layers: 1,
                 },
                 mip_level_count: 1,
                 sample_count: 1,
-                dimension: wgpu::TextureDimension::D3,
-                format: atlas_format,
-                usage: atlas_usage,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba32Uint,
+                usage: occ_usage,
                 view_formats: &[],
                 texture_binding_view_dimension: None,
             });
-            let brick_atlas_view =
-                brick_atlas_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let brick_occ_view =
+                brick_occ_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
-            let brick_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-                label: Some("BrickTrilinearSampler"),
-                address_mode_u: wgpu::AddressMode::ClampToEdge,
-                address_mode_v: wgpu::AddressMode::ClampToEdge,
-                address_mode_w: wgpu::AddressMode::ClampToEdge,
-                mag_filter: wgpu::FilterMode::Linear,
-                min_filter: wgpu::FilterMode::Linear,
-                ..Default::default()
+            let brick_meta_tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("BrickMipAndSlabMeta2D"),
+                size: wgpu::Extent3d {
+                    width: BRICK_META_TEX_WIDTH,
+                    height: BRICK_META_TEX_HEIGHT,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba32Uint,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
             });
+            let brick_meta_view =
+                brick_meta_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
             let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some("Linear2DSampler"),
@@ -2568,15 +2564,7 @@ mod gpu {
                     })
                 }
             };
-            let bake_src_body = if use_r8_atlas {
-                BAKE_BRICK_WGSL.replace(
-                    "texture_storage_3d<rgba8snorm, write>",
-                    "texture_storage_3d<r8snorm, write>",
-                )
-            } else {
-                BAKE_BRICK_WGSL.to_string()
-            };
-            let bake_src = format!("{SDF_WGSL}\n{bake_src_body}");
+            let bake_src = format!("{SDF_WGSL}\n{BAKE_BRICK_WGSL}");
             let raymarch_src = format!("{SDF_WGSL}\n{RAYMARCH_WGSL}");
             let subpixel_src = format!("{SDF_WGSL}\n{SUBPIXEL_WGSL}");
 
@@ -2754,8 +2742,8 @@ mod gpu {
                             binding: 6,
                             visibility: wgpu::ShaderStages::COMPUTE,
                             ty: wgpu::BindingType::Texture {
-                                sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                                view_dimension: wgpu::TextureViewDimension::D3,
+                                sample_type: wgpu::TextureSampleType::Uint,
+                                view_dimension: wgpu::TextureViewDimension::D2,
                                 multisampled: false,
                             },
                             count: None,
@@ -2763,7 +2751,11 @@ mod gpu {
                         wgpu::BindGroupLayoutEntry {
                             binding: 7,
                             visibility: wgpu::ShaderStages::COMPUTE,
-                            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Uint,
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                                multisampled: false,
+                            },
                             count: None,
                         },
                         wgpu::BindGroupLayoutEntry {
@@ -3133,6 +3125,10 @@ mod gpu {
                         binding: 15,
                         resource: sub_page_meta_buf.as_entire_binding(),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 24,
+                        resource: slab_free_stack_buf.as_entire_binding(),
+                    },
                 ],
             });
 
@@ -3260,6 +3256,14 @@ mod gpu {
                     wgpu::BindGroupEntry {
                         binding: 16,
                         resource: reclaim_sub_queue_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 22,
+                        resource: wgpu::BindingResource::TextureView(&brick_meta_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 24,
+                        resource: slab_free_stack_buf.as_entire_binding(),
                     },
                 ],
             });
@@ -3494,7 +3498,7 @@ mod gpu {
                     },
                     wgpu::BindGroupEntry {
                         binding: 11,
-                        resource: wgpu::BindingResource::TextureView(&brick_atlas_view),
+                        resource: wgpu::BindingResource::TextureView(&brick_occ_view),
                     },
                     wgpu::BindGroupEntry {
                         binding: 12,
@@ -3506,7 +3510,15 @@ mod gpu {
                     },
                     wgpu::BindGroupEntry {
                         binding: 21,
-                        resource: brick_mat_buf.as_entire_binding(),
+                        resource: surface_payload_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 23,
+                        resource: wgpu::BindingResource::TextureView(&brick_meta_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 24,
+                        resource: slab_free_stack_buf.as_entire_binding(),
                     },
                 ],
             });
@@ -3536,12 +3548,8 @@ mod gpu {
                         resource: page_grid_buf.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
-                        binding: 6,
-                        resource: wgpu::BindingResource::TextureView(&brick_atlas_view),
-                    },
-                    wgpu::BindGroupEntry {
                         binding: 7,
-                        resource: wgpu::BindingResource::Sampler(&brick_sampler),
+                        resource: wgpu::BindingResource::TextureView(&brick_meta_view),
                     },
                     wgpu::BindGroupEntry {
                         binding: 10,
@@ -3702,8 +3710,8 @@ mod gpu {
                 &sub_page_buf,
                 &l1_rails_buf,
                 &l2_rails_buf,
-                &brick_atlas_view,
-                &brick_sampler,
+                &brick_occ_view,
+                &brick_meta_view,
                 &prepass_view,
             );
             let raymarch_march_bg1 = Self::create_raymarch_march_bg1(
@@ -3720,7 +3728,7 @@ mod gpu {
                 &gbuf_buf,
                 &hdr_view,
                 &material_buf,
-                &brick_mat_buf,
+                &surface_payload_buf,
             );
             let prepare_tail_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("PrepareTailIndirectBG"),
@@ -3937,11 +3945,11 @@ mod gpu {
                         },
                         wgpu::BindGroupEntry {
                             binding: 6,
-                            resource: wgpu::BindingResource::TextureView(&brick_atlas_view),
+                            resource: wgpu::BindingResource::TextureView(&brick_occ_view),
                         },
                         wgpu::BindGroupEntry {
                             binding: 7,
-                            resource: wgpu::BindingResource::Sampler(&brick_sampler),
+                            resource: wgpu::BindingResource::TextureView(&brick_meta_view),
                         },
                         wgpu::BindGroupEntry {
                             binding: 8,
@@ -3958,6 +3966,10 @@ mod gpu {
                         wgpu::BindGroupEntry {
                             binding: 11,
                             resource: sub_page_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 12,
+                            resource: surface_payload_buf.as_entire_binding(),
                         },
                     ],
                 });
@@ -4242,17 +4254,18 @@ mod gpu {
                 tail_indirect_buf,
                 gbuf_buf,
                 brick_bake_frame_buf,
-                brick_mat_buf,
-                use_r8_atlas,
+                surface_payload_buf,
+                slab_free_stack_buf,
                 stats_readback_buf,
                 stats_in_flight: Arc::new(AtomicBool::new(false)),
                 stats_result: Arc::new(Mutex::new(None)),
                 rail_bake_dirty: Arc::new(AtomicBool::new(false)),
                 last_seen_baked: Arc::new(AtomicU32::new(0)),
                 last_seen_freed: Arc::new(AtomicU32::new(0)),
-                brick_atlas_tex,
-                brick_atlas_view,
-                brick_sampler,
+                brick_occ_tex,
+                brick_occ_view,
+                brick_meta_tex,
+                brick_meta_view,
                 prepass_tex,
                 prepass_view,
                 hdr_tex,
@@ -4396,8 +4409,8 @@ mod gpu {
             sub_page_buf: &wgpu::Buffer,
             l1_rails_buf: &wgpu::Buffer,
             l2_rails_buf: &wgpu::Buffer,
-            brick_atlas_view: &wgpu::TextureView,
-            brick_sampler: &wgpu::Sampler,
+            brick_occ_view: &wgpu::TextureView,
+            brick_meta_view: &wgpu::TextureView,
             prepass_view: &wgpu::TextureView,
         ) -> wgpu::BindGroup {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -4430,11 +4443,11 @@ mod gpu {
                     },
                     wgpu::BindGroupEntry {
                         binding: 6,
-                        resource: wgpu::BindingResource::TextureView(brick_atlas_view),
+                        resource: wgpu::BindingResource::TextureView(brick_occ_view),
                     },
                     wgpu::BindGroupEntry {
                         binding: 7,
-                        resource: wgpu::BindingResource::Sampler(brick_sampler),
+                        resource: wgpu::BindingResource::TextureView(brick_meta_view),
                     },
                     wgpu::BindGroupEntry {
                         binding: 8,
@@ -4494,7 +4507,7 @@ mod gpu {
             gbuf_buf: &wgpu::Buffer,
             hdr_view: &wgpu::TextureView,
             material_buf: &wgpu::Buffer,
-            brick_mat_buf: &wgpu::Buffer,
+            surface_payload_buf: &wgpu::Buffer,
         ) -> wgpu::BindGroup {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("RaymarchShadeBG1"),
@@ -4514,7 +4527,7 @@ mod gpu {
                     },
                     wgpu::BindGroupEntry {
                         binding: 6,
-                        resource: brick_mat_buf.as_entire_binding(),
+                        resource: surface_payload_buf.as_entire_binding(),
                     },
                 ],
             })
@@ -5067,8 +5080,8 @@ mod gpu {
                 &self.sub_page_buf,
                 &self.l1_rails_buf,
                 &self.l2_rails_buf,
-                &self.brick_atlas_view,
-                &self.brick_sampler,
+                &self.brick_occ_view,
+                &self.brick_meta_view,
                 &self.prepass_view,
             );
 
@@ -5096,7 +5109,7 @@ mod gpu {
                 &self.gbuf_buf,
                 &self.hdr_view,
                 &self.material_buf,
-                &self.brick_mat_buf,
+                &self.surface_payload_buf,
             );
 
             let (bh, bv, comp) = Self::create_post_bind_groups(
@@ -6216,19 +6229,20 @@ mod gpu {
                 );
             }
 
-            // Optional async readbacks (Click-to-Probe & 3D Brick Atlas Z-Slice Inspector)
+            // Optional async readbacks (Click-to-Probe & Bitmask Brick Z-Slice Inspector)
             #[cfg(feature = "debug_vis")]
-            let do_slice_copy = if let Some(z) = request_atlas_slice_z {
+            let do_slice_copy: Option<u32> = if let Some(z) = request_atlas_slice_z {
                 if !self.debug.slice_in_flight.load(Ordering::Acquire) {
                     let z_clamped = z.min(ATLAS_TEXEL_DIM_Z - 1);
+                    let bz = z_clamped / 8;
                     encoder.copy_texture_to_buffer(
                         wgpu::TexelCopyTextureInfo {
-                            texture: &self.brick_atlas_tex,
+                            texture: &self.brick_occ_tex,
                             mip_level: 0,
                             origin: wgpu::Origin3d {
                                 x: 0,
-                                y: 0,
-                                z: z_clamped,
+                                y: bz * 4,
+                                z: 0,
                             },
                             aspect: wgpu::TextureAspect::All,
                         },
@@ -6236,24 +6250,22 @@ mod gpu {
                             buffer: &self.debug.atlas_slice_readback_buf,
                             layout: wgpu::TexelCopyBufferLayout {
                                 offset: 0,
-                                bytes_per_row: Some(
-                                    ATLAS_TEXEL_DIM * if self.use_r8_atlas { 1 } else { 4 },
-                                ),
-                                rows_per_image: Some(ATLAS_TEXEL_DIM),
+                                bytes_per_row: Some(BRICK_OCC_TEX_WIDTH * 16),
+                                rows_per_image: Some(4),
                             },
                         },
                         wgpu::Extent3d {
-                            width: ATLAS_TEXEL_DIM,
-                            height: ATLAS_TEXEL_DIM,
+                            width: BRICK_OCC_TEX_WIDTH,
+                            height: 4,
                             depth_or_array_layers: 1,
                         },
                     );
-                    true
+                    Some(z_clamped)
                 } else {
-                    false
+                    None
                 }
             } else {
-                false
+                None
             };
 
             #[cfg(feature = "debug_vis")]
@@ -6430,23 +6442,54 @@ mod gpu {
             }
 
             #[cfg(feature = "debug_vis")]
-            if do_slice_copy {
+            if let Some(z_clamped) = do_slice_copy {
                 self.debug.slice_in_flight.store(true, Ordering::Release);
                 let buf = Arc::clone(&self.debug.atlas_slice_readback_buf);
                 let in_flight = Arc::clone(&self.debug.slice_in_flight);
                 let slot = Arc::clone(&self.debug.slice_result);
                 let slice = buf.slice(..);
                 let buf_cb = Arc::clone(&buf);
-                let bpt: usize = if self.use_r8_atlas { 1 } else { 4 };
-                let slice_bytes = (ATLAS_TEXEL_DIM as usize) * (ATLAS_TEXEL_DIM as usize) * bpt;
+                let local_z = (z_clamped & 7) as usize;
+                let expected_bytes = (BRICK_OCC_TEX_WIDTH as usize) * 4 * 16; // 262,144 B = 4096 bricks * 64 B
                 slice.map_async(wgpu::MapMode::Read, move |res| {
                     if res.is_ok() {
                         if let Ok(mapped) = buf_cb.slice(..).get_mapped_range() {
-                            let valid = &mapped[..slice_bytes.min(mapped.len())];
-                            let signed: Vec<i8> =
-                                valid.chunks_exact(bpt).map(|px| px[0] as i8).collect();
-                            if let Ok(mut guard) = slot.lock() {
-                                *guard = Some(signed);
+                            if mapped.len() >= expected_bytes {
+                                let dim = ATLAS_TEXEL_DIM as usize;
+                                let mut signed = vec![127i8; dim * dim];
+                                for by in 0..64usize {
+                                    for bx in 0..64usize {
+                                        let brick_in_slice = (by << 6) | bx;
+                                        let b_off = brick_in_slice * 64;
+                                        let w0_off = b_off + (local_z * 2) * 4;
+                                        let w0 = u32::from_le_bytes([
+                                            mapped[w0_off],
+                                            mapped[w0_off + 1],
+                                            mapped[w0_off + 2],
+                                            mapped[w0_off + 3],
+                                        ]);
+                                        let w1 = u32::from_le_bytes([
+                                            mapped[w0_off + 4],
+                                            mapped[w0_off + 5],
+                                            mapped[w0_off + 6],
+                                            mapped[w0_off + 7],
+                                        ]);
+                                        for ly in 0..8usize {
+                                            let word = if ly < 4 { w0 } else { w1 };
+                                            let row_bits = (word >> ((ly & 3) * 8)) & 0xFF;
+                                            let py = by * 8 + ly;
+                                            let px_base = bx * 8;
+                                            for lx in 0..8usize {
+                                                if ((row_bits >> lx) & 1) != 0 {
+                                                    signed[py * dim + px_base + lx] = -127i8;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Ok(mut guard) = slot.lock() {
+                                    *guard = Some(signed);
+                                }
                             }
                         }
                         buf_cb.unmap();

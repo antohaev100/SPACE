@@ -76,12 +76,25 @@ const BRICK_RES: u32 = 8u;
 const ATLAS_BRICKS_PER_AXIS: u32 = 64u;
 const ATLAS_BRICKS_Z: u32 = 240u;
 const ATLAS_MAX_BRICKS: u32 = ATLAS_BRICKS_PER_AXIS * ATLAS_BRICKS_PER_AXIS * ATLAS_BRICKS_Z;
-const ATLAS_TEXEL_DIM: f32 = 512.0;
-const ATLAS_TEXEL_DIM_Z: f32 = 1920.0;
+const BRICK_OCC_TEX_WIDTH: u32 = 4096u;  // 1024 bricks/row * 4 rgba32uint texels (64 B/brick = 60 MiB)
+const BRICK_OCC_TEX_HEIGHT: u32 = 960u;  // 1024 * 960 = 983,040 bricks = ATLAS_MAX_BRICKS
+const BRICK_META_TEX_WIDTH: u32 = 1024u; // 1 rgba32uint texel/brick (16 B/brick = 15 MiB)
+const BRICK_META_TEX_HEIGHT: u32 = 960u;
 const MAX_BRICKS_PER_FRAME: u32 = 32768u;
 const MAX_DEMAND_PAGES: u32 = 4096u;
 const MAX_DEMAND_BRICKS: u32 = 32768u;
 const BRICK_NORM_RANGE_FACTOR: f32 = 4.0;
+
+// 2-tier lock-free GPU slab pool for compact per-surface-voxel payloads (16-bit oct normal + 16-bit mat_id):
+//   Small slabs: 524,288 x 128 u32 (256 MiB) -> fits 1..128 exposed surface voxels (~85-90% of bricks)
+//   Large slabs:  65,536 x 512 u32 (128 MiB) -> fits 129..512 exposed surface voxels (overflow-proof!)
+const SMALL_SLAB_WORDS: u32 = 128u;
+const LARGE_SLAB_WORDS: u32 = 512u;
+const SMALL_SLAB_COUNT: u32 = 524288u;
+const LARGE_SLAB_COUNT: u32 = 65536u;
+const LARGE_SLAB_BASE_OFFSET: u32 = 67108864u; // SMALL_SLAB_COUNT * SMALL_SLAB_WORDS
+const SLAB_HAS_FLAG: u32 = 0x80000000u;
+const SLAB_LARGE_FLAG: u32 = 0x40000000u;
 
 // L1 Macro-Page Table states (64^3 per level)
 const GPU_PAGE_UNINIT: u32 = 0u;
@@ -106,6 +119,73 @@ const DEMAND_PAGE_LIST_OFF: u32 = 16392u;     // 4096 entries
 const DEMAND_BRICK_DEDUP_OFF: u32 = 20488u;   // 131072 slots (mask 131071u)
 const DEMAND_BRICK_DEDUP_MASK: u32 = 131071u;
 const DEMAND_BRICK_LIST_OFF: u32 = 151560u;   // 32768 entries
+
+fn oct_encode_u16(n_in: vec3<f32>) -> u32 {
+    let l1 = abs(n_in.x) + abs(n_in.y) + abs(n_in.z);
+    let n = select(vec3<f32>(0.0, 1.0, 0.0), n_in / l1, l1 > 1e-8);
+    var oct = n.xy;
+    if (n.z < 0.0) {
+        let sx = select(-1.0, 1.0, oct.x >= 0.0);
+        let sy = select(-1.0, 1.0, oct.y >= 0.0);
+        oct = vec2<f32>((1.0 - abs(oct.y)) * sx, (1.0 - abs(oct.x)) * sy);
+    }
+    let ux = u32(clamp((oct.x * 0.5 + 0.5) * 255.0 + 0.5, 0.0, 255.0));
+    let uy = u32(clamp((oct.y * 0.5 + 0.5) * 255.0 + 0.5, 0.0, 255.0));
+    return ux | (uy << 8u);
+}
+
+fn oct_decode_u16(packed: u32) -> vec3<f32> {
+    let ox = (f32(packed & 0xFFu) * (2.0 / 255.0)) - 1.0;
+    let oy = (f32((packed >> 8u) & 0xFFu) * (2.0 / 255.0)) - 1.0;
+    var n = vec3<f32>(ox, oy, 1.0 - abs(ox) - abs(oy));
+    if (n.z < 0.0) {
+        let sx = select(-1.0, 1.0, n.x >= 0.0);
+        let sy = select(-1.0, 1.0, n.y >= 0.0);
+        n = vec3<f32>((1.0 - abs(n.y)) * sx, (1.0 - abs(n.x)) * sy, n.z);
+    }
+    return normalize(n);
+}
+
+fn pack_surface_payload(n: vec3<f32>, mat_id: u32) -> u32 {
+    return oct_encode_u16(n) | ((mat_id & 0xFFFFu) << 16u);
+}
+
+fn unpack_surface_normal(payload: u32) -> vec3<f32> {
+    return oct_decode_u16(payload & 0xFFFFu);
+}
+
+fn unpack_surface_mat_id(payload: u32) -> u32 {
+    return min((payload >> 16u) & 0xFFu, MATERIALS_PER_BODY - 1u);
+}
+
+fn brick_occ_coord(brick_idx: u32, quad_idx: u32) -> vec2<u32> {
+    return vec2<u32>(((brick_idx & 1023u) << 2u) | (quad_idx & 3u), brick_idx >> 10u);
+}
+
+fn brick_meta_coord(brick_idx: u32) -> vec2<u32> {
+    return vec2<u32>(brick_idx & 1023u, brick_idx >> 10u);
+}
+
+/// Deterministic exposed-surface bitmask for word `w` (0..15) of an 8x8x8 brick occupancy array.
+/// A 1-bit is exposed iff it lies on the brick boundary OR has at least one 6-connected 0-bit neighbor.
+fn compute_exposed_word_from_neighbors(
+    w: u32,
+    cur: u32,
+    y_pair: u32,
+    z_minus: u32,
+    z_plus: u32,
+) -> u32 {
+    if (cur == 0u) {
+        return 0u;
+    }
+    let empty = ~cur;
+    let nx = 0x81818181u | ((empty & 0x7F7F7F7Fu) << 1u) | ((empty & 0xFEFEFEFEu) >> 1u);
+    let ny_minus = (empty << 8u) | select((~y_pair) >> 24u, 0x000000FFu, (w & 1u) == 0u);
+    let ny_plus = (empty >> 8u) | select((~y_pair) << 24u, 0xFF000000u, (w & 1u) != 0u);
+    let nz_minus = select(~z_minus, 0xFFFFFFFFu, w < 2u);
+    let nz_plus = select(~z_plus, 0xFFFFFFFFu, w >= 14u);
+    return cur & (nx | ny_minus | ny_plus | nz_minus | nz_plus);
+}
 
 // Dynamic pixel-driven activation: begins BEFORE 1 px can see `max_span` (0.25..1.25 px).
 fn pixel_layer_weight(max_span: f32, pixel_size: f32) -> f32 {

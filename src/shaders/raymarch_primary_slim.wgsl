@@ -59,23 +59,26 @@ struct MarchSlimResult {
     deferred_analytic: bool,
     t: f32,
     cost: u32,
-    min_d: f32,
-    min_eps: f32,
-    min_t: f32,
-    min_brick_idx: u32,
-    min_level: u32,
-    min_local_frac: vec3<f32>,
     hit_brick_idx: u32,
     hit_level: u32,
-    hit_local_frac: vec3<f32>,
+    hit_voxel_idx: u32,
+};
+
+struct BrickDdaHit {
+    hit: bool,
+    started_inside: bool,
+    t_out: f32,
+    voxel_idx: u32,
+    steps: u32,
 };
 
 const CLIPMAP_LEVELS: u32 = 54u;
 const PAGE_SLOTS_PER_LEVEL: u32 = 262144u;
 const SUB_PAGE_SLOTS: u32 = 512u;
-const ATLAS_TEXEL_DIM: f32 = 512.0;
-const ATLAS_TEXEL_DIM_Z: f32 = 1920.0;
-const BRICK_NORM_RANGE_FACTOR: f32 = 4.0;
+const BRICK_OCC_TEX_WIDTH: u32 = 4096u;
+const BRICK_OCC_TEX_HEIGHT: u32 = 960u;
+const BRICK_META_TEX_WIDTH: u32 = 1024u;
+const BRICK_META_TEX_HEIGHT: u32 = 960u;
 const MAX_DEMAND_PAGES: u32 = 4096u;
 const MAX_DEMAND_BRICKS: u32 = 32768u;
 
@@ -111,8 +114,8 @@ const L2_WORDS_PER_SUB_RM: u32 = 64u;
 @group(0) @binding(3) var<uniform> moons: array<BodyGpu, 32>;
 @group(0) @binding(4) var<uniform> level_metas: array<LevelMeta, 54>;
 @group(0) @binding(5) var<storage, read> page_grids: array<u32>;
-@group(0) @binding(6) var brick_atlas: texture_3d<f32>;
-@group(0) @binding(7) var brick_sampler: sampler;
+@group(0) @binding(6) var brick_occ_tex: texture_2d<u32>;
+@group(0) @binding(7) var brick_meta_tex: texture_2d<u32>;
 @group(0) @binding(8) var prepass_tex: texture_2d<f32>;
 @group(0) @binding(10) var<storage, read> sub_pages: array<u32>;
 @group(0) @binding(11) var<storage, read> l1_rails: array<u32>;
@@ -172,15 +175,245 @@ fn ray_sphere_intersect(center: vec3<f32>, radius: f32, rd: vec3<f32>) -> vec2<f
     return vec2<f32>(-b - sq, -b + sq);
 }
 
-fn sample_brick_sdf(brick_idx: u32, local_frac: vec3<f32>, voxel_spacing: f32) -> f32 {
-    let bx = brick_idx & 63u;
-    let by = (brick_idx >> 6u) & 63u;
-    let bz = brick_idx >> 12u;
-    let origin_texel = vec3<f32>(f32(bx * 8u), f32(by * 8u), f32(bz * 8u));
-    let uvw = (origin_texel + 0.5 + clamp(local_frac, vec3<f32>(0.0), vec3<f32>(1.0)) * 7.0)
-        / vec3<f32>(ATLAS_TEXEL_DIM, ATLAS_TEXEL_DIM, ATLAS_TEXEL_DIM_Z);
-    let d_norm = textureSampleLevel(brick_atlas, brick_sampler, uvw, 0.0).r;
-    return d_norm * (BRICK_NORM_RANGE_FACTOR * voxel_spacing);
+fn brick_occ_coord(brick_idx: u32, q: u32) -> vec2<i32> {
+    return vec2<i32>(i32(((brick_idx & 1023u) << 2u) | q), i32(brick_idx >> 10u));
+}
+
+fn brick_meta_coord(brick_idx: u32) -> vec2<i32> {
+    return vec2<i32>(i32(brick_idx & 1023u), i32(brick_idx >> 10u));
+}
+
+/// 1-cell 3D Chebyshev dilation of a 4x4x4 occupancy bitmask (lo: mz=0,1; hi: mz=2,3) in 12 ALU ops.
+fn dilate_mip4(lo: u32, hi: u32) -> vec2<u32> {
+    let lx = lo | ((lo << 1u) & 0xEEEEEEEEu) | ((lo >> 1u) & 0x77777777u);
+    let hx = hi | ((hi << 1u) & 0xEEEEEEEEu) | ((hi >> 1u) & 0x77777777u);
+    let lxy = lx | ((lx << 4u) & 0xFFF0FFF0u) | ((lx >> 4u) & 0x0FFF0FFFu);
+    let hxy = hx | ((hx << 4u) & 0xFFF0FFF0u) | ((hx >> 4u) & 0x0FFF0FFFu);
+    let s0 = lxy & 0xFFFFu;
+    let s1 = lxy >> 16u;
+    let s2 = hxy & 0xFFFFu;
+    let s3 = hxy >> 16u;
+    let d0 = s0 | s1;
+    let d1 = s0 | s1 | s2;
+    let d2 = s1 | s2 | s3;
+    let d3 = s2 | s3;
+    return vec2<u32>(d0 | (d1 << 16u), d2 | (d3 << 16u));
+}
+
+/// 2-level hierarchical bitmask DDA through an 8x8x8 brick:
+/// Outer 4x4x4 coarse mip DDA (from brick_meta_tex) -> inner 2x2x2 occupancy DDA (from cached brick_occ_tex quad).
+fn march_brick_bitmask(
+    brick_idx: u32,
+    cell_min: vec3<f32>,
+    b_l: f32,
+    s_l: f32,
+    rd: vec3<f32>,
+    t_enter_brick: f32,
+    t_limit: f32,
+) -> BrickDdaHit {
+    let cell_pad = max(s_l * 0.05, 1e-4);
+    let meta = textureLoad(brick_meta_tex, brick_meta_coord(brick_idx), 0);
+    let mip_lo = meta.x;
+    let mip_hi = meta.y;
+
+    let inv_rd = vec3<f32>(
+        select(1e20, 1.0 / rd.x, abs(rd.x) > 1e-7),
+        select(1e20, 1.0 / rd.y, abs(rd.y) > 1e-7),
+        select(1e20, 1.0 / rd.z, abs(rd.z) > 1e-7),
+    );
+    let p0 = rd * t_enter_brick - cell_min;
+
+    if ((mip_lo | mip_hi) == 0u) {
+        let exit_x = select(1e20, (select(0.0, b_l, rd.x >= 0.0) - p0.x) * inv_rd.x, abs(rd.x) > 1e-7);
+        let exit_y = select(1e20, (select(0.0, b_l, rd.y >= 0.0) - p0.y) * inv_rd.y, abs(rd.y) > 1e-7);
+        let exit_z = select(1e20, (select(0.0, b_l, rd.z >= 0.0) - p0.z) * inv_rd.z, abs(rd.z) > 1e-7);
+        let t_exit = t_enter_brick + max(0.0, min(exit_x, min(exit_y, exit_z))) + cell_pad;
+        return BrickDdaHit(false, false, t_exit, 0u, 1u);
+    }
+
+    let inv_sl = 1.0 / s_l;
+    let inv_2sl = 0.5 * inv_sl;
+    let step_i = vec3<i32>(
+        select(-1, 1, rd.x >= 0.0),
+        select(-1, 1, rd.y >= 0.0),
+        select(-1, 1, rd.z >= 0.0),
+    );
+    let pos_step_i = vec3<i32>(
+        select(0, 1, rd.x >= 0.0),
+        select(0, 1, rd.y >= 0.0),
+        select(0, 1, rd.z >= 0.0),
+    );
+    let t_delta_v = abs(inv_rd) * s_l;
+    let t_delta_m = t_delta_v * 2.0;
+
+    var mc = vec3<i32>(clamp(floor(p0 * inv_2sl), vec3<f32>(0.0), vec3<f32>(3.0)));
+    let m_edge = vec3<f32>(mc + pos_step_i) * (2.0 * s_l);
+    var t_max_m = vec3<f32>(
+        select(1e20, t_enter_brick + max(0.0, (m_edge.x - p0.x) * inv_rd.x), abs(rd.x) > 1e-7),
+        select(1e20, t_enter_brick + max(0.0, (m_edge.y - p0.y) * inv_rd.y), abs(rd.y) > 1e-7),
+        select(1e20, t_enter_brick + max(0.0, (m_edge.z - p0.z) * inv_rd.z), abs(rd.z) > 1e-7),
+    );
+
+    var t_cur = t_enter_brick;
+    var cached_q: u32 = 4u;
+    var occ_q = vec4<u32>(0u);
+    var steps: u32 = 1u;
+
+    for (var ms: u32 = 0u; ms < 12u; ms = ms + 1u) {
+        let m_bit = ((u32(mc.z) & 1u) << 4u) | (u32(mc.y) << 2u) | u32(mc.x);
+        let m_word = select(mip_lo, mip_hi, mc.z >= 2);
+        if (((m_word >> m_bit) & 1u) != 0u) {
+            let q = u32(mc.z);
+            if (q != cached_q) {
+                cached_q = q;
+                occ_q = textureLoad(brick_occ_tex, brick_occ_coord(brick_idx, q), 0);
+                steps = steps + 1u;
+            }
+            let w_z0 = select(occ_q.x, occ_q.y, mc.y >= 2);
+            let w_z1 = select(occ_q.z, occ_q.w, mc.y >= 2);
+
+            var t_v = t_cur;
+            let mc_origin = cell_min + vec3<f32>(mc) * (2.0 * s_l);
+            let pv = rd * t_v - mc_origin;
+            var vc = vec3<i32>(clamp(floor(pv * inv_sl), vec3<f32>(0.0), vec3<f32>(1.0)));
+            let v_edge = vec3<f32>(vc + pos_step_i) * s_l;
+            var t_max_v = vec3<f32>(
+                select(1e20, t_v + max(0.0, (v_edge.x - pv.x) * inv_rd.x), abs(rd.x) > 1e-7),
+                select(1e20, t_v + max(0.0, (v_edge.y - pv.y) * inv_rd.y), abs(rd.y) > 1e-7),
+                select(1e20, t_v + max(0.0, (v_edge.z - pv.z) * inv_rd.z), abs(rd.z) > 1e-7),
+            );
+
+            for (var vs: u32 = 0u; vs < 4u; vs = vs + 1u) {
+                let vx = (u32(mc.x) << 1u) | u32(vc.x);
+                let vy = (u32(mc.y) << 1u) | u32(vc.y);
+                let vz = (u32(mc.z) << 1u) | u32(vc.z);
+                let v_bit = ((vy & 3u) << 3u) | vx;
+                let v_word = select(w_z0, w_z1, vc.z != 0);
+                if (((v_word >> v_bit) & 1u) != 0u) {
+                    if (t_v <= t_limit) {
+                        let voxel_idx = (vz << 6u) | (vy << 3u) | vx;
+                        let started_inside = (ms == 0u && vs == 0u);
+                        return BrickDdaHit(true, started_inside, t_v, voxel_idx, steps);
+                    }
+                    break;
+                }
+                if (t_max_v.x <= t_max_v.y && t_max_v.x <= t_max_v.z) {
+                    t_v = t_max_v.x;
+                    t_max_v.x = t_max_v.x + t_delta_v.x;
+                    vc.x = vc.x + step_i.x;
+                    if (vc.x < 0 || vc.x > 1 || t_v > t_limit) { break; }
+                } else if (t_max_v.y <= t_max_v.z) {
+                    t_v = t_max_v.y;
+                    t_max_v.y = t_max_v.y + t_delta_v.y;
+                    vc.y = vc.y + step_i.y;
+                    if (vc.y < 0 || vc.y > 1 || t_v > t_limit) { break; }
+                } else {
+                    t_v = t_max_v.z;
+                    t_max_v.z = t_max_v.z + t_delta_v.z;
+                    vc.z = vc.z + step_i.z;
+                    if (vc.z < 0 || vc.z > 1 || t_v > t_limit) { break; }
+                }
+            }
+        }
+
+        if (t_max_m.x <= t_max_m.y && t_max_m.x <= t_max_m.z) {
+            t_cur = t_max_m.x;
+            t_max_m.x = t_max_m.x + t_delta_m.x;
+            mc.x = mc.x + step_i.x;
+            if (mc.x < 0 || mc.x > 3) { break; }
+        } else if (t_max_m.y <= t_max_m.z) {
+            t_cur = t_max_m.y;
+            t_max_m.y = t_max_m.y + t_delta_m.y;
+            mc.y = mc.y + step_i.y;
+            if (mc.y < 0 || mc.y > 3) { break; }
+        } else {
+            t_cur = t_max_m.z;
+            t_max_m.z = t_max_m.z + t_delta_m.z;
+            mc.z = mc.z + step_i.z;
+            if (mc.z < 0 || mc.z > 3) { break; }
+        }
+        if (t_cur > t_limit) {
+            break;
+        }
+    }
+
+    return BrickDdaHit(false, false, max(t_cur, t_enter_brick) + cell_pad, 0u, steps);
+}
+
+/// Prepass-only dilated 4x4x4 coarse mip DDA (reads ONLY brick_meta_tex, zero brick_occ_tex touches).
+fn march_brick_prepass_mip(
+    brick_idx: u32,
+    cell_min: vec3<f32>,
+    b_l: f32,
+    s_l: f32,
+    rd: vec3<f32>,
+    t_enter_brick: f32,
+    t_limit: f32,
+) -> vec2<f32> {
+    let cell_pad = max(s_l * 0.05, 1e-4);
+    let meta = textureLoad(brick_meta_tex, brick_meta_coord(brick_idx), 0);
+    let inv_rd = vec3<f32>(
+        select(1e20, 1.0 / rd.x, abs(rd.x) > 1e-7),
+        select(1e20, 1.0 / rd.y, abs(rd.y) > 1e-7),
+        select(1e20, 1.0 / rd.z, abs(rd.z) > 1e-7),
+    );
+    let p0 = rd * t_enter_brick - cell_min;
+    if ((meta.x | meta.y) == 0u) {
+        let exit_x = select(1e20, (select(0.0, b_l, rd.x >= 0.0) - p0.x) * inv_rd.x, abs(rd.x) > 1e-7);
+        let exit_y = select(1e20, (select(0.0, b_l, rd.y >= 0.0) - p0.y) * inv_rd.y, abs(rd.y) > 1e-7);
+        let exit_z = select(1e20, (select(0.0, b_l, rd.z >= 0.0) - p0.z) * inv_rd.z, abs(rd.z) > 1e-7);
+        return vec2<f32>(0.0, t_enter_brick + max(0.0, min(exit_x, min(exit_y, exit_z))) + cell_pad);
+    }
+
+    let dm = dilate_mip4(meta.x, meta.y);
+    let inv_2sl = 0.5 / s_l;
+    let step_i = vec3<i32>(
+        select(-1, 1, rd.x >= 0.0),
+        select(-1, 1, rd.y >= 0.0),
+        select(-1, 1, rd.z >= 0.0),
+    );
+    let pos_step_i = vec3<i32>(
+        select(0, 1, rd.x >= 0.0),
+        select(0, 1, rd.y >= 0.0),
+        select(0, 1, rd.z >= 0.0),
+    );
+    let t_delta_m = abs(inv_rd) * (2.0 * s_l);
+    var mc = vec3<i32>(clamp(floor(p0 * inv_2sl), vec3<f32>(0.0), vec3<f32>(3.0)));
+    let m_edge = vec3<f32>(mc + pos_step_i) * (2.0 * s_l);
+    var t_max_m = vec3<f32>(
+        select(1e20, t_enter_brick + max(0.0, (m_edge.x - p0.x) * inv_rd.x), abs(rd.x) > 1e-7),
+        select(1e20, t_enter_brick + max(0.0, (m_edge.y - p0.y) * inv_rd.y), abs(rd.y) > 1e-7),
+        select(1e20, t_enter_brick + max(0.0, (m_edge.z - p0.z) * inv_rd.z), abs(rd.z) > 1e-7),
+    );
+    var t_cur = t_enter_brick;
+
+    for (var ms: u32 = 0u; ms < 12u; ms = ms + 1u) {
+        let m_bit = ((u32(mc.z) & 1u) << 4u) | (u32(mc.y) << 2u) | u32(mc.x);
+        let m_word = select(dm.x, dm.y, mc.z >= 2);
+        if (((m_word >> m_bit) & 1u) != 0u) {
+            return vec2<f32>(1.0, t_cur);
+        }
+        if (t_max_m.x <= t_max_m.y && t_max_m.x <= t_max_m.z) {
+            t_cur = t_max_m.x;
+            t_max_m.x = t_max_m.x + t_delta_m.x;
+            mc.x = mc.x + step_i.x;
+            if (mc.x < 0 || mc.x > 3) { break; }
+        } else if (t_max_m.y <= t_max_m.z) {
+            t_cur = t_max_m.y;
+            t_max_m.y = t_max_m.y + t_delta_m.y;
+            mc.y = mc.y + step_i.y;
+            if (mc.y < 0 || mc.y > 3) { break; }
+        } else {
+            t_cur = t_max_m.z;
+            t_max_m.z = t_max_m.z + t_delta_m.z;
+            mc.z = mc.z + step_i.z;
+            if (mc.z < 0 || mc.z > 3) { break; }
+        }
+        if (t_cur > t_limit) {
+            break;
+        }
+    }
+    return vec2<f32>(0.0, max(t_cur, t_enter_brick) + cell_pad);
 }
 
 fn emit_page_demand(level: u32, tp: vec3<u32>) {
@@ -485,7 +718,7 @@ fn pack_gbuf_hit(
     t_hit: f32,
     hit_brick_idx: u32,
     hit_level: u32,
-    hit_local_frac: vec3<f32>,
+    hit_voxel_idx: u32,
     target_kind: u32,
     target_idx: u32,
     nearest_star_t: f32,
@@ -503,11 +736,12 @@ fn pack_gbuf_hit(
         let hit_meta = ((target_kind & 0xFFu) << 24u)
             | ((target_idx & 0xFFu) << 16u)
             | (hit_level & 0xFFu);
+        let voxel_word = select(0u, 0x80000000u | (hit_voxel_idx & 511u), hit_brick_idx != 0xFFFFFFFFu);
         return vec4<u32>(
             bitcast<u32>(t_hit),
             hit_brick_idx,
             hit_meta,
-            pack_local_frac(hit_local_frac),
+            voxel_word,
         );
     }
     return vec4<u32>(0u, 0xFFFFFFFFu, 0u, 0u);
@@ -568,12 +802,6 @@ fn march_clipmap_slim(
     hard_cost_cap: u32,
     allow_defer_clipmap: bool,
     allow_defer_analytic: bool,
-    min_d_init: f32,
-    min_eps_init: f32,
-    min_t_init: f32,
-    min_brick_init: u32,
-    min_level_init: u32,
-    min_lfrac_init: vec3<f32>,
     record_stats: bool,
 ) -> MarchSlimResult {
     var t = t_init;
@@ -583,20 +811,12 @@ fn march_clipmap_slim(
     var hit_surface = false;
     var deferred_clipmap = false;
     var deferred_analytic = false;
-    var timed_out = false;
     var demands_emitted: u32 = 0u;
 
     var t_hit: f32 = 1e30;
     var hit_brick_idx: u32 = 0xFFFFFFFFu;
     var hit_level: u32 = CLIPMAP_LEVELS;
-    var hit_local_frac = vec3<f32>(0.5);
-
-    var min_d = min_d_init;
-    var min_eps = min_eps_init;
-    var min_t = min_t_init;
-    var min_brick_idx = min_brick_init;
-    var min_level = min_level_init;
-    var min_local_frac = min_lfrac_init;
+    var hit_voxel_idx: u32 = 0u;
 
     var c_outer: u32 = 0u;
     var c_fallbacks: u32 = 0u;
@@ -619,8 +839,6 @@ fn march_clipmap_slim(
             c_cap_exits = c_cap_exits + 1u;
             if (allow_defer_clipmap && cost < hard_cost_cap) {
                 deferred_clipmap = true;
-            } else {
-                timed_out = true;
             }
             break;
         }
@@ -786,87 +1004,29 @@ fn march_clipmap_slim(
                             c_brick_cells = c_brick_cells + 1u;
                             let brick_idx = cell_val - GPU_CELL_BRICK_OFFSET;
                             let cell_min = page_min + vec3<f32>(cell_c) * b_l;
-                            var t_b = t_sp;
-                            var prev_d_b: f32 = 0.0;
-                            var prev_step_b: f32 = 0.0;
-                            var omega: f32 = 1.35;
-                            for (var bs: u32 = 0u; bs < 10u; bs = bs + 1u) {
-                                let local_frac = (rd * t_b - cell_min) * inv_bl;
-                                if (any(local_frac < vec3<f32>(0.0)) || any(local_frac >= vec3<f32>(1.0))) {
-                                    break;
-                                }
-                                cost = cost + 2u;
-                                c_brick_samples = c_brick_samples + 1u;
-                                let d = sample_brick_sdf(brick_idx, local_frac, s_l);
-                                if (iter == 0u && sp_step == 0u && bs == 0u && can_pre_restart && t_pre_cur > t_enter && d < 0.0) {
+                            let dda_hit = march_brick_bitmask(brick_idx, cell_min, b_l, s_l, rd, t_sp, t_limit);
+                            cost = cost + dda_hit.steps * 2u;
+                            c_brick_samples = c_brick_samples + dda_hit.steps;
+                            if (dda_hit.hit) {
+                                if (iter == 0u && sp_step == 0u && dda_hit.started_inside && can_pre_restart && t_pre_cur > t_enter) {
                                     t_pre_cur = t_enter;
-                                    t_b = t_enter;
+                                    t_sp = t_enter;
                                     c_pre_restart = c_pre_restart + 1u;
                                     sp_restarted = true;
+                                    sp_advanced = true;
                                     break;
                                 }
-                                if (prev_step_b > 0.0 && (d + prev_d_b) < prev_step_b) {
-                                    t_b = t_b - (prev_step_b - prev_d_b);
-                                    prev_step_b = 0.0;
-                                    omega = 0.92;
-                                    continue;
-                                }
-                                let eps_b = max(0.0005, max(0.001, t_b * pixel_angle * 0.875) * 0.55);
-                                let brick_eps = max(eps_b, s_l * 0.14);
-                                if (d < brick_eps) {
-                                    var th_b = max(0.0, t_b + min(d, 0.0) * 0.90);
-                                    if (d < -brick_eps * 1.5) {
-                                        let lf2 = (rd * th_b - cell_min) * inv_bl;
-                                        if (all(lf2 >= vec3<f32>(0.0)) && all(lf2 < vec3<f32>(1.0))) {
-                                            c_brick_samples = c_brick_samples + 1u;
-                                            let d2 = sample_brick_sdf(brick_idx, lf2, s_l);
-                                            th_b = max(0.0, th_b + d2 * 0.85);
-                                        }
-                                    }
-                                    hit_surface = true;
-                                    t_hit = th_b;
-                                    hit_brick_idx = brick_idx;
-                                    hit_level = k;
-                                    hit_local_frac = clamp((rd * th_b - cell_min) * inv_bl, vec3<f32>(0.0), vec3<f32>(1.0));
-                                    break;
-                                }
-                                if (d < min_d) {
-                                    min_d = d;
-                                    min_eps = brick_eps;
-                                    min_t = t_b;
-                                    min_brick_idx = brick_idx;
-                                    min_level = k;
-                                    min_local_frac = clamp(local_frac, vec3<f32>(0.0), vec3<f32>(1.0));
-                                }
-                                let max_cell_step = fast_cell_exit(local_frac * b_l, b_l, rail_info) + cell_pad;
-                                let cur_omega = select(min(omega, 1.18), omega, d > s_l * 0.65);
-                                let step_d = max(d * cur_omega, brick_eps * 0.72);
-                                if (step_d >= max_cell_step) {
-                                    let safe_step = max(d * 0.96, brick_eps * 0.72);
-                                    if (safe_step >= max_cell_step) {
-                                        t_b = t_b + max_cell_step;
-                                        break;
-                                    }
-                                    t_b = t_b + safe_step;
-                                    prev_step_b = 0.0;
-                                    prev_d_b = d;
-                                    if (t_b > t_limit || cost >= step_cost_cap) {
-                                        break;
-                                    }
-                                    continue;
-                                }
-                                t_b = t_b + step_d;
-                                prev_step_b = step_d;
-                                prev_d_b = d;
-                                if (t_b > t_limit || cost >= step_cost_cap) {
-                                    break;
-                                }
-                            }
-                            t_sp = t_b;
-                            sp_advanced = true;
-                            if (hit_surface || sp_restarted) {
+                                hit_surface = true;
+                                t_hit = dda_hit.t_out;
+                                hit_brick_idx = brick_idx;
+                                hit_level = k;
+                                hit_voxel_idx = dda_hit.voxel_idx;
+                                t_sp = dda_hit.t_out;
+                                sp_advanced = true;
                                 break;
                             }
+                            t_sp = dda_hit.t_out;
+                            sp_advanced = true;
                         } else {
                             break;
                         }
@@ -895,35 +1055,26 @@ fn march_clipmap_slim(
             if (in_any_clipmap) {
                 if (saw_solid) {
                     hit_surface = true;
-                    let use_min = (min_d < min_eps * 1.5);
-                    t_hit = select(t, min_t, use_min);
-                    hit_brick_idx = select(0xFFFFFFFFu, min_brick_idx, use_min);
-                    hit_level = select(solid_level, min_level, use_min);
-                    hit_local_frac = select(vec3<f32>(0.5), min_local_frac, use_min);
+                    t_hit = t;
+                    hit_brick_idx = 0xFFFFFFFFu;
+                    hit_level = solid_level;
+                    hit_voxel_idx = 0u;
                     break;
                 }
                 cost = cost + 4u;
                 t = t + max(target_voxel * 12.0, 0.25);
             } else {
-                // Outside all active clipmaps (orbital / distant moon): hand off cleanly to analytic fallback!
+                // Outside all active clipmaps (orbital / distant moon):
+                // Pass 1 NEVER triggers analytic fallback directly; defer to Pass 2 first.
                 c_analytic = c_analytic + 1u;
                 if (allow_defer_analytic) {
                     deferred_analytic = true;
+                } else if (allow_defer_clipmap) {
+                    deferred_clipmap = true;
                 }
                 break;
             }
         }
-        if (iter == 299u && t <= t_limit) {
-            timed_out = true;
-        }
-    }
-
-    if (!hit_surface && !deferred_clipmap && !deferred_analytic && timed_out && t <= t_limit && min_d < min_eps * 1.15) {
-        hit_surface = true;
-        t_hit = min_t;
-        hit_brick_idx = min_brick_idx;
-        hit_level = min_level;
-        hit_local_frac = min_local_frac;
     }
 
     if (record_stats) {
@@ -948,15 +1099,9 @@ fn march_clipmap_slim(
         deferred_analytic,
         select(t, t_hit, hit_surface),
         cost,
-        min_d,
-        min_eps,
-        min_t,
-        min_brick_idx,
-        min_level,
-        min_local_frac,
         hit_brick_idx,
         hit_level,
-        hit_local_frac,
+        hit_voxel_idx,
     );
 }
 
@@ -1032,7 +1177,7 @@ fn cs_raymarch_primary_slim(@builtin(global_invocation_id) gid: vec3<u32>) {
             1e30,
             0xFFFFFFFFu,
             CLIPMAP_LEVELS,
-            vec3<f32>(0.5),
+            0u,
             0u,
             0u,
             nearest_star_t,
@@ -1056,7 +1201,7 @@ fn cs_raymarch_primary_slim(@builtin(global_invocation_id) gid: vec3<u32>) {
     var t_hit: f32 = 1e30;
     var hit_brick_idx: u32 = 0xFFFFFFFFu;
     var hit_level: u32 = CLIPMAP_LEVELS;
-    var hit_local_frac = vec3<f32>(0.5);
+    var hit_voxel_idx: u32 = 0u;
     var target_kind: u32 = 0u;
     var target_idx: u32 = 0u;
 
@@ -1083,6 +1228,8 @@ fn cs_raymarch_primary_slim(@builtin(global_invocation_id) gid: vec3<u32>) {
             continue;
         }
 
+        // Pass 1: ZERO analytic SDF fallback (allow_defer_analytic = false).
+        // Any grazing or out-of-clipmap ray defers to Pass 2 (tail_state[0]).
         let res = march_clipmap_slim(
             rd,
             rail_info,
@@ -1098,17 +1245,11 @@ fn cs_raymarch_primary_slim(@builtin(global_invocation_id) gid: vec3<u32>) {
             fast_cap,
             cost_cap,
             allow_defer_clipmap,
-            allow_tail,
-            1e30,
-            1.0,
-            t_enter,
-            0xFFFFFFFFu,
-            CLIPMAP_LEVELS,
-            vec3<f32>(0.5),
+            false,
             count_stats,
         );
 
-        if (res.deferred_clipmap || res.deferred_analytic) {
+        if (res.deferred_clipmap) {
             let payload = pack_tail_state(
                 gid.xy,
                 skip_mask_planets,
@@ -1117,38 +1258,21 @@ fn cs_raymarch_primary_slim(@builtin(global_invocation_id) gid: vec3<u32>) {
                 best_idx,
                 attempt,
                 res.cost,
-                res.min_level,
+                CLIPMAP_LEVELS,
                 hit_star_idx,
                 res.t,
                 t_limit,
                 nearest_star_t,
-                res.min_d,
-                res.min_t,
-                res.min_eps,
-                res.min_brick_idx,
-                res.min_local_frac,
+                1e30,
+                t_enter,
+                1.0,
+                0xFFFFFFFFu,
+                vec3<f32>(0.5),
             );
-            if (res.deferred_analytic) {
-                let slot = atomicAdd(&tail_state[1], 1u);
-                if (slot < max_tail) {
-                    tail_queue[max_tail - 1u - slot] = payload;
-                    return;
-                }
-            } else {
-                let slot = atomicAdd(&tail_state[0], 1u);
-                if (slot < max_tail) {
-                    tail_queue[slot] = payload;
-                    return;
-                }
-            }
-            if (res.min_d < res.min_eps * 1.15) {
-                hit_surface = true;
-                t_hit = res.min_t;
-                hit_brick_idx = res.min_brick_idx;
-                hit_level = res.min_level;
-                hit_local_frac = res.min_local_frac;
-                target_kind = best_kind;
-                target_idx = best_idx;
+            let slot = atomicAdd(&tail_state[0], 1u);
+            if (slot < max_tail) {
+                tail_queue[slot] = payload;
+                return;
             }
             break;
         }
@@ -1158,7 +1282,7 @@ fn cs_raymarch_primary_slim(@builtin(global_invocation_id) gid: vec3<u32>) {
             t_hit = res.t;
             hit_brick_idx = res.hit_brick_idx;
             hit_level = res.hit_level;
-            hit_local_frac = res.hit_local_frac;
+            hit_voxel_idx = res.hit_voxel_idx;
             target_kind = best_kind;
             target_idx = best_idx;
             break;
@@ -1170,7 +1294,7 @@ fn cs_raymarch_primary_slim(@builtin(global_invocation_id) gid: vec3<u32>) {
         t_hit,
         hit_brick_idx,
         hit_level,
-        hit_local_frac,
+        hit_voxel_idx,
         target_kind,
         target_idx,
         nearest_star_t,
@@ -1230,7 +1354,7 @@ fn cs_raymarch_tail_slim(@builtin(global_invocation_id) gid: vec3<u32>) {
     var t_hit: f32 = 1e30;
     var hit_brick_idx: u32 = 0xFFFFFFFFu;
     var hit_level: u32 = CLIPMAP_LEVELS;
-    var hit_local_frac = vec3<f32>(0.5);
+    var hit_voxel_idx: u32 = 0u;
     var target_kind: u32 = 0u;
     var target_idx: u32 = 0u;
 
@@ -1250,12 +1374,6 @@ fn cs_raymarch_tail_slim(@builtin(global_invocation_id) gid: vec3<u32>) {
         cost_cap,
         false,
         true,
-        st.t_state.w,
-        bitcast<f32>(st.min_hit.y),
-        bitcast<f32>(st.min_hit.x),
-        st.min_hit.z,
-        saved_min_level,
-        unpack_local_frac(st.min_hit.w),
         false,
     );
 
@@ -1270,16 +1388,16 @@ fn cs_raymarch_tail_slim(@builtin(global_invocation_id) gid: vec3<u32>) {
                 cur_idx,
                 attempt_start,
                 res0.cost,
-                res0.min_level,
+                CLIPMAP_LEVELS,
                 hit_star_idx,
                 res0.t,
                 st.t_state.y,
                 nearest_star_t,
-                res0.min_d,
-                res0.min_t,
-                res0.min_eps,
-                res0.min_brick_idx,
-                res0.min_local_frac,
+                1e30,
+                st.t_state.x,
+                1.0,
+                0xFFFFFFFFu,
+                vec3<f32>(0.5),
             );
             return;
         }
@@ -1290,7 +1408,7 @@ fn cs_raymarch_tail_slim(@builtin(global_invocation_id) gid: vec3<u32>) {
         t_hit = res0.t;
         hit_brick_idx = res0.hit_brick_idx;
         hit_level = res0.hit_level;
-        hit_local_frac = res0.hit_local_frac;
+        hit_voxel_idx = res0.hit_voxel_idx;
         target_kind = cur_kind;
         target_idx = cur_idx;
     } else {
@@ -1327,12 +1445,6 @@ fn cs_raymarch_tail_slim(@builtin(global_invocation_id) gid: vec3<u32>) {
                 cost_cap,
                 false,
                 true,
-                1e30,
-                1.0,
-                t_enter,
-                0xFFFFFFFFu,
-                CLIPMAP_LEVELS,
-                vec3<f32>(0.5),
                 false,
             );
             if (res_next.deferred_analytic) {
@@ -1346,16 +1458,16 @@ fn cs_raymarch_tail_slim(@builtin(global_invocation_id) gid: vec3<u32>) {
                         best_idx,
                         attempt,
                         res_next.cost,
-                        res_next.min_level,
+                        CLIPMAP_LEVELS,
                         hit_star_idx,
                         res_next.t,
                         t_limit,
                         nearest_star_t,
-                        res_next.min_d,
-                        res_next.min_t,
-                        res_next.min_eps,
-                        res_next.min_brick_idx,
-                        res_next.min_local_frac,
+                        1e30,
+                        t_enter,
+                        1.0,
+                        0xFFFFFFFFu,
+                        vec3<f32>(0.5),
                     );
                     return;
                 }
@@ -1365,7 +1477,7 @@ fn cs_raymarch_tail_slim(@builtin(global_invocation_id) gid: vec3<u32>) {
                 t_hit = res_next.t;
                 hit_brick_idx = res_next.hit_brick_idx;
                 hit_level = res_next.hit_level;
-                hit_local_frac = res_next.hit_local_frac;
+                hit_voxel_idx = res_next.hit_voxel_idx;
                 target_kind = best_kind;
                 target_idx = best_idx;
                 break;
@@ -1378,7 +1490,7 @@ fn cs_raymarch_tail_slim(@builtin(global_invocation_id) gid: vec3<u32>) {
         t_hit,
         hit_brick_idx,
         hit_level,
-        hit_local_frac,
+        hit_voxel_idx,
         target_kind,
         target_idx,
         nearest_star_t,
@@ -1647,45 +1759,22 @@ fn fs_prepass_slim(in: VsOut) -> @location(0) f32 {
                             } else if (cell_val >= GPU_CELL_BRICK_OFFSET && cell_val < GPU_CELL_UNBAKED_FLAG) {
                                 let brick_idx = cell_val - GPU_CELL_BRICK_OFFSET;
                                 let cell_min = page_min + vec3<f32>(cell_c) * b_l;
-                                var t_b = t_sp;
-                                for (var bs: u32 = 0u; bs < 8u; bs = bs + 1u) {
-                                    let local_frac = (rd * t_b - cell_min) * inv_bl;
-                                    if (any(local_frac < vec3<f32>(0.0)) || any(local_frac >= vec3<f32>(1.0))) {
-                                        break;
-                                    }
-                                    cost = cost + 2u;
-                                    let d = sample_brick_sdf(brick_idx, local_frac, s_l);
-                                    let rc = t_b * cone_slope;
-                                    let stop_thresh = min(rc * 1.15 + s_l * 0.35, s_l * 2.8);
-                                    if (d < s_l * 3.4 && d <= stop_thresh) {
-                                        best_safe_t = min(
-                                            best_safe_t,
-                                            max(0.0, t_b - max(-d, 0.0) * 1.25 - max(rc * 1.45, s_l * 1.6)),
-                                        );
-                                        body_hit = true;
-                                        break;
-                                    }
-                                    t_sp_prev = t_b;
-                                    let max_cell_step = fast_cell_exit(local_frac * b_l, b_l, rail_info) + cell_pad;
-                                    let raw_step = select(
-                                        max((d - rc * 0.75) * 0.85, max(s_l * 0.35, rc * 0.25)),
-                                        d * 0.92,
-                                        d >= s_l * 3.4,
+                                cost = cost + 2u;
+                                let mip_res = march_brick_prepass_mip(brick_idx, cell_min, b_l, s_l, rd, t_sp, t_limit);
+                                if (mip_res.x > 0.5) {
+                                    let rc = mip_res.y * cone_slope;
+                                    best_safe_t = min(
+                                        best_safe_t,
+                                        max(0.0, mip_res.y - max(rc * 1.45, s_l * 2.0)),
                                     );
-                                    if (raw_step >= max_cell_step) {
-                                        t_b = t_b + max_cell_step;
-                                        break;
-                                    }
-                                    t_b = t_b + raw_step;
-                                    if (t_b > t_limit || cost >= 420u) {
-                                        break;
-                                    }
-                                }
-                                t_sp = t_b;
-                                sp_advanced = true;
-                                if (body_hit) {
+                                    body_hit = true;
+                                    t_sp = mip_res.y;
+                                    sp_advanced = true;
                                     break;
                                 }
+                                t_sp_prev = t_sp;
+                                t_sp = mip_res.y;
+                                sp_advanced = true;
                             } else {
                                 break;
                             }
