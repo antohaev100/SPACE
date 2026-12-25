@@ -2268,7 +2268,15 @@ fn march_body_segment(
                                 sp_restarted = true;
                                 break;
                             }
-                            if (!sp_advanced && !saw_solid) {
+                            if (sp_advanced) {
+                                hit_surface = true;
+                                t_hit = t_sp;
+                                hit_brick_idx = 0xFFFFFFFFu;
+                                hit_level = k;
+                                hit_voxel_idx = 0u;
+                                break;
+                            }
+                            if (!saw_solid) {
                                 saw_solid = true;
                                 solid_level = k;
                             }

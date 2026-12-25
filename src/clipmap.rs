@@ -20,8 +20,8 @@ pub const FRUSTUM_SHIFT_PAGES: f64 = 14.0; // +14 pages forward -> 46 pages (2,9
 // Bitmask occupancy + 4x4x4 mip textures (core-WebGPU Rgba32Uint 2D textures):
 //   brick_occ_tex:   4096 x 960 Rgba32Uint = 60.0 MiB (64 B / brick = 512 occupancy bits)
 //   brick_meta_tex:  1024 x 960 Rgba32Uint = 15.0 MiB (64-bit 4x4x4 mip + surface_offset + slab_meta)
-//   surface_payload: 384.0 MiB 2-tier slab pool (524,288 x 128 u32 small + 65,536 x 512 u32 large)
-//   slab_free_stack: 2.25 MiB lock-free free slab stack
+//   surface_payload: 448.0 MiB 2-tier slab pool (327,680 x 256 u32 small + 65,536 x 512 u32 large)
+//   slab_free_stack: 1.50 MiB lock-free free slab stack
 pub const ATLAS_BRICKS_PER_AXIS: u32 = 64;
 pub const ATLAS_BRICKS_Z: u32 = 240;
 pub const ATLAS_TEXEL_DIM: u32 = ATLAS_BRICKS_PER_AXIS * BRICK_RES; // 512 (kept for debug UI slice dims)
@@ -34,14 +34,14 @@ pub const BRICK_OCC_TEX_HEIGHT: u32 = 960; // 983,040 / 1024
 pub const BRICK_META_TEX_WIDTH: u32 = 1024; // 1024 bricks/row * 1 Rgba32Uint texel/brick
 pub const BRICK_META_TEX_HEIGHT: u32 = 960;
 
-pub const SMALL_SLAB_WORDS: u32 = 128; // 512 B/slab (covers <= 128 exposed surface voxels)
-pub const LARGE_SLAB_WORDS: u32 = 512; // 2048 B/slab (covers 129..512 exposed surface voxels)
-pub const SMALL_SLAB_COUNT: u32 = 524_288; // 256 MiB
+pub const SMALL_SLAB_WORDS: u32 = 256; // 1024 B/slab (covers <= 256 exposed surface voxels, ~98%+ of bricks)
+pub const LARGE_SLAB_WORDS: u32 = 512; // 2048 B/slab (covers 257..512 exposed surface voxels)
+pub const SMALL_SLAB_COUNT: u32 = 327_680; // 320 MiB
 pub const LARGE_SLAB_COUNT: u32 = 65_536; // 128 MiB
 pub const SURFACE_PAYLOAD_WORDS: u64 =
     (SMALL_SLAB_COUNT as u64) * (SMALL_SLAB_WORDS as u64)
-        + (LARGE_SLAB_COUNT as u64) * (LARGE_SLAB_WORDS as u64); // 100,663,296 u32 = 384 MiB
-pub const SLAB_FREE_STACK_WORDS: u64 = (SMALL_SLAB_COUNT as u64) + (LARGE_SLAB_COUNT as u64); // 589,824 u32 = 2.25 MiB
+        + (LARGE_SLAB_COUNT as u64) * (LARGE_SLAB_WORDS as u64); // 117,440,512 u32 = 448 MiB
+pub const SLAB_FREE_STACK_WORDS: u64 = (SMALL_SLAB_COUNT as u64) + (LARGE_SLAB_COUNT as u64); // 393,216 u32 = 1.50 MiB
 
 // L1 Macro Page Table states (0 = UNINIT so clear_buffer resets instantly)
 pub const GPU_PAGE_UNINIT: u32 = 0;

@@ -86,13 +86,13 @@ const MAX_DEMAND_BRICKS: u32 = 32768u;
 const BRICK_NORM_RANGE_FACTOR: f32 = 4.0;
 
 // 2-tier lock-free GPU slab pool for compact per-surface-voxel payloads (16-bit oct normal + 16-bit mat_id):
-//   Small slabs: 524,288 x 128 u32 (256 MiB) -> fits 1..128 exposed surface voxels (~85-90% of bricks)
-//   Large slabs:  65,536 x 512 u32 (128 MiB) -> fits 129..512 exposed surface voxels (overflow-proof!)
-const SMALL_SLAB_WORDS: u32 = 128u;
+//   Small slabs: 327,680 x 256 u32 (320 MiB) -> fits 1..256 exposed surface voxels (~98%+ of bricks)
+//   Large slabs:  65,536 x 512 u32 (128 MiB) -> fits 257..512 exposed surface voxels (overflow-proof!)
+const SMALL_SLAB_WORDS: u32 = 256u;
 const LARGE_SLAB_WORDS: u32 = 512u;
-const SMALL_SLAB_COUNT: u32 = 524288u;
+const SMALL_SLAB_COUNT: u32 = 327680u;
 const LARGE_SLAB_COUNT: u32 = 65536u;
-const LARGE_SLAB_BASE_OFFSET: u32 = 67108864u; // SMALL_SLAB_COUNT * SMALL_SLAB_WORDS
+const LARGE_SLAB_BASE_OFFSET: u32 = 83886080u; // SMALL_SLAB_COUNT * SMALL_SLAB_WORDS
 const SLAB_HAS_FLAG: u32 = 0x80000000u;
 const SLAB_LARGE_FLAG: u32 = 0x40000000u;
 
