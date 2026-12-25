@@ -59,6 +59,7 @@ struct NormalDebugResult {
     normal: vec3<f32>,
     brick_samples: u32,
     analytic_sdf_evals: u32,
+    mat_id: u32,
 };
 
 @group(0) @binding(0) var<uniform> frame: FrameUniforms;
@@ -618,7 +619,7 @@ fn estimate_normal_dbg(
     if (hit_brick_idx < ATLAS_MAX_BRICKS && hit_level < CLIPMAP_LEVELS) {
         let fb_n = safe_normalize_or_dbg(radial_fb, vec3<f32>(0.0, 1.0, 0.0));
         let surf = fetch_baked_surface_payload_dbg(hit_brick_idx, hit_voxel_idx, fb_n);
-        return NormalDebugResult(safe_normalize_or_dbg(surf.normal, fb_n), 1u, 0u);
+        return NormalDebugResult(safe_normalize_or_dbg(surf.normal, fb_n), 1u, 0u, surf.mat_id);
     }
 
     let k1 = vec3<f32>(1.0, -1.0, -1.0);
@@ -634,6 +635,7 @@ fn estimate_normal_dbg(
         safe_normalize_or_dbg(k1 * d1 + k2 * d2 + k3 * d3 + k4 * d4, radial_fb),
         0u,
         4u,
+        0xFFFFFFFFu,
     );
 }
 
@@ -1570,9 +1572,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         normal_analytic_sdf_evals = normal_result.analytic_sdf_evals;
         let mat = evaluate_body_material(body, hit_p, normal, hit_voxel, t_hit);
         var albedo = mat.albedo;
-        if (hit_tier == 1u && hit_brick_idx < ATLAS_MAX_BRICKS) {
-            let baked = fetch_baked_surface_payload_dbg(hit_brick_idx, hit_voxel_idx, normal);
-            albedo = materials[body_material_base(target_kind, target_idx) + baked.mat_id].base_color_metallic.rgb;
+        if (hit_tier == 1u && normal_result.mat_id < MATERIALS_PER_BODY) {
+            albedo = materials[body_material_base(target_kind, target_idx) + normal_result.mat_id].base_color_metallic.rgb;
         }
 
         // Evaluate exact SDF + octave stats when needed for mode 10, overlay bit 8, or probe
