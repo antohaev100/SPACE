@@ -1,6 +1,6 @@
 # SPACE — Multi-Scale SDF Solar System Engine
 
-A real-time, pure-**WebGPU** procedural solar system engine written in **Rust (`wasm32-unknown-unknown`) + WGSL**, capable of seamless navigation across **16+ orders of magnitude**—from millimeter-scale surface grit (`1 mm`) to full interplanetary orbits (`10+ AU`)—compiled to a zero-framework static web bundle.
+A real-time, pure-**WebGPU** procedural solar system engine written in **Rust + WGSL** (targeting both **Web `wasm32-unknown-unknown`** and **Native Windows Desktop via Vulkan/DX12**), capable of seamless navigation across **16+ orders of magnitude**—from millimeter-scale surface grit (`1 mm`) to full interplanetary orbits (`10+ AU`).
 
 **Live WebGPU Build (GitHub Pages):** `https://antohaev100.github.io/SPACE/` *(built & deployed automatically by [.github/workflows/static.yml](.github/workflows/static.yml))*.
 
@@ -9,7 +9,7 @@ A real-time, pure-**WebGPU** procedural solar system engine written in **Rust (`
 ## Highlights
 
 - **Pure Rust + WebGPU (`wgpu` 31.0.1 + WGSL):** Zero WebGL fallbacks, zero JavaScript UI frameworks, and static deployment into `dist/`.
-- **54-Level 2-Level Sparse Toroidal Clipmap Hierarchy & True `≤ 1 px/sample` Vision:** Dynamic voxel spacing $s(L) = 0.001 \cdot 2^L\text{ m}$ (`L00 = 1 mm` up to `L53 ≈ 9×10¹² m`), frustum-shifted `64³` macro-page tables (`54 MB`) pointing into a sparse pool of `32,768` `8³` brick sub-pages (`64 MB`, `512³` virtual bricks = `4096³` voxels/level), hybrid proactive-coarse + lock-free GPU ray-guided demand streaming (`32,768` bricks/frame) with automatic off-frustum eviction, a 64-bit occupancy bitmask (`vec2<u32>`), and a `512×512×1536` `rgba8snorm` 3D brick atlas (`786,432` bricks of `8³` texels storing `.r` signed distance + `.g` hard baked `material_id`). Inside the 54-level clipmap hierarchy, baked bricks are the unified source of geometry and materials for all rays (see [Specification.md](Specification.md) v0.3).
+- **54-Level 2-Level Sparse Toroidal Clipmap Hierarchy & True `≤ 1 px/sample` Vision:** Dynamic voxel spacing $s(L) = 0.001 \cdot 2^L\text{ m}$ (`L00 = 1 mm` up to `L53 ≈ 9×10¹² m`), frustum-shifted `64³` macro-page tables (`54 MB`) pointing into a sparse pool of `32,768` `8³` brick sub-pages (`64 MB`, `512³` virtual bricks = `4096³` voxels/level), hybrid proactive-coarse + lock-free GPU ray-guided demand streaming (`32,768` bricks/frame) with automatic off-frustum eviction, a 64-bit occupancy bitmask (`vec2<u32>`), and a `512×512×1920` `rgba8snorm` 3D brick atlas (`983,040` bricks / `1.875 GiB` VRAM of `8³` texels storing `.r` signed distance + `.g` hard baked `material_id`). Inside the 54-level clipmap hierarchy, baked bricks are the unified source of geometry and materials for all rays (see [Specification.md](Specification.md) v0.3).
 - **Hierarchical, Scale-Gated Procedural Generation:** Precision-safe `f64`→`f32` coordinates (`cam_cell_1m` + `cam_frac_1m`), parent→child inheritance with strong nested grouped randomness (Stars → Planets → Moons → Biomes → Groves/Clusters → Multi-Species Flora & Geology → Ant-Scale Grit), and strict Nyquist `s(L)` LOD gating to prevent thin-geometry aliasing and keep baking fast (see [ProcGen_spec.md](ProcGen_spec.md)).
 - **Unified Clipmap Lighting & Fullscreen HDR Pipeline:**
   - Quarter-resolution conservative depth pre-pass, dual-level empty-page / empty-brick DDA + inner-brick raymarching, cross-brick 4-tap normals, and per-body PBR material LUT (`base_color`, `metallic`, `specular`, `roughness`, `anisotropy`, `emissive`, `opacity`, `subsurface`) driving direct anisotropic GGX lighting, clipmap soft/hard shadows with canopy opacity, pure-clipmap SDF AO, clipmap specular reflections, and 1-bounce clipmap GI—plus atmospheric scattering, swirling clouds, planetary rings, sub-pixel HDR dots, separable bloom, and ACES tonemapping.
@@ -17,6 +17,8 @@ A real-time, pure-**WebGPU** procedural solar system engine written in **Rust (`
   - **Planet Mode:** Orientation gravity aligned to the nearest body's radial up (`WASD` moves along great-circle arcs at constant altitude, `Space`/`C` moves vertically, pitch clamped to `[-89°, +89°]`, `Q`/`E` roll disabled), with live **`Altitude`** readout in the HUD.
   - **Space Mode (6-DOF):** Automatic hysteresis transition (`22%` / `28%` of body radius) into free 6-DOF flight with `Q`/`E` roll, switching the HUD readout to **`Closest Body`** distance.
   - **Scale & Speed:** Continuous player scaling (`Z`/`X`) from ant-scale (`1 mm`) to cosmic scale, `Shift`/`Ctrl` doubles (`2×`) or halves (`0.5×`) speed on each press up to `10¹³×`, and `FOV (POV)` (`30°–120°`) coupled with viewport width and resolution scale for exact `0.50–1.00 px/sample` LOD selection.
+- **Native Windows Desktop App (`feature = "desktop"`):** Runs directly on Vulkan/DX12 via `winit` without browser sandboxing or WebGPU's `2 GiB` buffer cap, featuring a zero-dependency pure-`wgpu` **Settings & Debug Views** overlay (all 27 debug modes, tier/flag toggles, 9 overlays), full-resolution swapchain & UI decoupled from internal resolution scaling (3D scene stretches cleanly to fill the window), and shared `PersistedState` persistence (`solar_sdf_settings.json` on desktop, `localStorage` on web).
+- **VRAM-Aware Resolution Scaling & GPU Error Handling:** Computes `max_resolution_scale` from adapter limits, viewport size, and FOV on startup, resize, and FOV change (warns if VRAM is below `0.25×` and clamps sliders to `max`). Includes `on_uncaptured_error`, `set_device_lost_callback`, `OutOfMemory` error scope on brick atlas allocation (native), raised `max_storage_buffer_binding_size`, and explicit `.destroy()` cleanup on resize.
 - **Zero-Overhead Production Strip:** All debug visualizations, GPU/CPU/VRAM/RAM profilers, `TIMESTAMP_QUERY` requests, and benchmark demos are gated behind `#[cfg(feature = "debug_vis")]` (`default = []`) and completely stripped from production builds.
 
 ---
@@ -28,12 +30,13 @@ A real-time, pure-**WebGPU** procedural solar system engine written in **Rust (`
 ├── Specification.md                            # Core engine, 2-level sparse 1 px/sample & brick-only spec (v0.3)
 ├── ProcGen_spec.md                             # Hierarchical procgen, Nyquist LOD & realism spec
 ├── PROCGEN_AGENT_GUIDE.md                      # ProcGen agent playbook, WGSL/Rust examples & Colab visual loop
+├── PROCGEN_BUGS.md                             # Visual, shader, LOD & Colab tooling bug log
 ├── Natural_Objects_Nested_List_Cosmic_to_Ant.md # Cosmic-to-ant natural objects taxonomy reference
 ├── debug_spec.md                               # Debug visualization & probe specification
 ├── Test_spec.md                                # 3-pass headless perf/visual/debug test spec
 ├── COLAB_DRIVE_SETUP.md                        # Google Colab runner guide (Google Drive tunnel)
 ├── COLAB_GITHUB_SETUP.md                       # Google Colab runner guide (GitHub Issues & Releases)
-├── Cargo.toml                                  # Crate config (default = production; debug_vis; native_bench)
+├── Cargo.toml                                  # Crate config (default, debug_vis, native_bench, desktop)
 ├── build.ps1                                   # Static WASM builder (production or -DebugVis)
 ├── bench.ps1                                   # Local headless native GPU benchmark wrapper
 ├── colab_drive_run.ps1                         # Remote Colab GPU runner wrapper (Google Drive tunnel)
@@ -43,13 +46,14 @@ A real-time, pure-**WebGPU** procedural solar system engine written in **Rust (`
 │   ├── index.html                              # Minimal static shell & HUD
 │   └── style.css                               # Minimal dark HUD styling
 ├── tools/
+│   ├── anomaly_analyzer.py                     # Temporal optical-flow anomaly detection & 3x2 diagnostic grids
 │   ├── colab_drive_worker.py                   # Colab Google Drive (+ optional HTTP tunnel) worker
 │   ├── colab_drive_client.py                   # Local CLI client for Google Drive Colab execution
 │   ├── colab_github_worker.py                  # Colab GitHub Issues + Releases benchmark worker
 │   └── colab_github_client.py                  # CLI client for GitHub-queued Colab execution (AI Studio / local)
 ├── src/
 │   ├── lib.rs                                  # WASM entrypoint, main loop, input, HUD, ?bench=1 hook
-│   ├── state.rs                                # Camera/nav state, Planet/Space gravity frame, persistence
+│   ├── state.rs                                # Camera/nav state, VRAM res-scale caps, shared persistence
 │   ├── solar_system.rs                         # Hierarchical seeded system generator, f64 SDF & collision
 │   ├── clipmap.rs                              # 54-level frustum-shifted 2-level sparse clipmap & bitmask
 │   ├── renderer.rs                             # WebGPU/native renderer, PBR material LUT, compute dispatch
@@ -57,6 +61,8 @@ A real-time, pure-**WebGPU** procedural solar system engine written in **Rust (`
 │   ├── debug_ui.rs                             # [debug_vis] Debug Drawer, stacked perf charts, 2D overlays
 │   ├── profiler.rs                             # [debug_vis] CPU/GPU/VRAM/RAM profiler & scenario suite
 │   ├── bin/
+│   │   ├── desktop.rs                          # [desktop] Native Windows winit app & input loop
+│   │   ├── desktop_support/ui.rs               # [desktop] Pure-wgpu Settings & 27-mode Debug Views overlay
 │   │   └── perf_bench.rs                       # [native_bench] 3-pass headless Perf/Visual/Debug CLI
 │   └── shaders/
 │       ├── sdf.wgsl                            # Shared hierarchical SDF, Nyquist scale-gated layers & material IDs
@@ -107,6 +113,27 @@ Then open `http://127.0.0.1:8088/` (or `http://127.0.0.1:8088/?bench=1` in a `-D
 
 ---
 
+## Building & Running (Native Desktop — Windows)
+
+Runs directly on your GPU via **Vulkan/DX12** (bypassing browser WebGPU/Dawn limits and using your discrete GPU directly):
+
+```powershell
+# Build release desktop executable
+cargo build --release --features desktop --bin solar_sdf_desktop
+
+# Run with saved settings (solar_sdf_settings.json)
+.\target\release\solar_sdf_desktop.exe
+
+# Optional startup overrides
+.\target\release\solar_sdf_desktop.exe --scale 0.25 --fov 75
+```
+
+- **Decoupled render scale & UI:** The swapchain stays at full native window resolution (`window_w × window_h`), the 3D scene renders at `floor(window × resolution_scale)` and stretches cleanly to fill the window, and the **Settings / Debug** UI overlay stays razor-sharp at native resolution.
+- **Shared settings (`PersistedState`):** Desktop reads/writes `solar_sdf_settings.json` using the exact same JSON schema as browser `localStorage` (auto-saved on changes and on close; do not commit `solar_sdf_settings.json`).
+- **Startup diagnostics:** Prints the selected GPU adapter, backend, driver, `max_buffer`, `max_storage_binding`, and `max_tex_3d` limits to the terminal.
+
+---
+
 ## Controls
 
 | Input | Action |
@@ -119,7 +146,11 @@ Then open `http://127.0.0.1:8088/` (or `http://127.0.0.1:8088/?bench=1` in a `-D
 | **Mouse Wheel** | Fine-tune flight speed |
 | **`Z` / `X`** (or **`-` / `=`**) | Shrink / grow player scale continuously |
 | **`N`** | Toggle terrain collision / noclip |
-| **`` ` ``** *(Debug build)* | Toggle Debug & Performance Profiler Drawer |
+| **`` ` ``** *(Debug / Desktop)* | Toggle Debug Views & Profiler panel |
+| **`Tab` / `F1`** *(Desktop)* | Toggle Settings panel (Res Scale, FOV, Reset, Save) |
+| **`1` / `2` / `R`** *(Desktop)* | Reset to Planet Surface / Solar System / New Seed |
+| **`Up` / `Down`** *(Desktop)* | Adjust resolution scale (clamped to VRAM max) |
+| **`Left` / `Right`** *(Desktop)* | Adjust FOV (recalculates max resolution scale) |
 | **`[` / `]` / `0`** *(Debug build)* | Cycle debug view modes / reset to Final Lit |
 | **`F`** *(Debug build)* | Freeze / resume clipmap streaming |
 
@@ -175,9 +206,9 @@ Two remote Colab transports are available—see [AGENTS.md](AGENTS.md) for agent
 All Rust unit tests—including strict `naga` WGSL parsing & validation across all production and debug shaders—run natively without a browser:
 
 ```powershell
-# Production (debug-stripped) test suite (13 tests)
+# Production (debug-stripped) test suite (15 tests)
 cargo test
 
-# Full debug + profiler + debug-shader test suite (18 tests)
+# Full debug + profiler + debug-shader test suite (20 tests)
 cargo test --features debug_vis
 ```

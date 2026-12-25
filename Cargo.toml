@@ -14,11 +14,17 @@ debug_vis = [
     "web-sys/HtmlSelectElement",
 ]
 native_bench = ["debug_vis"]
+desktop = ["native_bench", "dep:winit"]
 
 [[bin]]
 name = "perf_bench"
 path = "src/bin/perf_bench.rs"
 required-features = ["native_bench"]
+
+[[bin]]
+name = "solar_sdf_desktop"
+path = "src/bin/desktop.rs"
+required-features = ["desktop"]
 
 [dependencies]
 bytemuck = { version = "1", features = ["derive"] }
@@ -53,6 +59,7 @@ console_error_panic_hook = "0.1"
 wgpu = { version = "31.0.1", default-features = false, features = ["std", "dx12", "vulkan", "wgsl"] }
 pollster = "0.4"
 png = "0.17"
+winit = { version = "0.30", optional = true }
 
 [dev-dependencies]
 naga = { version = "31.0.1", features = ["wgsl-in"] }

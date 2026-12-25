@@ -74,6 +74,7 @@ struct NormalDebugResult {
 @group(0) @binding(10) var<storage, read> brick_bake_frame: array<u32>;
 @group(0) @binding(11) var<storage, read> sub_pages: array<u32>;
 @group(0) @binding(12) var<storage, read> surface_payload: array<u32>;
+@group(0) @binding(13) var<storage, read> materials: array<MaterialPbr>;
 
 struct VsOut {
     @builtin(position) clip_pos: vec4<f32>,
@@ -955,21 +956,7 @@ fn apply_scene_atmosphere_dbg(base_col: vec3<f32>, rd: vec3<f32>, hit_t: f32, hi
 }
 
 fn deep_space_backdrop(rd: vec3<f32>) -> vec3<f32> {
-    let scaled = rd * 260.0;
-    let cell = floor(scaled);
-    let local = scaled - cell;
-    let h = hash3(i32(cell.x), i32(cell.y), i32(cell.z), 4242u);
-    if (h > 0.992) {
-        let jx = hash3(i32(cell.x), i32(cell.y), i32(cell.z), 9137u);
-        let jy = hash3(i32(cell.x), i32(cell.y), i32(cell.z), 6211u);
-        let jz = hash3(i32(cell.x), i32(cell.y), i32(cell.z), 3571u);
-        let center = vec3<f32>(0.25 + 0.5 * jx, 0.25 + 0.5 * jy, 0.25 + 0.5 * jz);
-        let dist2 = dot(local - center, local - center);
-        let spot = exp(-dist2 * 38.0);
-        let b = (h - 0.992) / 0.008;
-        let tint = vec3<f32>(0.84 + 0.16 * jx, 0.89, 0.95 + 0.05 * jy);
-        return tint * (b * b * spot * 0.32);
-    }
+    let _unused = rd;
     return vec3<f32>(0.0012, 0.0016, 0.0028);
 }
 
@@ -1582,7 +1569,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         normal_brick_samples = normal_result.brick_samples;
         normal_analytic_sdf_evals = normal_result.analytic_sdf_evals;
         let mat = evaluate_body_material(body, hit_p, normal, hit_voxel, t_hit);
-        let albedo = mat.albedo;
+        var albedo = mat.albedo;
+        if (hit_tier == 1u && hit_brick_idx < ATLAS_MAX_BRICKS) {
+            let baked = fetch_baked_surface_payload_dbg(hit_brick_idx, hit_voxel_idx, normal);
+            albedo = materials[body_material_base(target_kind, target_idx) + baked.mat_id].base_color_metallic.rgb;
+        }
 
         // Evaluate exact SDF + octave stats when needed for mode 10, overlay bit 8, or probe
         var exact_info = vec3<f32>(0.0, 0.0, 1.0);

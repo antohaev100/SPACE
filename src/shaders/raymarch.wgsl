@@ -1485,11 +1485,11 @@ fn apply_scene_atmosphere(base_col: vec3<f32>, rd: vec3<f32>, hit_t: f32, hit_su
     return col;
 }
 
-/// Realistic deep-space backdrop: inclined Milky Way star-cloud + dark dust rift + multi-spectral pinpoint stars.
+/// Deep-space backdrop: inclined Milky Way dust cloud band (no flickering procedural pinpoint stars).
 fn deep_space_backdrop(rd: vec3<f32>) -> vec3<f32> {
     var col = vec3<f32>(0.0010, 0.0014, 0.0024);
 
-    // 1. Inclined galactic plane Milky Way band with dark interstellar dust lane & faint nebulae
+    // Inclined galactic plane Milky Way band with dark interstellar dust lane & faint nebulae
     let gal_n = normalize(vec3<f32>(0.34, 0.76, -0.55));
     let gal_lat = abs(dot(rd, gal_n));
     let mw_band = exp(-gal_lat * gal_lat * 18.0);
@@ -1503,44 +1503,6 @@ fn deep_space_backdrop(rd: vec3<f32>) -> vec3<f32> {
         let mw_lum = mw_band * (0.28 + 0.72 * m1) * (0.55 + 0.45 * m2) * core_boost * (1.0 - dust_rift * 0.78);
         let mw_tint = mix(vec3<f32>(0.32, 0.40, 0.56), vec3<f32>(0.58, 0.46, 0.34), clamp(core_boost - 0.55, 0.0, 1.0));
         col = col + mw_tint * (mw_lum * 0.042);
-    }
-
-    // 2. Bright foreground stars (spectral colors: O/B blue-white, A/F white, G yellow, K/M amber)
-    let scaled1 = rd * 240.0;
-    let cell1 = floor(scaled1);
-    let local1 = scaled1 - cell1;
-    let h1 = hash3(i32(cell1.x), i32(cell1.y), i32(cell1.z), 4242u);
-    if (h1 > 0.990) {
-        let jx = hash3(i32(cell1.x), i32(cell1.y), i32(cell1.z), 9137u);
-        let jy = hash3(i32(cell1.x), i32(cell1.y), i32(cell1.z), 6211u);
-        let jz = hash3(i32(cell1.x), i32(cell1.y), i32(cell1.z), 3571u);
-        let center = vec3<f32>(0.22 + 0.56 * jx, 0.22 + 0.56 * jy, 0.22 + 0.56 * jz);
-        let dist2 = dot(local1 - center, local1 - center);
-        let spot = exp(-dist2 * 44.0);
-        let b = (h1 - 0.990) / 0.010;
-        let spec_t = jx;
-        let tint = select(
-            mix(vec3<f32>(0.74, 0.85, 1.0), vec3<f32>(1.0, 0.98, 0.94), spec_t * 2.0),
-            mix(vec3<f32>(1.0, 0.96, 0.84), vec3<f32>(1.0, 0.74, 0.50), (spec_t - 0.5) * 2.0),
-            spec_t > 0.5,
-        );
-        col = col + tint * (b * b * spot * 0.58);
-    }
-
-    // 3. Faint Milky Way dense star dust layer
-    let scaled2 = rd * 520.0;
-    let cell2 = floor(scaled2);
-    let local2 = scaled2 - cell2;
-    let h2 = hash3(i32(cell2.x), i32(cell2.y), i32(cell2.z), 7727u);
-    let thresh2 = 0.988 - mw_band * 0.018;
-    if (h2 > thresh2) {
-        let jx2 = hash3(i32(cell2.x), i32(cell2.y), i32(cell2.z), 5119u);
-        let jy2 = hash3(i32(cell2.x), i32(cell2.y), i32(cell2.z), 2903u);
-        let jz2 = hash3(i32(cell2.x), i32(cell2.y), i32(cell2.z), 1601u);
-        let c2 = vec3<f32>(0.25 + 0.5 * jx2, 0.25 + 0.5 * jy2, 0.25 + 0.5 * jz2);
-        let d2 = dot(local2 - c2, local2 - c2);
-        let b2 = (h2 - thresh2) / max(1.0 - thresh2, 0.001);
-        col = col + vec3<f32>(0.84, 0.88, 0.96) * (b2 * exp(-d2 * 52.0) * (0.14 + 0.16 * mw_band));
     }
 
     return col;
@@ -2630,7 +2592,7 @@ fn shade_ray_result(
                 let fine_w = smoothstep(1.2, 0.02, hit_voxel);
                 let mid_w = smoothstep(28.0, 0.25, hit_voxel);
 
-                if (hit_mat_id == 14u || hit_mat_id == 16u || hit_mat_id == 31u || hit_mat_id == 33u) {
+                if (hit_mat_id == 14u || hit_mat_id == 16u || hit_mat_id == 31u || hit_mat_id == 33u || hit_mat_id == 53u) {
                     // Porous 3D leafy cluster dapple + interior crown darkening + crisp leaf-facet normal breakup
                     let leaf_macro = value_noise_pow2_ge1(body.cam_cell_1m.xyz, mp, 1u, 0.5, s_m + 3307u);
                     let leaf_clump = value_noise_pow2_lt1(body.cam_cell_1m.xyz, mp, 4i, 4.0, s_m + 3343u);
@@ -2646,7 +2608,7 @@ fn shade_ray_result(
                         let nz = value_noise_pow2_lt1(body.cam_cell_1m.xyz, mp + r_bitang * 0.06, 8i, 8.0, s_m + 3389u) - m_fine;
                         shade_n = normalize(normal + (r_tang * nx + r_bitang * nz) * (0.42 * ln_w));
                     }
-                } else if (hit_mat_id == 12u || hit_mat_id == 13u || hit_mat_id == 30u || hit_mat_id == 32u || hit_mat_id == 35u) {
+                } else if (hit_mat_id == 12u || hit_mat_id == 13u || hit_mat_id == 30u || hit_mat_id == 32u || hit_mat_id == 35u || hit_mat_id == 52u || hit_mat_id == 56u) {
                     // Furrowed tree bark + horizontal birch/acacia lenticels (32) + upward-facing lichen & moss
                     let wp_b = vec3<f32>(body.cam_cell_1m.xyz & vec3<i32>(255)) + mp;
                     let h_coord = dot(wp_b, r_up);
@@ -2671,7 +2633,7 @@ fn shade_ray_result(
                         let nz = value_noise_pow2_lt1(body.cam_cell_1m.xyz, mp + r_bitang * 0.04, 8i, 8.0, s_m + 3511u) - m_fine;
                         shade_n = normalize(normal + (r_tang * (nx + f_grad * 0.28) + r_bitang * (nz + f_grad * 0.28)) * (0.34 * bw));
                     }
-                } else if (hit_mat_id == 40u || hit_mat_id == 41u || hit_mat_id == 42u) {
+                } else if (hit_mat_id == 40u || hit_mat_id == 41u || hit_mat_id == 42u || hit_mat_id == 60u) {
                     // Stratified Navajo red sandstone canyons, ochre badland shale & varnished desert pavement
                     let elev_approx = body.radial_up_shell.w + precise_sphere_delta(body, hit_p);
                     let strata_y = elev_approx * 0.14 + m_macro * 1.45;
@@ -2762,6 +2724,13 @@ fn shade_ray_result(
                     } else {
                         albedo = albedo * (0.76 + 0.48 * m_mid);
                     }
+                } else if (hit_mat_id == 55u) {
+                    // Columnar basalt vertical cleavage striations & mineral grain lift (PG-010)
+                    let vert_stri = sin(dot(mp, r_tang) * 9.5 + m_mid * 4.0) * 0.5 + 0.5;
+                    let speckle = (m_mid * 0.55 + m_fine * 0.45) - 0.5;
+                    albedo = albedo * (0.88 + 0.34 * vert_stri + speckle * 0.36 * det_fade);
+                    let bw = smoothstep(2.5, 0.02, hit_voxel) * det_fade;
+                    shade_n = normalize(normal + (r_tang * (vert_stri - 0.5) + r_bitang * speckle) * (0.22 * bw));
                 } else if (hit_mat_id == 11u && body.ocean_params.z < 0.50) {
                     // Dry salt-flat polygonal evaporite crust cracks
                     let wp_p = vec3<f32>(body.cam_cell_1m.xyz & vec3<i32>(255)) + mp;

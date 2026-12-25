@@ -60,7 +60,7 @@ struct MaterialPbr {
 };
 
 const MAX_PLANETS_GPU: u32 = 32u;
-const MATERIALS_PER_BODY: u32 = 64u;
+const MATERIALS_PER_BODY: u32 = 128u;
 
 fn body_material_base(kind: u32, idx: u32) -> u32 {
     return select(MAX_PLANETS_GPU + idx, idx, kind == 1u) * MATERIALS_PER_BODY;
@@ -602,14 +602,14 @@ fn evaluate_body_fine_octaves(
             let rz = f32(cam_cell.z & 15) + cam_frac_p.z;
             let phase = (rx + rz) * (6.2831853 / 16.0) + n * 2.4;
             let s_p = sin(phase + 0.38 * sin(phase));
-            let knife_dune = (1.0 - sqrt(s_p * s_p + 0.03)) * 1.65 - 0.65;
+            let knife_dune = (1.0 - sqrt(s_p * s_p + 0.08)) * 1.55 - 0.60;
             delta = (n * 0.38 + knife_dune * 0.62 * clamp(dune_frac, 0.05, 1.0)) * amp;
         } else if (i == 8u && dune_frac > 0.25) {
-            // 25 cm wind-blown sand ripples
+            // 25 cm wind-blown sand ripples (gentle slope to keep MODE_10_BRICK_ERROR clean — PG-017)
             let rx = f32(cam_cell.x & 3) + cam_frac_p.x;
             let rz = f32(cam_cell.z & 3) + cam_frac_p.z;
             let r_phase = (rx * 0.8 + rz * 0.6) * (6.2831853 * 4.0) + n * 1.4;
-            delta = (n * 0.60 + sin(r_phase) * 0.40 * dune_frac) * amp;
+            delta = (n * 0.60 + sin(r_phase) * 0.24 * dune_frac) * amp;
         }
         fine = fine + delta * w;
 
@@ -757,7 +757,10 @@ fn sd_hex_prism_y(p: vec3<f32>, r: f32, top_h: f32) -> f32 {
 ///   14.0 = Acacia Bark, 15.0 = Acacia Umbrella Canopy, 16.0 = Desert Columnar Cactus,
 ///   17.0 = Fallen Mossy Nurse Log, 18.0 = Wild Forest Mushroom,
 ///   19.0 = Mangrove Prop-Root Bark, 20.0 = Mangrove Waxy Canopy, 21.0 = Tide-Line Oyster/Barnacle Shell,
-///   22.0 = Columnar Volcanic Basalt Outcrop.
+///   22.0 = Columnar Volcanic Basalt Outcrop, 23.0 = Sun-Bleached Coastal Driftwood,
+///   24.0 = Tide-Pool Coral/Limestone Boulder, 25.0 = Volcanic Sulfur Fumarole Chimney,
+///   26.0 = Glowing Volcanic Vent Core, 27.0 = Arid Canyon Sandstone Hoodoo,
+///   28.0 = Translucent Blue Glacial Ice Serac.
 fn evaluate_body_props_ex(
     body: BodyGpu,
     p: vec3<f32>,
@@ -980,6 +983,190 @@ fn evaluate_body_props_ex(
                             prop_var = bh;
                         }
                     }
+                }
+            }
+        }
+    }
+
+    // --- Layer 12f: Coastal Tide-Pool Driftwood & Eroded Coral/Limestone Boulders ---
+    // Populates wet shorelines around mangroves & basalt stacks with realistic littoral debris.
+    // Uses ground_alt (PG-002), p_proj cluster noise (PG-003), and exact Lipschitz-safe SDFs (PG-009).
+    let is_tidal_shore = wetness > 0.50
+        && body.ocean_params.y > 0.05
+        && ground_alt > -0.65
+        && ground_alt < 3.8
+        && sea_alt > -0.75
+        && sea_alt < 4.5
+        && lat < 0.62;
+    if (is_tidal_shore && voxel_spacing < 1.2 && base_sdf > -0.45 && base_sdf < 1.8) {
+        let w_coral = nyquist_weight(0.45, voxel_spacing);
+        let w_drift = nyquist_weight(0.32, voxel_spacing);
+        if (w_coral > 0.005 || w_drift > 0.005) {
+            let shore_cl = value_noise_pow2_ge1(body.cam_cell_1m.xyz, body.cam_frac_1m.xyz + p_proj, 5u, 1.0 / 32.0, seed + 4513u);
+            if (shore_cl > 0.02) {
+                let dpc = prop_cell_2d_ge1(cam_uv, frac_uv, 3u, 8.0, 0.125);
+                if (max(abs(dpc.duv.x), abs(dpc.duv.y)) < 3.7) {
+                    let dh = hash2(dpc.id.x, dpc.id.y, seed + 4547u);
+                    if (dh > 0.62 && w_drift > 0.01 && dh < 0.80) {
+                        // Organic bent driftwood log with broken side branch stub (PG-014)
+                        let jx = (hash2(dpc.id.x, dpc.id.y, seed + 4561u) - 0.5) * 1.8;
+                        let jy = (hash2(dpc.id.x, dpc.id.y, seed + 4567u) - 0.5) * 1.8;
+                        let ang = dh * 6.2831853 * 3.7;
+                        let ld = vec2<f32>(cos(ang), sin(ang));
+                        let lp_dir = vec2<f32>(-ld.y, ld.x);
+                        let len = (1.10 + (dh - 0.62) * 5.8) * w_drift;
+                        let rad = (0.10 + (dh - 0.62) * 0.42) * w_drift;
+                        let bow = sin(dh * 19.3) * 0.34 * w_drift;
+                        let lp = vec3<f32>(dpc.duv.x - jx, base_sdf - rad * 0.20, dpc.duv.y - jy);
+                        let la = vec3<f32>(-ld.x * len, 0.02 * w_drift, -ld.y * len);
+                        let lmid = vec3<f32>(lp_dir.x * bow, 0.09 * w_drift, lp_dir.y * bow);
+                        let lb = vec3<f32>(ld.x * len, 0.04 * w_drift, ld.y * len);
+                        let d_seg1 = sd_taper_capsule(lp, la, lmid, rad, rad * 0.86);
+                        let d_seg2 = sd_taper_capsule(lp, lmid, lb, rad * 0.86, rad * 0.52);
+                        let stub_side = select(-1.0, 1.0, fract(dh * 13.7) > 0.5);
+                        let lstub = lmid + vec3<f32>((ld.x * 0.45 + lp_dir.x * stub_side * 0.85) * 0.65 * w_drift, 0.22 * w_drift, (ld.y * 0.45 + lp_dir.y * stub_side * 0.85) * 0.65 * w_drift);
+                        let d_stub = sd_taper_capsule(lp, lmid, lstub, rad * 0.58, rad * 0.24);
+                        let w_flute = nyquist_weight(0.14, voxel_spacing);
+                        let flute = 0.012 * sin((lp.x * ld.y - lp.z * ld.x) * 28.0 + dh * 11.0) * w_flute;
+                        let d_log = (min(min(d_seg1, d_seg2), d_stub) + flute) * 0.78;
+                        if (d_log < d) {
+                            d = d_log;
+                            prop_id = 23.0; // Sun-bleached coastal driftwood
+                            prop_var = (dh - 0.62) * 5.0;
+                        }
+                    } else if (dh >= 0.78 && w_coral > 0.01) {
+                        // Eroded angular/porous tide-pool limestone & coral boulder (PG-014)
+                        let jx = (hash2(dpc.id.x, dpc.id.y, seed + 4583u) - 0.5) * 2.4;
+                        let jy = (hash2(dpc.id.x, dpc.id.y, seed + 4591u) - 0.5) * 2.4;
+                        let r_b = (0.36 + (dh - 0.78) * 2.2) * w_coral;
+                        let bp = vec3<f32>(dpc.duv.x - jx, (base_sdf - r_b * 0.16) * 1.38, dpc.duv.y - jy);
+                        let w_pore = nyquist_weight(0.24, voxel_spacing);
+                        let n_rot = vec3<f32>(sin(dh * 11.0), 0.35, cos(dh * 11.0));
+                        let facet = (abs(dot(bp, normalize(n_rot))) * 0.22 + abs(bp.x * 0.4 - bp.z * 0.35) * 0.18) * w_coral;
+                        let carve = select(0.0, leaf_cluster_carve(bp * (1.7 / max(r_b, 0.15)), dh * 6.7) * (0.18 * r_b) * w_pore, w_pore > 0.01);
+                        let d_boulder = (length(bp) - r_b + facet + carve) * 0.66;
+                        if (d_boulder < d) {
+                            d = d_boulder;
+                            prop_id = 24.0; // Tide-pool coral/limestone boulder
+                            prop_var = (dh - 0.78) * 4.5;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // --- Layer 12g: Volcanic Sulfur Fumarole Chimneys & Hornitos (arch == 4u) ---
+    // Nested geothermal vent fields (64 m at p_proj -> 16 m cell -> lumpy fluted hornito + glowing summit vent).
+    if (arch == 4u && body.peak_pad.w > 0.30 && voxel_spacing < 3.5 && base_sdf > -0.6 && base_sdf < 8.0) {
+        let w_horn = nyquist_weight(0.95, voxel_spacing);
+        if (w_horn > 0.005) {
+            let v_field = value_noise_pow2_ge1(body.cam_cell_1m.xyz, body.cam_frac_1m.xyz + p_proj, 6u, 1.0 / 64.0, seed + 5101u);
+            let v_thresh = 0.68 - 0.24 * clamp(v_field, -0.5, 0.8);
+            let vpc = prop_cell_2d_ge1(cam_uv, frac_uv, 4u, 16.0, 0.0625);
+            let vh = hash2(vpc.id.x, vpc.id.y, seed + 5119u);
+            if (vh > v_thresh) {
+                let jx = (hash2(vpc.id.x, vpc.id.y, seed + 5147u) - 0.5) * 4.0;
+                let jy = (hash2(vpc.id.x, vpc.id.y, seed + 5167u) - 0.5) * 4.0;
+                let vp = vec3<f32>(vpc.duv.x - jx, base_sdf, vpc.duv.y - jy);
+                let v_sz = clamp((vh - v_thresh) / max(1.0 - v_thresh, 0.05), 0.0, 1.0);
+                let v_h = (2.1 + v_sz * 3.9) * w_horn;
+                let r_bot = (1.35 + v_sz * 0.95) * w_horn;
+                let r_top = (0.42 + v_sz * 0.26) * w_horn;
+                let lean_v = vec2<f32>((hash2(vpc.id.x, vpc.id.y, seed + 5179u) - 0.5) * 0.65, (hash2(vpc.id.x, vpc.id.y, seed + 5189u) - 0.5) * 0.65);
+                let top_pt = vec3<f32>(lean_v.x, v_h, lean_v.y);
+                let w_rib = nyquist_weight(0.24, voxel_spacing);
+                let vang = atan2(vp.z, vp.x);
+                // Irregular lumpy hornito silhouette (avoids smooth cone look — PG-015)
+                let bulge = 0.14 * sin(vp.y * 2.4 + vh * 11.0) * (1.0 - smoothstep(0.0, v_h, vp.y));
+                let flute = (0.085 * sin(vang * 5.0 + vh * 9.0) + 0.045 * cos(vang * 11.0 - vp.y * 2.5) + bulge) * w_rib;
+                var d_chim = (sd_taper_capsule(vp, vec3<f32>(0.0, -0.45, 0.0), top_pt, r_bot, r_top) + flute) * 0.72;
+
+                // Carve recessed summit crater throat & place glowing molten vent core (Nyquist-gated)
+                let w_vent = nyquist_weight(0.28, voxel_spacing);
+                var is_core = false;
+                if (w_vent > 0.01) {
+                    let d_throat = length(vp - (top_pt + vec3<f32>(0.0, r_top * 0.12, 0.0))) - r_top * 0.78;
+                    d_chim = max(d_chim, -d_throat * 0.76);
+                    let d_core = length(vp - (top_pt - vec3<f32>(0.0, r_top * 0.06, 0.0))) - r_top * 0.56 * w_vent;
+                    if (d_core < d_chim) {
+                        d_chim = d_core;
+                        is_core = true;
+                    }
+                }
+
+                if (d_chim < d) {
+                    d = d_chim;
+                    prop_id = select(25.0, 26.0, is_core);
+                    prop_var = v_sz;
+                }
+            }
+        }
+    }
+
+    // --- Layer 12h: Arid Canyon Sandstone Hoodoos (arch == 1u) ---
+    // Eroded sedimentary pillar with narrow shale waist + wider sun-baked sandstone caprock slab.
+    if (arch == 1u && voxel_spacing < 4.5 && base_sdf > -0.6 && base_sdf < 9.5) {
+        let w_hoodoo = nyquist_weight(1.4, voxel_spacing);
+        if (w_hoodoo > 0.005) {
+            let h_field = value_noise_pow2_ge1(body.cam_cell_1m.xyz, body.cam_frac_1m.xyz + p_proj, 6u, 1.0 / 64.0, seed + 6101u);
+            let h_thresh = 0.72 - 0.22 * clamp(h_field, -0.5, 0.8);
+            let hpc = prop_cell_2d_ge1(cam_uv, frac_uv, 4u, 16.0, 0.0625);
+            let hh = hash2(hpc.id.x, hpc.id.y, seed + 6121u);
+            if (hh > h_thresh) {
+                let jx = (hash2(hpc.id.x, hpc.id.y, seed + 6143u) - 0.5) * 4.2;
+                let jy = (hash2(hpc.id.x, hpc.id.y, seed + 6163u) - 0.5) * 4.2;
+                let hp = vec3<f32>(hpc.duv.x - jx, base_sdf, hpc.duv.y - jy);
+                let h_sz = clamp((hh - h_thresh) / max(1.0 - h_thresh, 0.05), 0.0, 1.0);
+                let tot_h = (3.4 + h_sz * 4.6) * w_hoodoo;
+                let waist_r = (0.58 + h_sz * 0.34) * w_hoodoo;
+                // Clean horizontal sedimentary pinch/bulge profile (subtle, avoids slope-helix distortion — PG-016)
+                let strata = 0.075 * sin(hp.y * 3.0 + hh * 13.0) + 0.035 * cos(hp.y * 6.2);
+                let d_shaft = (sd_taper_capsule(hp, vec3<f32>(0.0, -0.45, 0.0), vec3<f32>(0.0, tot_h * 0.84, 0.0), waist_r * 1.42, waist_r * 0.84) + strata) * 0.74;
+                // Wider overhanging caprock slab balanced on top
+                let cap_c = hp - vec3<f32>(0.0, tot_h * 0.88, 0.0);
+                let cap_r = (1.12 + h_sz * 0.62) * w_hoodoo;
+                let d_cap = (length(vec3<f32>(cap_c.x, cap_c.y * 1.95, cap_c.z)) - cap_r) * 0.74;
+                let d_hoodoo = smin_poly(d_shaft, d_cap, max(0.18 * w_hoodoo, 0.02));
+                if (d_hoodoo < d) {
+                    d = d_hoodoo;
+                    prop_id = 27.0; // Stratified sandstone hoodoo
+                    prop_var = h_sz;
+                }
+            }
+        }
+    }
+
+    // --- Layer 12i: Glacial Ice Seracs & Cleaved Ice Spires (arch == 3u) ---
+    // Nested ice-fall fields (64 m at p_proj -> 16 m cell -> tilted cleaved glacial wedge + secondary blade).
+    if (arch == 3u && voxel_spacing < 4.5 && base_sdf > -0.6 && base_sdf < 9.5) {
+        let w_serac = nyquist_weight(1.3, voxel_spacing);
+        if (w_serac > 0.005) {
+            let g_field = value_noise_pow2_ge1(body.cam_cell_1m.xyz, body.cam_frac_1m.xyz + p_proj, 6u, 1.0 / 64.0, seed + 7103u);
+            let g_thresh = 0.68 - 0.24 * clamp(g_field, -0.5, 0.8);
+            let gpc = prop_cell_2d_ge1(cam_uv, frac_uv, 4u, 16.0, 0.0625);
+            let gh = hash2(gpc.id.x, gpc.id.y, seed + 7121u);
+            if (gh > g_thresh) {
+                let jx = (hash2(gpc.id.x, gpc.id.y, seed + 7147u) - 0.5) * 4.0;
+                let jy = (hash2(gpc.id.x, gpc.id.y, seed + 7159u) - 0.5) * 4.0;
+                let gp = vec3<f32>(gpc.duv.x - jx, base_sdf, gpc.duv.y - jy);
+                let g_sz = clamp((gh - g_thresh) / max(1.0 - g_thresh, 0.05), 0.0, 1.0);
+                let g_h = (2.8 + g_sz * 4.8) * w_serac;
+                let g_ang = gh * 6.2831853;
+                let gd = vec2<f32>(cos(g_ang), sin(g_ang));
+                let g_tip = vec3<f32>(gd.x * g_h * 0.28, g_h, gd.y * g_h * 0.28);
+                let g_rad = (1.10 + g_sz * 0.72) * w_serac;
+                // Sharp planar crystalline cleavage faces
+                let facet = (abs(gp.x * gd.y - gp.z * gd.x) * 0.42 + abs(gp.x * gd.x + gp.z * gd.y) * 0.14) * w_serac;
+                let d_main = (sd_taper_capsule(gp, vec3<f32>(0.0, -0.45, 0.0), g_tip, g_rad, g_rad * 0.18) + facet) * 0.68;
+                // Secondary leaning ice shard
+                let s_tip = vec3<f32>(-gd.y * g_h * 0.24, g_h * 0.66, gd.x * g_h * 0.24);
+                let d_sub = (sd_taper_capsule(gp, vec3<f32>(-gd.y * 0.55 * w_serac, -0.40, gd.x * 0.55 * w_serac), s_tip, g_rad * 0.62, g_rad * 0.14) + facet * 0.6) * 0.70;
+                let d_serac = min(d_main, d_sub);
+                if (d_serac < d) {
+                    d = d_serac;
+                    prop_id = 28.0; // Translucent blue glacial ice serac
+                    prop_var = g_sz;
                 }
             }
         }
@@ -1684,7 +1871,7 @@ fn classify_brick_material_id(
 
     // 2. Surface Props (prop_id 1..11 -> mat 12..22; 12..18 -> mat 30..36; 19..30 -> mat 52..63)
     if (prop_id > 0.5) {
-        let pid_u = u32(clamp(floor(prop_id + 0.5), 1.0, 30.0));
+        let pid_u = u32(clamp(floor(prop_id + 0.5), 1.0, 94.0));
         if (pid_u <= 11u) {
             if (pid_u == 11u && arch == 4u) {
                 return 17u;

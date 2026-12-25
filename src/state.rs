@@ -1,5 +1,11 @@
 use serde::{Deserialize, Serialize};
 
+use crate::clipmap::{
+    ATLAS_MAX_BRICKS, BRICK_META_TEX_HEIGHT, BRICK_META_TEX_WIDTH, BRICK_OCC_TEX_HEIGHT,
+    BRICK_OCC_TEX_WIDTH, CLIPMAP_LEVELS, DEMAND_BUF_U32S, MAX_ACTIVE_LEVELS, MAX_BRICKS_PER_FRAME,
+    MAX_DEMAND_PAGES, MAX_SUB_PAGES, PAGE_SLOTS_PER_LEVEL, SLAB_FREE_STACK_WORDS, SUB_PAGE_SLOTS,
+    SURFACE_PAYLOAD_WORDS,
+};
 use crate::solar_system::{
     AU_METERS, BodyKind, DEFAULT_SEED, Quat, SolarSystem, Vec3, planet_surface_spawn, quat_basis,
     quat_from_axis_angle, quat_from_two_vectors, quat_look_at, quat_mul, quat_normalize,
@@ -17,6 +23,120 @@ pub const DEFAULT_FOV_DEG: f32 = 75.0;
 pub const MIN_SPEED_MULTIPLIER: f64 = 0.0625;
 pub const MAX_SPEED_MULTIPLIER: f64 = 1.0e13; // Cross 60 AU solar system in fractions of a second
 pub const STORAGE_KEY: &str = "solar_sdf_engine_state_v01";
+pub const SETTINGS_FILE: &str = "solar_sdf_settings.json";
+
+/// Fixed GPU VRAM footprint allocated regardless of viewport size or resolution scale.
+/// Matches the bitmask occupancy + 4x4x4 mip + 2-tier surface payload slab pool + 4-bit SoA directional rails.
+pub fn fixed_vram_bytes() -> u64 {
+    let u32_bytes = std::mem::size_of::<u32>() as u64;
+    let brick_occ = (BRICK_OCC_TEX_WIDTH as u64) * (BRICK_OCC_TEX_HEIGHT as u64) * 16; // Rgba32Uint (60 MiB)
+    let brick_meta = (BRICK_META_TEX_WIDTH as u64) * (BRICK_META_TEX_HEIGHT as u64) * 16; // Rgba32Uint (15 MiB)
+    let surface_payload = SURFACE_PAYLOAD_WORDS * u32_bytes; // 448 MiB
+    let slab_free_stack = SLAB_FREE_STACK_WORDS * u32_bytes; // 1.5 MiB
+    let page_grid = (CLIPMAP_LEVELS as u64) * (PAGE_SLOTS_PER_LEVEL as u64) * u32_bytes; // 54 MiB
+    let sub_page_pool = (MAX_SUB_PAGES as u64) * (SUB_PAGE_SLOTS as u64) * u32_bytes; // 64 MiB
+    let sub_page_aux = 3 * (MAX_SUB_PAGES as u64) * u32_bytes;
+    let sub_page_jobs = (MAX_DEMAND_PAGES as u64) * 32;
+    let demand_buf = (DEMAND_BUF_U32S as u64) * u32_bytes;
+    let free_stack = (ATLAS_MAX_BRICKS as u64) * u32_bytes;
+    let bake_frame_tracker = (ATLAS_MAX_BRICKS as u64) * u32_bytes;
+    let brick_jobs = (MAX_BRICKS_PER_FRAME as u64) * 32;
+    // Direction-major 4-bit SoA rails: 26 dirs x 24 active L1 slots (78 MiB) + 26 dirs x 32K L2 sub-pages (208 MiB)
+    let l1_rails = 26 * (MAX_ACTIVE_LEVELS as u64) * ((PAGE_SLOTS_PER_LEVEL as u64) / 8) * u32_bytes;
+    let l2_rails = 26 * (MAX_SUB_PAGES as u64) * ((SUB_PAGE_SLOTS as u64) / 8) * u32_bytes;
+    let misc_overhead = 2 * 1024 * 1024; // uniforms, bodies, materials, indirect buffers
+
+    brick_occ
+        + brick_meta
+        + surface_payload
+        + slab_free_stack
+        + page_grid
+        + sub_page_pool
+        + sub_page_aux
+        + sub_page_jobs
+        + demand_buf
+        + free_stack
+        + bake_frame_tracker
+        + brick_jobs
+        + l1_rails
+        + l2_rails
+        + misc_overhead
+}
+
+/// Estimated VRAM needed for a given viewport, horizontal FOV (radians), and resolution scale.
+pub fn required_vram_bytes(
+    viewport_width: u32,
+    viewport_height: u32,
+    horizontal_fov: f32,
+    resolution_scale: f32,
+) -> u64 {
+    let eff_w = ((viewport_width as f64) * (resolution_scale as f64))
+        .floor()
+        .max(64.0);
+    let eff_h = ((viewport_height as f64) * (resolution_scale as f64))
+        .floor()
+        .max(64.0);
+    let eff_pixels = eff_w * eff_h;
+
+    // Direct framebuffer targets:
+    //   Swapchain (2x latency, RGBA8) = 8.0 B/px
+    //   HDR target (RGBA16F)          = 8.0 B/px
+    //   Bloom A + B (1/2 res RGBA16F) = 4.0 B/px
+    //   Depth prepass (1/4 res R32F)  = 0.25 B/px
+    let direct_fb_bytes = eff_pixels * 20.25;
+
+    // Working-set & driver overhead scaled by FOV spread relative to DEFAULT_FOV_DEG.
+    let ref_tan = (0.5 * (DEFAULT_FOV_DEG.to_radians() as f64)).tan().max(1e-4);
+    let fov_factor = (0.5 * (horizontal_fov as f64)).tan().max(1e-4) / ref_tan;
+    let working_set_bytes = eff_pixels * 160.0 * fov_factor;
+
+    fixed_vram_bytes() + (direct_fb_bytes + working_set_bytes).ceil() as u64
+}
+
+/// Computes the maximum allowed resolution scale for the given VRAM budget, viewport, and FOV.
+/// Returns `(max_scale, below_minimum)`. When VRAM cannot satisfy `MIN_RESOLUTION_SCALE`,
+/// returns `(MIN_RESOLUTION_SCALE, true)`.
+pub fn compute_max_resolution_scale(
+    available_vram_bytes: u64,
+    viewport_width: u32,
+    viewport_height: u32,
+    horizontal_fov: f32,
+) -> (f32, bool) {
+    let min_req = required_vram_bytes(
+        viewport_width,
+        viewport_height,
+        horizontal_fov,
+        MIN_RESOLUTION_SCALE,
+    );
+    if available_vram_bytes < min_req {
+        return (MIN_RESOLUTION_SCALE, true);
+    }
+    if required_vram_bytes(
+        viewport_width,
+        viewport_height,
+        horizontal_fov,
+        MAX_RESOLUTION_SCALE,
+    ) <= available_vram_bytes
+    {
+        return (MAX_RESOLUTION_SCALE, false);
+    }
+
+    let mut lo = MIN_RESOLUTION_SCALE;
+    let mut hi = MAX_RESOLUTION_SCALE;
+    for _ in 0..24 {
+        let mid = 0.5 * (lo + hi);
+        if required_vram_bytes(viewport_width, viewport_height, horizontal_fov, mid)
+            <= available_vram_bytes
+        {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    // Floor to 0.01 increments so the slider max never exceeds the VRAM budget.
+    let floored = ((lo * 100.0).floor() / 100.0).clamp(MIN_RESOLUTION_SCALE, MAX_RESOLUTION_SCALE);
+    (floored, false)
+}
 
 fn default_fov_deg() -> f32 {
     DEFAULT_FOV_DEG
@@ -87,6 +207,7 @@ pub struct EngineState {
     pub velocity: Vec3,
     pub player_scale: f64,
     pub resolution_scale: f32,
+    pub max_resolution_scale: f32,
     pub fov_deg: f32,
     pub horizontal_fov: f32,
     pub speed_multiplier: f64,
@@ -177,6 +298,7 @@ impl EngineState {
             velocity: [0.0, 0.0, 0.0],
             player_scale: spawn.player_scale,
             resolution_scale: 0.5,
+            max_resolution_scale: MAX_RESOLUTION_SCALE,
             fov_deg: DEFAULT_FOV_DEG,
             horizontal_fov: DEFAULT_FOV_DEG.to_radians(),
             speed_multiplier: 1.0,
@@ -207,6 +329,7 @@ impl EngineState {
             resolution_scale: saved
                 .resolution_scale
                 .clamp(MIN_RESOLUTION_SCALE, MAX_RESOLUTION_SCALE),
+            max_resolution_scale: MAX_RESOLUTION_SCALE,
             fov_deg,
             horizontal_fov: fov_deg.to_radians(),
             speed_multiplier: 1.0,
@@ -308,8 +431,29 @@ impl EngineState {
     }
 
     pub fn set_resolution_scale(&mut self, scale: f32) {
-        self.resolution_scale = scale.clamp(MIN_RESOLUTION_SCALE, MAX_RESOLUTION_SCALE);
+        let cap = self.max_resolution_scale.clamp(MIN_RESOLUTION_SCALE, MAX_RESOLUTION_SCALE);
+        self.resolution_scale = scale.clamp(MIN_RESOLUTION_SCALE, cap);
         self.dirty_save = true;
+    }
+
+    pub fn update_max_resolution_scale(
+        &mut self,
+        available_vram_bytes: u64,
+        viewport_width: u32,
+        viewport_height: u32,
+    ) -> (f32, bool) {
+        let (max_scale, below_min) = compute_max_resolution_scale(
+            available_vram_bytes,
+            viewport_width,
+            viewport_height,
+            self.horizontal_fov,
+        );
+        self.max_resolution_scale = max_scale;
+        if self.resolution_scale > max_scale {
+            self.resolution_scale = max_scale;
+            self.dirty_save = true;
+        }
+        (max_scale, below_min)
     }
 
     pub fn set_fov_deg(&mut self, deg: f32) {
@@ -552,11 +696,8 @@ impl EngineState {
         }
     }
 
-    pub fn load_from_storage() -> Option<PersistedState> {
-        let window = web_sys::window()?;
-        let storage = window.local_storage().ok()??;
-        let raw = storage.get_item(STORAGE_KEY).ok()??;
-        let parsed: PersistedState = serde_json::from_str(&raw).ok()?;
+    fn parse_persisted(raw: &str) -> Option<PersistedState> {
+        let parsed: PersistedState = serde_json::from_str(raw).ok()?;
         if !parsed.player_scale.is_finite()
             || !parsed.resolution_scale.is_finite()
             || !parsed.fov_deg.is_finite()
@@ -568,6 +709,21 @@ impl EngineState {
         Some(parsed)
     }
 
+    #[cfg(target_arch = "wasm32")]
+    pub fn load_from_storage() -> Option<PersistedState> {
+        let window = web_sys::window()?;
+        let storage = window.local_storage().ok()??;
+        let raw = storage.get_item(STORAGE_KEY).ok()??;
+        Self::parse_persisted(&raw)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn load_from_storage() -> Option<PersistedState> {
+        let raw = std::fs::read_to_string(SETTINGS_FILE).ok()?;
+        Self::parse_persisted(&raw)
+    }
+
+    #[cfg(target_arch = "wasm32")]
     pub fn save_to_storage(&mut self) -> bool {
         let Some(window) = web_sys::window() else {
             return false;
@@ -578,6 +734,19 @@ impl EngineState {
         let payload = self.to_persisted();
         if let Ok(json) = serde_json::to_string(&payload) {
             if storage.set_item(STORAGE_KEY, &json).is_ok() {
+                self.dirty_save = false;
+                self.time_since_save = 0.0;
+                return true;
+            }
+        }
+        false
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn save_to_storage(&mut self) -> bool {
+        let payload = self.to_persisted();
+        if let Ok(json) = serde_json::to_string_pretty(&payload) {
+            if std::fs::write(SETTINGS_FILE, json).is_ok() {
                 self.dirty_save = false;
                 self.time_since_save = 0.0;
                 return true;
@@ -744,5 +913,41 @@ mod tests {
         // Fly far above planet -> transitions to free Space 6-DOF mode
         st.jump_to_solar_system(&sys);
         assert_eq!(st.nav_frame, NavFrame::Space);
+    }
+
+    #[test]
+    fn vram_resolution_scale_limits_and_clamping() {
+        let fov = DEFAULT_FOV_DEG.to_radians();
+        let min_req = required_vram_bytes(1920, 1080, fov, MIN_RESOLUTION_SCALE);
+
+        // Below 0.25x requirement -> returns MIN_RESOLUTION_SCALE and flags below_min = true
+        let (s_low, below) = compute_max_resolution_scale(min_req.saturating_sub(1), 1920, 1080, fov);
+        assert!(below);
+        assert_eq!(s_low, MIN_RESOLUTION_SCALE);
+
+        // Generous VRAM -> full 1.0x allowed
+        let (s_high, below_high) =
+            compute_max_resolution_scale(fixed_vram_bytes() + 4 * 1024 * 1024 * 1024, 1920, 1080, fov);
+        assert!(!below_high);
+        assert_eq!(s_high, MAX_RESOLUTION_SCALE);
+
+        // Constrained VRAM: larger viewport and wider FOV reduce max scale
+        let mid_vram = fixed_vram_bytes() + 300 * 1024 * 1024;
+        let (s_720, _) = compute_max_resolution_scale(mid_vram, 1280, 720, fov);
+        let (s_1080, _) = compute_max_resolution_scale(mid_vram, 1920, 1080, fov);
+        let (s_4k, _) = compute_max_resolution_scale(mid_vram, 3840, 2160, fov);
+        assert!(s_720 >= s_1080 && s_1080 > s_4k);
+
+        let (s_narrow, _) = compute_max_resolution_scale(mid_vram, 1920, 1080, 45.0_f32.to_radians());
+        let (s_wide, _) = compute_max_resolution_scale(mid_vram, 1920, 1080, 120.0_f32.to_radians());
+        assert!(s_narrow > s_wide);
+
+        // EngineState cannot set resolution scale above max_resolution_scale
+        let sys = SolarSystem::generate(DEFAULT_SEED);
+        let mut st = EngineState::from_system_surface(&sys);
+        let (cap, _) = st.update_max_resolution_scale(mid_vram, 3840, 2160);
+        assert!(cap < MAX_RESOLUTION_SCALE);
+        st.set_resolution_scale(1.0);
+        assert_eq!(st.resolution_scale, cap);
     }
 }

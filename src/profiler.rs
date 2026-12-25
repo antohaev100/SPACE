@@ -220,10 +220,13 @@ pub enum DemoScenarioId {
     ProcgenMicroGround,
     ProcgenMangrove,
     ProcgenBasalt,
+    ProcgenVolcanic,
+    ProcgenCanyon,
+    ProcgenGlacial,
     RailStaticMangrove,
 }
 
-pub const ALL_SCENARIOS: [DemoScenarioId; 19] = [
+pub const ALL_SCENARIOS: [DemoScenarioId; 22] = [
     DemoScenarioId::SpaceLook,
     DemoScenarioId::PlanetLookAnt,
     DemoScenarioId::PlanetLookSurface,
@@ -242,6 +245,9 @@ pub const ALL_SCENARIOS: [DemoScenarioId; 19] = [
     DemoScenarioId::ProcgenMicroGround,
     DemoScenarioId::ProcgenMangrove,
     DemoScenarioId::ProcgenBasalt,
+    DemoScenarioId::ProcgenVolcanic,
+    DemoScenarioId::ProcgenCanyon,
+    DemoScenarioId::ProcgenGlacial,
     DemoScenarioId::RailStaticMangrove,
 ];
 
@@ -266,7 +272,10 @@ impl DemoScenarioId {
             Self::ProcgenMicroGround => "16_procgen_micro_ground",
             Self::ProcgenMangrove => "17_procgen_mangrove",
             Self::ProcgenBasalt => "18_procgen_basalt",
-            Self::RailStaticMangrove => "19_rail_static_mangrove",
+            Self::ProcgenVolcanic => "19_procgen_volcanic",
+            Self::ProcgenCanyon => "20_procgen_canyon",
+            Self::ProcgenGlacial => "21_procgen_glacial",
+            Self::RailStaticMangrove => "22_rail_static_mangrove",
         }
     }
 
@@ -290,7 +299,10 @@ impl DemoScenarioId {
             Self::ProcgenMicroGround => "16. ProcGen: Micro Ground & Grass",
             Self::ProcgenMangrove => "17. ProcGen: Coastal Mangrove Stand",
             Self::ProcgenBasalt => "18. ProcGen: Columnar Basalt Outcrops",
-            Self::RailStaticMangrove => "19. Static Rail Bench: Mangrove",
+            Self::ProcgenVolcanic => "19. ProcGen: Volcanic Fumaroles & Basalt",
+            Self::ProcgenCanyon => "20. ProcGen: Arid Canyon Hoodoos",
+            Self::ProcgenGlacial => "21. ProcGen: Glacial Ice Seracs",
+            Self::RailStaticMangrove => "22. Static Rail Bench: Mangrove",
         }
     }
 
@@ -314,6 +326,9 @@ impl DemoScenarioId {
             Self::ProcgenMicroGround => 8,
             Self::ProcgenMangrove => 8,
             Self::ProcgenBasalt => 8,
+            Self::ProcgenVolcanic => 12,
+            Self::ProcgenCanyon => 12,
+            Self::ProcgenGlacial => 12,
             Self::RailStaticMangrove => 8,
         }
     }
@@ -338,6 +353,9 @@ impl DemoScenarioId {
             Self::ProcgenMicroGround => 40,
             Self::ProcgenMangrove => 40,
             Self::ProcgenBasalt => 40,
+            Self::ProcgenVolcanic => 40,
+            Self::ProcgenCanyon => 40,
+            Self::ProcgenGlacial => 40,
             Self::RailStaticMangrove => 40,
         }
     }
@@ -493,6 +511,15 @@ impl DemoScenarioId {
             Self::ProcgenBasalt => {
                 apply_procgen_basalt_pose(system, state, 0, self.warmup_frames(), self.measure_frames());
             }
+            Self::ProcgenVolcanic => {
+                apply_procgen_volcanic_pose(system, state, 0, self.warmup_frames(), self.measure_frames());
+            }
+            Self::ProcgenCanyon => {
+                apply_procgen_canyon_pose(system, state, 0, self.warmup_frames(), self.measure_frames());
+            }
+            Self::ProcgenGlacial => {
+                apply_procgen_glacial_pose(system, state, 0, self.warmup_frames(), self.measure_frames());
+            }
             Self::RailStaticMangrove => {
                 // Static standing-still, looking-still heavy coastal mangrove pose (mid-stand overview)
                 apply_procgen_mangrove_pose(system, state, 24, 8, 40);
@@ -554,6 +581,9 @@ impl DemoScenarioId {
             | Self::ProcgenMicroGround
             | Self::ProcgenMangrove
             | Self::ProcgenBasalt
+            | Self::ProcgenVolcanic
+            | Self::ProcgenCanyon
+            | Self::ProcgenGlacial
             | Self::RailStaticMangrove => {}
         }
     }
@@ -619,6 +649,18 @@ impl DemoScenarioId {
             Self::ProcgenBasalt => {
                 input.clear_keys();
                 apply_procgen_basalt_pose(system, state, tick, self.warmup_frames(), self.measure_frames());
+            }
+            Self::ProcgenVolcanic => {
+                input.clear_keys();
+                apply_procgen_volcanic_pose(system, state, tick, self.warmup_frames(), self.measure_frames());
+            }
+            Self::ProcgenCanyon => {
+                input.clear_keys();
+                apply_procgen_canyon_pose(system, state, tick, self.warmup_frames(), self.measure_frames());
+            }
+            Self::ProcgenGlacial => {
+                input.clear_keys();
+                apply_procgen_glacial_pose(system, state, tick, self.warmup_frames(), self.measure_frames());
             }
             Self::RailStaticMangrove => {
                 // Standing completely still, looking completely still — zero camera movement or rotation.
@@ -1517,19 +1559,311 @@ fn apply_procgen_basalt_pose(
     } else {
         ((tick - warmup) as f64 / measure.saturating_sub(1).max(1) as f64).clamp(0.0, 1.0)
     };
-    let dist = 28.0 * (8.5 / 28.0_f64).powf(u);
-    let ang = -0.15 + u * 0.85;
+    let dist = 28.0 * (12.5 / 28.0_f64).powf(u);
+    let ang = -0.25 + u * 0.65;
     let horiz_sun = v3_norm(v3_sub(sun_dir, v3_scale(obj_up, v3_dot(sun_dir, obj_up))));
     let side = v3_norm(v3_cross(obj_up, horiz_sun));
     let cam_dir = v3_norm(v3_add(v3_scale(horiz_sun, ang.cos()), v3_scale(side, ang.sin())));
 
-    let cam_h = (dist * 0.48).clamp(6.8, 14.0);
+    let cam_h = (dist * 0.42).clamp(6.8, 13.5);
     let mut pos = v3_add(v3_add(obj_base, v3_scale(cam_dir, dist)), v3_scale(obj_up, cam_h));
     let ground_d = evaluate_solar_system_sdf(pos, system, 0.02).distance;
     if ground_d < 6.5 {
         pos = v3_add(pos, v3_scale(obj_up, 6.5 - ground_d));
     }
     let look_target = v3_add(obj_base, v3_scale(obj_up, 1.8));
+    let look_dir = v3_norm(v3_sub(look_target, pos));
+
+    state.position = pos;
+    state.orientation = quat_look_at(look_dir, obj_up);
+    state.velocity = [0.0, 0.0, 0.0];
+    state.player_scale = (dist * 0.12).clamp(0.08, 18.0);
+    state.speed_multiplier = 1.0;
+    state.hold_duration = 0.0;
+    state.nav_frame = detect_nav_frame(pos, system, NavFrame::Space);
+    state.planet_aligned = true;
+    state.last_horiz_fwd = look_dir;
+    state.surface_distance = cam_h;
+}
+
+fn apply_procgen_volcanic_pose(
+    system: &SolarSystem,
+    state: &mut EngineState,
+    tick: u32,
+    warmup: u32,
+    measure: u32,
+) {
+    let idx = system.find_planet_by_archetype(BodyArchetype::RockyVolcanic);
+    let planet = &system.planets[idx];
+    let (surf_pos, radial_up, sun_dir) = find_sunlit_land_point_on_body(system, BodyKind::Planet, idx, 0.05);
+    let rel_surf = v3_sub(surf_pos, planet.position);
+
+    let (ax, ay, az) = (radial_up[0].abs(), radial_up[1].abs(), radial_up[2].abs());
+    let face = if ay >= ax && ay >= az { 0u32 } else if ax >= az { 1u32 } else { 2u32 };
+    let (base_u, base_v) = match face {
+        0 => (rel_surf[0], rel_surf[2]),
+        1 => (rel_surf[1], rel_surf[2]),
+        _ => (rel_surf[0], rel_surf[1]),
+    };
+    let cx0 = (base_u / 16.0).floor() as i32;
+    let cy0 = (base_v / 16.0).floor() as i32;
+
+    // Pick strongest guaranteed fumarole cell (seed + 5119, h > 0.56)
+    let surf_r = crate::solar_system::v3_len(rel_surf);
+    let mut best_h = -1.0_f32;
+    let mut best_rel = rel_surf;
+    for dy in -4..=4 {
+        for dx in -4..=4 {
+            let cx = cx0 + dx;
+            let cy = cy0 + dy;
+            let h = wgsl_hash2(cx, cy, planet.seed.wrapping_add(5119));
+            if h <= 0.56 || h <= best_h { continue; }
+            let jx = (wgsl_hash2(cx, cy, planet.seed.wrapping_add(5147)) - 0.5) * 4.0;
+            let jy = (wgsl_hash2(cx, cy, planet.seed.wrapping_add(5167)) - 0.5) * 4.0;
+            let tu = (cx as f64 + 0.5) * 16.0 + jx as f64;
+            let tv = (cy as f64 + 0.5) * 16.0 + jy as f64;
+            let mut obj_rel = rel_surf;
+            for _ in 0..8 {
+                match face {
+                    0 => {
+                        obj_rel[0] = tu; obj_rel[2] = tv;
+                        let rem = (surf_r * surf_r - tu * tu - tv * tv).max(1.0).sqrt();
+                        obj_rel[1] = if rel_surf[1] >= 0.0 { rem } else { -rem };
+                    }
+                    1 => {
+                        obj_rel[1] = tu; obj_rel[2] = tv;
+                        let rem = (surf_r * surf_r - tu * tu - tv * tv).max(1.0).sqrt();
+                        obj_rel[0] = if rel_surf[0] >= 0.0 { rem } else { -rem };
+                    }
+                    _ => {
+                        obj_rel[0] = tu; obj_rel[1] = tv;
+                        let rem = (surf_r * surf_r - tu * tu - tv * tv).max(1.0).sqrt();
+                        obj_rel[2] = if rel_surf[2] >= 0.0 { rem } else { -rem };
+                    }
+                }
+                let d = evaluate_solar_system_sdf(v3_add(planet.position, obj_rel), system, 0.05).distance;
+                if d.abs() < 0.02 { break; }
+                obj_rel = v3_add(obj_rel, v3_scale(v3_norm(obj_rel), -d));
+            }
+            best_h = h;
+            best_rel = obj_rel;
+        }
+    }
+
+    let obj_up = v3_norm(best_rel);
+    let obj_base = v3_add(planet.position, best_rel);
+    let u = if tick < warmup {
+        0.0
+    } else {
+        ((tick - warmup) as f64 / measure.saturating_sub(1).max(1) as f64).clamp(0.0, 1.0)
+    };
+    let dist = 30.0 * (7.5 / 30.0_f64).powf(u);
+    let ang = -0.35 + u * 0.75;
+    let horiz_sun = v3_norm(v3_sub(sun_dir, v3_scale(obj_up, v3_dot(sun_dir, obj_up))));
+    let side = v3_norm(v3_cross(obj_up, horiz_sun));
+    let cam_dir = v3_norm(v3_add(v3_scale(horiz_sun, ang.cos()), v3_scale(side, ang.sin())));
+
+    let cam_h = (dist * 0.42).clamp(3.8, 12.5);
+    let mut pos = v3_add(v3_add(obj_base, v3_scale(cam_dir, dist)), v3_scale(obj_up, cam_h));
+    let ground_d = evaluate_solar_system_sdf(pos, system, 0.02).distance;
+    if ground_d < 3.2 {
+        pos = v3_add(pos, v3_scale(obj_up, 3.2 - ground_d));
+    }
+    let look_target = v3_add(obj_base, v3_scale(obj_up, 2.0));
+    let look_dir = v3_norm(v3_sub(look_target, pos));
+
+    state.position = pos;
+    state.orientation = quat_look_at(look_dir, obj_up);
+    state.velocity = [0.0, 0.0, 0.0];
+    state.player_scale = (dist * 0.12).clamp(0.08, 18.0);
+    state.speed_multiplier = 1.0;
+    state.hold_duration = 0.0;
+    state.nav_frame = detect_nav_frame(pos, system, NavFrame::Space);
+    state.planet_aligned = true;
+    state.last_horiz_fwd = look_dir;
+    state.surface_distance = cam_h;
+}
+
+fn apply_procgen_canyon_pose(
+    system: &SolarSystem,
+    state: &mut EngineState,
+    tick: u32,
+    warmup: u32,
+    measure: u32,
+) {
+    let idx = system.find_planet_by_archetype(BodyArchetype::AridDesert);
+    let planet = &system.planets[idx];
+    let (surf_pos, radial_up, sun_dir) = find_sunlit_land_point_on_body(system, BodyKind::Planet, idx, 0.05);
+    let rel_surf = v3_sub(surf_pos, planet.position);
+
+    let (ax, ay, az) = (radial_up[0].abs(), radial_up[1].abs(), radial_up[2].abs());
+    let face = if ay >= ax && ay >= az { 0u32 } else if ax >= az { 1u32 } else { 2u32 };
+    let (base_u, base_v) = match face {
+        0 => (rel_surf[0], rel_surf[2]),
+        1 => (rel_surf[1], rel_surf[2]),
+        _ => (rel_surf[0], rel_surf[1]),
+    };
+    let cx0 = (base_u / 16.0).floor() as i32;
+    let cy0 = (base_v / 16.0).floor() as i32;
+
+    let surf_r = crate::solar_system::v3_len(rel_surf);
+    let mut best_h = -1.0_f32;
+    let mut best_rel = rel_surf;
+    for dy in -4..=4 {
+        for dx in -4..=4 {
+            let cx = cx0 + dx;
+            let cy = cy0 + dy;
+            let h = wgsl_hash2(cx, cy, planet.seed.wrapping_add(6121));
+            if h <= 0.72 || h <= best_h { continue; }
+            let jx = (wgsl_hash2(cx, cy, planet.seed.wrapping_add(6143)) - 0.5) * 4.2;
+            let jy = (wgsl_hash2(cx, cy, planet.seed.wrapping_add(6163)) - 0.5) * 4.2;
+            let tu = (cx as f64 + 0.5) * 16.0 + jx as f64;
+            let tv = (cy as f64 + 0.5) * 16.0 + jy as f64;
+            let mut obj_rel = rel_surf;
+            for _ in 0..8 {
+                match face {
+                    0 => {
+                        obj_rel[0] = tu; obj_rel[2] = tv;
+                        let rem = (surf_r * surf_r - tu * tu - tv * tv).max(1.0).sqrt();
+                        obj_rel[1] = if rel_surf[1] >= 0.0 { rem } else { -rem };
+                    }
+                    1 => {
+                        obj_rel[1] = tu; obj_rel[2] = tv;
+                        let rem = (surf_r * surf_r - tu * tu - tv * tv).max(1.0).sqrt();
+                        obj_rel[0] = if rel_surf[0] >= 0.0 { rem } else { -rem };
+                    }
+                    _ => {
+                        obj_rel[0] = tu; obj_rel[1] = tv;
+                        let rem = (surf_r * surf_r - tu * tu - tv * tv).max(1.0).sqrt();
+                        obj_rel[2] = if rel_surf[2] >= 0.0 { rem } else { -rem };
+                    }
+                }
+                let d = evaluate_solar_system_sdf(v3_add(planet.position, obj_rel), system, 0.05).distance;
+                if d.abs() < 0.02 { break; }
+                obj_rel = v3_add(obj_rel, v3_scale(v3_norm(obj_rel), -d));
+            }
+            best_h = h;
+            best_rel = obj_rel;
+        }
+    }
+
+    let obj_up = v3_norm(best_rel);
+    let obj_base = v3_add(planet.position, best_rel);
+    let u = if tick < warmup {
+        0.0
+    } else {
+        ((tick - warmup) as f64 / measure.saturating_sub(1).max(1) as f64).clamp(0.0, 1.0)
+    };
+    let dist = 34.0 * (8.5 / 34.0_f64).powf(u);
+    let ang = -0.35 + u * 0.80;
+    let horiz_sun = v3_norm(v3_sub(sun_dir, v3_scale(obj_up, v3_dot(sun_dir, obj_up))));
+    let side = v3_norm(v3_cross(obj_up, horiz_sun));
+    let cam_dir = v3_norm(v3_add(v3_scale(horiz_sun, ang.cos()), v3_scale(side, ang.sin())));
+
+    let cam_h = (dist * 0.36).clamp(3.6, 12.0);
+    let mut pos = v3_add(v3_add(obj_base, v3_scale(cam_dir, dist)), v3_scale(obj_up, cam_h));
+    let ground_d = evaluate_solar_system_sdf(pos, system, 0.02).distance;
+    if ground_d < 3.0 {
+        pos = v3_add(pos, v3_scale(obj_up, 3.0 - ground_d));
+    }
+    let look_target = v3_add(obj_base, v3_scale(obj_up, 3.2));
+    let look_dir = v3_norm(v3_sub(look_target, pos));
+
+    state.position = pos;
+    state.orientation = quat_look_at(look_dir, obj_up);
+    state.velocity = [0.0, 0.0, 0.0];
+    state.player_scale = (dist * 0.12).clamp(0.08, 18.0);
+    state.speed_multiplier = 1.0;
+    state.hold_duration = 0.0;
+    state.nav_frame = detect_nav_frame(pos, system, NavFrame::Space);
+    state.planet_aligned = true;
+    state.last_horiz_fwd = look_dir;
+    state.surface_distance = cam_h;
+}
+
+fn apply_procgen_glacial_pose(
+    system: &SolarSystem,
+    state: &mut EngineState,
+    tick: u32,
+    warmup: u32,
+    measure: u32,
+) {
+    let idx = system.find_planet_by_archetype(BodyArchetype::Glacial);
+    let planet = &system.planets[idx];
+    let (surf_pos, radial_up, sun_dir) = find_sunlit_land_point_on_body(system, BodyKind::Planet, idx, 0.05);
+    let rel_surf = v3_sub(surf_pos, planet.position);
+
+    let (ax, ay, az) = (radial_up[0].abs(), radial_up[1].abs(), radial_up[2].abs());
+    let face = if ay >= ax && ay >= az { 0u32 } else if ax >= az { 1u32 } else { 2u32 };
+    let (base_u, base_v) = match face {
+        0 => (rel_surf[0], rel_surf[2]),
+        1 => (rel_surf[1], rel_surf[2]),
+        _ => (rel_surf[0], rel_surf[1]),
+    };
+    let cx0 = (base_u / 16.0).floor() as i32;
+    let cy0 = (base_v / 16.0).floor() as i32;
+
+    let surf_r = crate::solar_system::v3_len(rel_surf);
+    let mut best_h = -1.0_f32;
+    let mut best_rel = rel_surf;
+    for dy in -4..=4 {
+        for dx in -4..=4 {
+            let cx = cx0 + dx;
+            let cy = cy0 + dy;
+            let h = wgsl_hash2(cx, cy, planet.seed.wrapping_add(7121));
+            if h <= 0.68 || h <= best_h { continue; }
+            let jx = (wgsl_hash2(cx, cy, planet.seed.wrapping_add(7147)) - 0.5) * 4.0;
+            let jy = (wgsl_hash2(cx, cy, planet.seed.wrapping_add(7159)) - 0.5) * 4.0;
+            let tu = (cx as f64 + 0.5) * 16.0 + jx as f64;
+            let tv = (cy as f64 + 0.5) * 16.0 + jy as f64;
+            let mut obj_rel = rel_surf;
+            for _ in 0..8 {
+                match face {
+                    0 => {
+                        obj_rel[0] = tu; obj_rel[2] = tv;
+                        let rem = (surf_r * surf_r - tu * tu - tv * tv).max(1.0).sqrt();
+                        obj_rel[1] = if rel_surf[1] >= 0.0 { rem } else { -rem };
+                    }
+                    1 => {
+                        obj_rel[1] = tu; obj_rel[2] = tv;
+                        let rem = (surf_r * surf_r - tu * tu - tv * tv).max(1.0).sqrt();
+                        obj_rel[0] = if rel_surf[0] >= 0.0 { rem } else { -rem };
+                    }
+                    _ => {
+                        obj_rel[0] = tu; obj_rel[1] = tv;
+                        let rem = (surf_r * surf_r - tu * tu - tv * tv).max(1.0).sqrt();
+                        obj_rel[2] = if rel_surf[2] >= 0.0 { rem } else { -rem };
+                    }
+                }
+                let d = evaluate_solar_system_sdf(v3_add(planet.position, obj_rel), system, 0.05).distance;
+                if d.abs() < 0.02 { break; }
+                obj_rel = v3_add(obj_rel, v3_scale(v3_norm(obj_rel), -d));
+            }
+            best_h = h;
+            best_rel = obj_rel;
+        }
+    }
+
+    let obj_up = v3_norm(best_rel);
+    let obj_base = v3_add(planet.position, best_rel);
+    let u = if tick < warmup {
+        0.0
+    } else {
+        ((tick - warmup) as f64 / measure.saturating_sub(1).max(1) as f64).clamp(0.0, 1.0)
+    };
+    let dist = 36.0 * (12.0 / 36.0_f64).powf(u);
+    let ang = -0.25 + u * 0.60;
+    let horiz_sun = v3_norm(v3_sub(sun_dir, v3_scale(obj_up, v3_dot(sun_dir, obj_up))));
+    let side = v3_norm(v3_cross(obj_up, horiz_sun));
+    let cam_dir = v3_norm(v3_add(v3_scale(horiz_sun, ang.cos()), v3_scale(side, ang.sin())));
+
+    let cam_h = (dist * 0.36).clamp(3.6, 12.0);
+    let mut pos = v3_add(v3_add(obj_base, v3_scale(cam_dir, dist)), v3_scale(obj_up, cam_h));
+    let ground_d = evaluate_solar_system_sdf(pos, system, 0.02).distance;
+    if ground_d < 3.0 {
+        pos = v3_add(pos, v3_scale(obj_up, 3.0 - ground_d));
+    }
+    let look_target = v3_add(obj_base, v3_scale(obj_up, 2.8));
     let look_dir = v3_norm(v3_sub(look_target, pos));
 
     state.position = pos;

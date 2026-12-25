@@ -325,17 +325,23 @@ def execute_run(
             )
             if rc != 0:
                 return {"exit_code": rc, "stage": "git_fetch", "stdout": out, "stderr": err}
-            rc, out, err = run_cmd(["git", "checkout", ref], env, timeout_sec=30)
+            # Prefer origin/<ref> when ref is a remote branch so stale local branches (PG-005) are never used.
+            rc_remote, _, _ = run_cmd(
+                ["git", "show-ref", "--verify", "--quiet", f"refs/remotes/origin/{ref}"],
+                env,
+                timeout_sec=10,
+            )
+            if rc_remote == 0:
+                rc, out, err = run_cmd(["git", "checkout", "-B", ref, f"origin/{ref}"], env, timeout_sec=30)
+            else:
+                rc, out, err = run_cmd(["git", "checkout", ref], env, timeout_sec=30)
             if rc != 0:
-                # Try origin/<ref> for remote branches
-                rc2, out2, err2 = run_cmd(["git", "checkout", "-B", ref, f"origin/{ref}"], env, timeout_sec=30)
-                if rc2 != 0:
-                    return {
-                        "exit_code": rc2,
-                        "stage": "git_checkout",
-                        "stdout": f"{out}\n{out2}".strip(),
-                        "stderr": f"{err}\n{err2}".strip(),
-                    }
+                return {
+                    "exit_code": rc,
+                    "stage": "git_checkout",
+                    "stdout": out,
+                    "stderr": err,
+                }
         else:
             rc, out, err = run_cmd(
                 ["git", *git_auth_args(token), "pull", "--ff-only"], env, timeout_sec=90
