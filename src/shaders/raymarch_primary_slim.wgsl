@@ -212,9 +212,9 @@ fn march_brick_bitmask(
     t_limit: f32,
 ) -> BrickDdaHit {
     let cell_pad = max(s_l * 0.05, 1e-4);
-    let meta = textureLoad(brick_meta_tex, brick_meta_coord(brick_idx), 0);
-    let mip_lo = meta.x;
-    let mip_hi = meta.y;
+    let bmeta = textureLoad(brick_meta_tex, brick_meta_coord(brick_idx), 0);
+    let mip_lo = bmeta.x;
+    let mip_hi = bmeta.y;
 
     let inv_rd = vec3<f32>(
         select(1e20, 1.0 / rd.x, abs(rd.x) > 1e-7),
@@ -351,21 +351,21 @@ fn march_brick_prepass_mip(
     t_limit: f32,
 ) -> vec2<f32> {
     let cell_pad = max(s_l * 0.05, 1e-4);
-    let meta = textureLoad(brick_meta_tex, brick_meta_coord(brick_idx), 0);
+    let bmeta = textureLoad(brick_meta_tex, brick_meta_coord(brick_idx), 0);
     let inv_rd = vec3<f32>(
         select(1e20, 1.0 / rd.x, abs(rd.x) > 1e-7),
         select(1e20, 1.0 / rd.y, abs(rd.y) > 1e-7),
         select(1e20, 1.0 / rd.z, abs(rd.z) > 1e-7),
     );
     let p0 = rd * t_enter_brick - cell_min;
-    if ((meta.x | meta.y) == 0u) {
+    if ((bmeta.x | bmeta.y) == 0u) {
         let exit_x = select(1e20, (select(0.0, b_l, rd.x >= 0.0) - p0.x) * inv_rd.x, abs(rd.x) > 1e-7);
         let exit_y = select(1e20, (select(0.0, b_l, rd.y >= 0.0) - p0.y) * inv_rd.y, abs(rd.y) > 1e-7);
         let exit_z = select(1e20, (select(0.0, b_l, rd.z >= 0.0) - p0.z) * inv_rd.z, abs(rd.z) > 1e-7);
         return vec2<f32>(0.0, t_enter_brick + max(0.0, min(exit_x, min(exit_y, exit_z))) + cell_pad);
     }
 
-    let dm = dilate_mip4(meta.x, meta.y);
+    let dm = dilate_mip4(bmeta.x, bmeta.y);
     let inv_2sl = 0.5 / s_l;
     let step_i = vec3<i32>(
         select(-1, 1, rd.x >= 0.0),

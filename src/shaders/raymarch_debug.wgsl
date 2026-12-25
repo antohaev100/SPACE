@@ -198,9 +198,9 @@ fn march_brick_bitmask_dbg(
     min_safe_t: f32,
 ) -> BrickDdaHitDbg {
     let cell_pad = max(s_l * 0.05, 1e-4);
-    let meta = textureLoad(brick_meta_tex, vec2<i32>(brick_meta_coord(brick_idx)), 0);
-    let mip_lo = meta.x;
-    let mip_hi = meta.y;
+    let bmeta = textureLoad(brick_meta_tex, vec2<i32>(brick_meta_coord(brick_idx)), 0);
+    let mip_lo = bmeta.x;
+    let mip_hi = bmeta.y;
 
     let inv_rd = vec3<f32>(
         select(1e20, 1.0 / rd.x, abs(rd.x) > 1e-7),
@@ -334,9 +334,9 @@ fn fetch_baked_surface_payload_dbg(
     voxel_idx: u32,
     fallback_n: vec3<f32>,
 ) -> BakedSurfaceDbg {
-    let meta = textureLoad(brick_meta_tex, vec2<i32>(brick_meta_coord(brick_idx)), 0);
-    let dom_mat = min((meta.w >> 24u) & 0x3Fu, MATERIALS_PER_BODY - 1u);
-    if ((meta.w & SLAB_HAS_FLAG) == 0u || meta.z == 0xFFFFFFFFu) {
+    let bmeta = textureLoad(brick_meta_tex, vec2<i32>(brick_meta_coord(brick_idx)), 0);
+    let dom_mat = min((bmeta.w >> 24u) & 0x3Fu, MATERIALS_PER_BODY - 1u);
+    if ((bmeta.w & SLAB_HAS_FLAG) == 0u || bmeta.z == 0xFFFFFFFFu) {
         return BakedSurfaceDbg(fallback_n, dom_mat);
     }
     let v = voxel_idx & 511u;
@@ -371,11 +371,11 @@ fn fetch_baked_surface_payload_dbg(
             slot = slot + countOneBits(exp_w & mask_before);
         }
     }
-    let cap = select(SMALL_SLAB_WORDS, LARGE_SLAB_WORDS, (meta.w & SLAB_LARGE_FLAG) != 0u);
+    let cap = select(SMALL_SLAB_WORDS, LARGE_SLAB_WORDS, (bmeta.w & SLAB_LARGE_FLAG) != 0u);
     if (slot >= cap) {
         return BakedSurfaceDbg(fallback_n, dom_mat);
     }
-    let payload = surface_payload[meta.z + slot];
+    let payload = surface_payload[bmeta.z + slot];
     return BakedSurfaceDbg(unpack_surface_normal(payload), unpack_surface_mat_id(payload));
 }
 

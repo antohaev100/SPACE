@@ -142,9 +142,9 @@ fn march_brick_bitmask(
     min_safe_t: f32,
 ) -> BrickDdaHit {
     let cell_pad = max(s_l * 0.05, 1e-4);
-    let meta = textureLoad(brick_meta_tex, vec2<i32>(brick_meta_coord(brick_idx)), 0);
-    let mip_lo = meta.x;
-    let mip_hi = meta.y;
+    let bmeta = textureLoad(brick_meta_tex, vec2<i32>(brick_meta_coord(brick_idx)), 0);
+    let mip_lo = bmeta.x;
+    let mip_hi = bmeta.y;
 
     let inv_rd = vec3<f32>(
         select(1e20, 1.0 / rd.x, abs(rd.x) > 1e-7),
@@ -284,21 +284,21 @@ fn march_brick_prepass_mip(
     t_limit: f32,
 ) -> vec2<f32> {
     let cell_pad = max(s_l * 0.05, 1e-4);
-    let meta = textureLoad(brick_meta_tex, vec2<i32>(brick_meta_coord(brick_idx)), 0);
+    let bmeta = textureLoad(brick_meta_tex, vec2<i32>(brick_meta_coord(brick_idx)), 0);
     let inv_rd = vec3<f32>(
         select(1e20, 1.0 / rd.x, abs(rd.x) > 1e-7),
         select(1e20, 1.0 / rd.y, abs(rd.y) > 1e-7),
         select(1e20, 1.0 / rd.z, abs(rd.z) > 1e-7),
     );
     let p0 = rd * t_enter_brick - cell_min;
-    if ((meta.x | meta.y) == 0u) {
+    if ((bmeta.x | bmeta.y) == 0u) {
         let exit_x = select(1e20, (select(0.0, b_l, rd.x >= 0.0) - p0.x) * inv_rd.x, abs(rd.x) > 1e-7);
         let exit_y = select(1e20, (select(0.0, b_l, rd.y >= 0.0) - p0.y) * inv_rd.y, abs(rd.y) > 1e-7);
         let exit_z = select(1e20, (select(0.0, b_l, rd.z >= 0.0) - p0.z) * inv_rd.z, abs(rd.z) > 1e-7);
         return vec2<f32>(0.0, t_enter_brick + max(0.0, min(exit_x, min(exit_y, exit_z))) + cell_pad);
     }
 
-    let dm = dilate_mip4(meta.x, meta.y);
+    let dm = dilate_mip4(bmeta.x, bmeta.y);
     let inv_2sl = 0.5 / s_l;
     let step_i = vec3<i32>(
         select(-1, 1, rd.x >= 0.0),
@@ -356,9 +356,9 @@ fn fetch_baked_surface_payload(
     voxel_idx: u32,
     fallback_n: vec3<f32>,
 ) -> BakedSurface {
-    let meta = textureLoad(brick_meta_tex, vec2<i32>(brick_meta_coord(brick_idx)), 0);
-    let dom_mat = min((meta.w >> 24u) & 0x3Fu, MATERIALS_PER_BODY - 1u);
-    if ((meta.w & SLAB_HAS_FLAG) == 0u || meta.z == 0xFFFFFFFFu) {
+    let bmeta = textureLoad(brick_meta_tex, vec2<i32>(brick_meta_coord(brick_idx)), 0);
+    let dom_mat = min((bmeta.w >> 24u) & 0x3Fu, MATERIALS_PER_BODY - 1u);
+    if ((bmeta.w & SLAB_HAS_FLAG) == 0u || bmeta.z == 0xFFFFFFFFu) {
         return BakedSurface(fallback_n, dom_mat);
     }
     let v = voxel_idx & 511u;
@@ -393,11 +393,11 @@ fn fetch_baked_surface_payload(
             slot = slot + countOneBits(exp_w & mask_before);
         }
     }
-    let cap = select(SMALL_SLAB_WORDS, LARGE_SLAB_WORDS, (meta.w & SLAB_LARGE_FLAG) != 0u);
+    let cap = select(SMALL_SLAB_WORDS, LARGE_SLAB_WORDS, (bmeta.w & SLAB_LARGE_FLAG) != 0u);
     if (slot >= cap) {
         return BakedSurface(fallback_n, dom_mat);
     }
-    let payload = surface_payload[meta.z + slot];
+    let payload = surface_payload[bmeta.z + slot];
     return BakedSurface(unpack_surface_normal(payload), unpack_surface_mat_id(payload));
 }
 
@@ -1024,9 +1024,9 @@ fn sample_clipmap_occ(level: u32, p: vec3<f32>) -> f32 {
         return 0.0;
     }
     let v = min(vec3<u32>(floor(lu.local_frac * 8.0)), vec3<u32>(7u));
-    let meta = textureLoad(brick_meta_tex, vec2<i32>(brick_meta_coord(lu.brick_idx)), 0);
+    let bmeta = textureLoad(brick_meta_tex, vec2<i32>(brick_meta_coord(lu.brick_idx)), 0);
     let m_bit = (((v.z >> 1u) & 1u) << 4u) | ((v.y >> 1u) << 2u) | (v.x >> 1u);
-    let m_word = select(meta.x, meta.y, v.z >= 4u);
+    let m_word = select(bmeta.x, bmeta.y, v.z >= 4u);
     if (((m_word >> m_bit) & 1u) == 0u) {
         return 0.0;
     }

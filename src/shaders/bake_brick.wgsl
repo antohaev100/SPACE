@@ -359,8 +359,8 @@ fn reclaim_sub_pages(
             if (old >= GPU_CELL_BRICK_OFFSET && old < GPU_CELL_UNBAKED_FLAG) {
                 let brick_idx = old - GPU_CELL_BRICK_OFFSET;
                 if (brick_idx < ATLAS_MAX_BRICKS) {
-                    let meta = textureLoad(brick_meta_read, vec2<i32>(brick_meta_coord(brick_idx)), 0);
-                    let slab_meta = meta.w;
+                    let bmeta = textureLoad(brick_meta_read, vec2<i32>(brick_meta_coord(brick_idx)), 0);
+                    let slab_meta = bmeta.w;
                     if ((slab_meta & SLAB_HAS_FLAG) != 0u) {
                         let slab_idx = slab_meta & 0x00FFFFFFu;
                         if ((slab_meta & SLAB_LARGE_FLAG) != 0u) {
